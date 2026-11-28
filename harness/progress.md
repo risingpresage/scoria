@@ -741,3 +741,20 @@ block-residual query (`attn_tail`) and the embedding row; `inkling2_block_attn_f
 `add_inplace_f32` and `rmsnorm_f32` are in place to replace the first two, and the embedding
 needs a Q5_K lookup kernel. Once those are launches, the 48-visit sequence plus the head has no
 host work between launches and can be captured as one graph.
+
+## 2026-11-28 — the embedding row is built on the card (Q5_K lookup)
+`embed_lookup_q5_k` (45 VGPR, 0 spills) produces a token's embedding row on the device from the
+Q5_K table: 176-byte super-blocks with `d`, `dmin`, twelve packed 6-bit scale/min pairs, a
+32-byte high-bit plane and 128 nibble bytes. `token_embd` is Q5_K in this checkpoint and the
+existing lookups covered q4_k/q6_k/q8_0/f16/f32, so a captured decode had no way to build its
+input. `adversarial_embed_lookup_q5_k` checks seven real rows — the first, the last, and three
+in between — against `dequant_row`, bit-exact to 1e-6 relative. `check.sh` ALL PASSED.
+
+**What still separates the code from a capture** (unchanged, now a short list):
+1. `attn_tail` runs the residual add and the block-residual query on the host. Both kernels
+   exist (`add_inplace_f32`, `inkling2_block_attn_f32`); what is missing is the VRAM-resident
+   `h`, block-snapshot and residual buffers, and the block-push bookkeeping that goes with them
+   (the schedule is static, so the slot per visit is a compile-time fact).
+2. `moe_tail_device` still takes its input as a host slice; it should read the device residual.
+3. Then the 48-visit + head sequence is launch-only: capture, replay 1000x, check <=16 MiB
+   drift, re-verify parity and perplexity, and take the quiet 3x3 measure.
