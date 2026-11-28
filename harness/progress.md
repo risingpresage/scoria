@@ -498,3 +498,29 @@ milestone C, and it is blocked on milestone A rather than on graph capture itsel
 captures launches, not host arithmetic, so the visit must first become launch-only — KV/conv
 caches and the hidden state resident in VRAM, rel bias and the per-head decode on the device,
 `pos` read from a device scalar. That is the honest ordering, and it is where the next 4x is.
+
+## 2026-11-28 — the device attention half exists and is oracle-verified (no throughput claim)
+Milestone A's arithmetic now has device kernels, each checked against the CPU reference that
+already backs the host path:
+
+| kernel | VGPR | spills | reference |
+|---|---|---|---|
+| `inkling2_q_prep_f32` | 11 | 0 | `scaled_l2_clip` then the log-scale multiply |
+| `inkling2_conv4_dyn_f32` | 20 | 0 | `short_conv1d_4tap_dynamic` incl. cache image |
+| `inkling2_rel_bias_f32` | 7 | 0 | `relative_bias` (bank indexed `distance*d_rel + r`) |
+| `inkling2_attn_decode_ring_f32` | 21 | 0 | `decode_head_in_cache` + sink + window + ring `t % capacity` |
+| `inkling2_mul_sigmoid_f32` | 9 | 0 | `attn * sigmoid(gate)` |
+
+`adversarial_inkling2_device_attention_half` covers 4 and 24 heads, 1024/512-channel dynamic
+convolution with the cache image compared word for word, and decode at `pos=10` linear,
+`pos=40` with `capacity=16` (wrapped ring), and `pos=7` with 24 heads / 8 KV heads.
+`./scripts/check.sh` ALL PASSED, ISA tests green for `gfx1201` and `gfx942`.
+
+**This is groundwork, not a speedup.** Decode is unchanged at 13.47 tok/s because the chain is
+not wired: `attn_finish` still does the clips, the convolutions, the relative bias and the
+24-head decode on the host, and the projections still copy their outputs back. Wiring needs
+the KV ring and conv caches resident per visit plus the projection outputs left in the device
+buffer, so the visit becomes `q_prep -> conv4_dyn -> head_clip/head_rmsnorm -> rel_bias ->
+decode_ring -> mul_sigmoid -> W_o` with a single D2H of `W_o`'s output; rel bias alone is
+0.006 s/token and the gate round trips are 0.016 s. After that: `block_attention` as a launch,
+then the hipGraph capture with `pos` read from a device scalar.

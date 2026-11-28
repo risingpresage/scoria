@@ -798,6 +798,11 @@ struct Gpu {
     /// Inputs and outputs for up to four gates in one round trip.
     gate_in: DeviceBuf,
     gate_out: DeviceBuf,
+    /// Relative-position bias on the card: the per-layer distance bank and one bias row set.
+    rel_proj: Vec<Option<DeviceBuf>>,
+    bias_buf: DeviceBuf,
+    /// One query position's relative state, uploaded for the bias kernel.
+    rel_in: DeviceBuf,
     x: DeviceBuf,
     y: DeviceBuf,
     wave_size: u32,
@@ -871,6 +876,8 @@ impl Gpu {
         let mut out = Vec::with_capacity(layers.len());
         let mut gates: Vec<Option<[GpuGate; 4]>> = (0..layers.len()).map(|_| None).collect();
         let mut pending_gate_bytes = 0usize;
+        let mut rel_proj: Vec<Option<DeviceBuf>> = (0..layers.len()).map(|_| None).collect();
+        let mut pending_rel_bytes = 0usize;
         for lw in layers {
             let idx = lw.idx;
             let mut up = |suffix: &str, fallback: &[f32]| -> ProjTensor {
@@ -911,6 +918,20 @@ impl Gpu {
                 };
                 pending_gate_bytes += gate_bytes;
             }
+            {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        lw.rel_proj.as_ptr() as *const u8,
+                        lw.rel_proj.len() * 4,
+                    )
+                };
+                if let Ok(mut b) = DeviceBuf::alloc(bytes.len())
+                    && b.copy_from_host(bytes).is_ok()
+                {
+                    pending_rel_bytes += b.bytes();
+                    rel_proj[idx] = Some(b);
+                }
+            }
             out.push(GpuLayer {
                 q: up("attn_q.weight", &lw.w_q),
                 k: up("attn_k.weight", &lw.w_k),
@@ -926,6 +947,9 @@ impl Gpu {
             head: None,
             moe: None,
             gates,
+            rel_proj,
+            bias_buf: DeviceBuf::alloc(64 * 4096 * 4).expect("VRAM bias buffer"),
+            rel_in: DeviceBuf::alloc(4096 * 4).expect("VRAM relative-state buffer"),
             // Sized for a whole chunk: `apply_gate_m` uploads one (hidden, message) pair per
             // position, and a chunk has up to `CHUNK_MAX` of them.
             gate_in: DeviceBuf::alloc(CHUNK_MAX * 2 * max_in * 4).expect("VRAM gate input buffer"),
@@ -944,7 +968,7 @@ impl Gpu {
             stream,
             layers: out,
             wave_size,
-            resident: resident + pending_gate_bytes,
+            resident: resident + pending_gate_bytes + pending_rel_bytes,
         }
     }
 
@@ -1144,6 +1168,74 @@ impl Gpu {
                 .map(|c| c.to_vec())
                 .collect::<Vec<Vec<f32>>>(),
         )
+    }
+
+    /// The relative-position bias for one query position, on the card.
+    ///
+    /// The host version costs 6 ms/token: 24 heads x `visible` distances, each a 16-element
+    /// dot against the distance bank. The kernel keeps the bank resident and computes the
+    /// dots with 24 blocks of 256 threads, so the same work is a launch plus one 98 KB
+    /// download.
+    #[allow(clippy::too_many_arguments)]
+    fn rel_bias_device(
+        &mut self,
+        layer: usize,
+        rel: &[f32],
+        n_heads: usize,
+        d_rel: usize,
+        rel_extent: usize,
+        pos: usize,
+        first: usize,
+        n_k: usize,
+    ) -> Option<Vec<f32>> {
+        if n_k == 0 || n_k > 4096 || n_heads * n_k * 4 > self.bias_buf.bytes() {
+            return None;
+        }
+        self.rel_in
+            .copy_from_host(unsafe {
+                std::slice::from_raw_parts(rel.as_ptr() as *const u8, rel.len() * 4)
+            })
+            .ok()?;
+        let mut arg_rel = self.rel_in.as_ptr();
+        let mut arg_proj = self.rel_proj.get(layer)?.as_ref()?.as_ptr();
+        let mut arg_bias = self.bias_buf.as_ptr();
+        let mut n_heads_u = n_heads as u32;
+        let mut d_rel_u = d_rel as u32;
+        let mut extent_u = rel_extent as u32;
+        let mut pos_u = pos as u32;
+        let mut first_u = first as u32;
+        let mut nk_u = n_k as u32;
+        let mut args: [*mut c_void; 9] = [
+            &mut arg_rel as *mut *mut c_void as *mut c_void,
+            &mut arg_proj as *mut *mut c_void as *mut c_void,
+            &mut arg_bias as *mut *mut c_void as *mut c_void,
+            &mut n_heads_u as *mut u32 as *mut c_void,
+            &mut d_rel_u as *mut u32 as *mut c_void,
+            &mut extent_u as *mut u32 as *mut c_void,
+            &mut pos_u as *mut u32 as *mut c_void,
+            &mut first_u as *mut u32 as *mut c_void,
+            &mut nk_u as *mut u32 as *mut c_void,
+        ];
+        unsafe {
+            self.ctx
+                .infer_module
+                .launch_handle(
+                    self.ctx.infer.inkling2_rel_bias_f32,
+                    [n_heads as u32, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &self.stream,
+                    &mut args,
+                )
+                .ok()?;
+        }
+        self.stream.synchronize().ok()?;
+        let mut out = vec![0f32; n_heads * n_k];
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n_heads * n_k * 4)
+        };
+        self.bias_buf.copy_to_host(dst).ok()?;
+        Some(out)
     }
 
     /// The whole MoE for `m` positions on the card: route, bucket the assignments by
@@ -2918,16 +3010,31 @@ impl Model {
         let pos_k: Vec<usize> = (first_visible..=kv_pos).collect();
         let t_bias = std::time::Instant::now();
         let mut bias = vec![0f32; n_heads * visible];
-        relative_bias(
-            &rel,
-            n_heads,
-            lw.d_rel,
-            &lw.rel_proj,
-            lw.rel_extent,
-            kv_pos,
-            &pos_k,
-            &mut bias,
-        );
+        let device_bias = self.gpu.as_mut().and_then(|g| {
+            g.rel_bias_device(
+                layer,
+                &rel,
+                n_heads,
+                lw.d_rel,
+                lw.rel_extent,
+                kv_pos,
+                first_visible,
+                visible,
+            )
+        });
+        match device_bias {
+            Some(b) => bias = b,
+            None => relative_bias(
+                &rel,
+                n_heads,
+                lw.d_rel,
+                &lw.rel_proj,
+                lw.rel_extent,
+                kv_pos,
+                &pos_k,
+                &mut bias,
+            ),
+        }
         self.profile.rel_bias += t_bias.elapsed().as_secs_f64();
 
         // Read each head straight out of the interleaved cache. The per-head copy this
