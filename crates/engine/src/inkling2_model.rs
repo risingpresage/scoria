@@ -904,6 +904,8 @@ struct Gpu {
     msg_dev: DeviceBuf,
     /// `head.query`, one row.
     head_q_dev: DeviceBuf,
+    /// The chunk MoE's epilogue output, `[CHUNK_MAX][n_embd]`.
+    chunk_out: DeviceBuf,
     /// Block snapshots currently in `blocks_dev` (mirrored on the host, which needs only
     /// the count to decide when a visit opens a new one).
     n_blocks: usize,
@@ -1008,12 +1010,12 @@ fn upload_f32(ctx: &EngineContext, data: &[f32]) -> ProjTensor {
     }
 }
 
-/// One pinned staging slot. The widest per-visit upload is the three q/k/v streams,
-/// `3 * 2304 * 4 = 27.6 KiB`, so 64 KiB covers every caller with room to spare.
-const STAGE_BYTES: usize = 1 << 17;
+/// One pinned staging slot. The largest uploads are a chunk's MoE inputs and residuals
+/// (`32 * 2304 * 4 = 294 KiB` each), so 512 KiB covers every caller.
+const STAGE_BYTES: usize = 1 << 19;
 /// Ring depth: the host can only run a couple of visits ahead (each visit ends in a
 /// download and a synchronisation), so 128 slots is far more than the in-flight window.
-const STAGE_SLOTS: usize = 64;
+const STAGE_SLOTS: usize = 32;
 
 impl Gpu {
     /// Uploads `src` on `self.stream` through the pinned ring, without a device-wide sync.
@@ -1667,6 +1669,60 @@ impl Gpu {
         Some(())
     }
 
+    /// The generic device MoE for `m` positions of one layer: one call per position into the
+    /// same scratch, all on one stream, one download of the epilogue's output.
+    ///
+    /// The per-position calls run in stream order, so the `ffn_post_conv` cache advances across
+    /// positions exactly as the host's `ffn_half` loop does. This replaces the gathered host
+    /// path, which launched one kernel per distinct expert (~100 per visit at chunk 32).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_generic_chunk(
+        &mut self,
+        layer: usize,
+        moe_ins: &[Vec<f32>],
+        residuals: &[Vec<f32>],
+        post_w: *mut c_void,
+        post_cache: *mut c_void,
+        n_embd: usize,
+        ff: usize,
+    ) -> Option<Vec<f32>> {
+        let m = moe_ins.len();
+        if m == 0 || m > CHUNK_MAX || residuals.len() != m {
+            return None;
+        }
+        let mut x_flat = Vec::with_capacity(m * n_embd);
+        let mut r_flat = Vec::with_capacity(m * n_embd);
+        for i in 0..m {
+            if moe_ins[i].len() != n_embd || residuals[i].len() != n_embd {
+                return None;
+            }
+            x_flat.extend_from_slice(&moe_ins[i]);
+            r_flat.extend_from_slice(&residuals[i]);
+        }
+        // `gate_in` holds both chunk-sized vectors side by side.
+        let x_dev = self.gate_in.as_ptr();
+        let r_dev = unsafe { (x_dev as *mut u8).add(m * n_embd * 4) as *mut c_void };
+        let xb =
+            unsafe { std::slice::from_raw_parts(x_flat.as_ptr() as *const u8, x_flat.len() * 4) };
+        let rb =
+            unsafe { std::slice::from_raw_parts(r_flat.as_ptr() as *const u8, r_flat.len() * 4) };
+        self.stage_upload(x_dev, xb)?;
+        self.stage_upload(r_dev, rb)?;
+        let out_dev = self.chunk_out.as_ptr();
+        for i in 0..m {
+            let xp = unsafe { (x_dev as *mut u8).add(i * n_embd * 4) as *mut c_void };
+            let rp = unsafe { (r_dev as *mut u8).add(i * n_embd * 4) as *mut c_void };
+            let op = unsafe { (out_dev as *mut u8).add(i * n_embd * 4) as *mut c_void };
+            self.moe_generic_into(layer, xp, rp, post_w, post_cache, op, n_embd, ff)?;
+        }
+        self.stream.synchronize().ok()?;
+        let mut out = vec![0f32; m * n_embd];
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
+        self.chunk_out.copy_to_host(dst).ok()?;
+        Some(out)
+    }
+
     fn new(
         ctx: EngineContext,
         file: &GgufFile,
@@ -1792,6 +1848,7 @@ impl Gpu {
             ffn_in_dev: DeviceBuf::alloc(max_in * 4).expect("VRAM MoE input"),
             msg_dev: DeviceBuf::alloc(4 * max_in * 4).expect("VRAM message vectors"),
             head_q_dev: DeviceBuf::alloc(max_in * 4).expect("VRAM head query"),
+            chunk_out: DeviceBuf::alloc(CHUNK_MAX * max_in * 4).expect("VRAM chunk output"),
             n_blocks: 0,
             stage: scoria_hip_rt::PinnedBuf::alloc(STAGE_BYTES * STAGE_SLOTS)
                 .expect("pinned upload ring"),
@@ -5894,19 +5951,59 @@ impl Model {
 
         let n_embd = self.cfg.n_embd;
         let t_moe = std::time::Instant::now();
-        let moe_outs = Self::moe_chunk_parts(
-            &mut self.gpu,
-            &mut self.moes[layer],
-            &self.file,
-            layer,
-            n_embd,
-            &moe_ins,
-            &mut self.profile,
-        );
-        self.profile.moe += t_moe.elapsed().as_secs_f64();
-        for i in 0..n {
-            h[i] = self.ffn_half(layer, &residuals[i], &moe_outs[i], visit);
+        // The epilogue path writes the next visit's `h` itself, replacing both the MoE and
+        // `ffn_half`; it is only taken for codecs with an indirect expert GEMV.
+        let fused = {
+            let (post_w, post_cache, ff, ready) = match self.gpu.as_ref() {
+                Some(g) => {
+                    let ready = g.moe_generic_ready(layer);
+                    let t = g.dev_attn.get(layer).and_then(|t| t.as_ref());
+                    let dv = g.dev_visits.get(visit).and_then(|v| v.as_ref());
+                    let ff = g
+                        .experts
+                        .get(layer)
+                        .and_then(|e| e.as_ref())
+                        .and_then(|e| e.gate_up.as_ref())
+                        .map(|t| t.rows / 2)
+                        .unwrap_or(0);
+                    match (t, dv) {
+                        (Some(t), Some(dv)) => {
+                            (t.ffn_post_conv.as_ptr(), dv.ffn_conv.as_ptr(), ff, ready)
+                        }
+                        _ => (std::ptr::null_mut(), std::ptr::null_mut(), ff, false),
+                    }
+                }
+                None => (std::ptr::null_mut(), std::ptr::null_mut(), 0, false),
+            };
+            if ready && ff > 0 {
+                self.gpu.as_mut().and_then(|g| {
+                    g.moe_generic_chunk(layer, &moe_ins, &residuals, post_w, post_cache, n_embd, ff)
+                })
+            } else {
+                None
+            }
+        };
+        let fused_path = fused.is_some();
+        if let Some(flat_h) = fused {
+            for i in 0..n {
+                h[i].copy_from_slice(&flat_h[i * n_embd..(i + 1) * n_embd]);
+            }
+        } else {
+            let moe_outs = Self::moe_chunk_parts(
+                &mut self.gpu,
+                &mut self.moes[layer],
+                &self.file,
+                layer,
+                n_embd,
+                &moe_ins,
+                &mut self.profile,
+            );
+            for i in 0..n {
+                h[i] = self.ffn_half(layer, &residuals[i], &moe_outs[i], visit);
+            }
         }
+        self.profile.moe += t_moe.elapsed().as_secs_f64();
+        let _ = fused_path;
         self.profile.attention += t_visit.elapsed().as_secs_f64() - t_moe.elapsed().as_secs_f64();
     }
 

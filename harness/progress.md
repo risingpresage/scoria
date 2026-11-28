@@ -1148,3 +1148,35 @@ changes that produced the decode gains. Applying them there — the same launch-
 m=32, the indirect expert GEMV with `m` in the grid, and the two-phase gate — is the next
 milestone, and it is also what the capture needs, since a graph of the decode alone would leave
 prefill on the old path.
+
+## 2026-11-28 — prefill's cost, measured: it is the IQ/IQ3 expert decode, not the launches
+
+The chunk MoE now runs through the device epilogue like decode: the host gathers nothing, and
+`moe_reduce_postconv_f32` writes the next visit's `h` directly (so `ffn_half` is skipped for
+those visits). Prefill(c=32) went 54.17 → **58.60 tok/s** (quiet 3x3), which is 1.53x decode.
+
+That is small, and the reason is now a measurement rather than a guess. Per-visit breakdown of
+the chunk path (48 visits, n=32), from stage timers:
+
+| stage | before | after |
+|---|---|---|
+| streams (host block queries + gates) | 1.63 ms | 1.65 ms |
+| attn + tail | 2.46 ms | 2.25 ms |
+| ffn gate | 0.10 ms | 0.08 ms |
+| **MoE** | **7.81 ms** | **7.50 ms** |
+| total | 12.27 ms | 11.73 ms |
+
+The MoE is 64% of a visit and it did not move when the path changed from ~100 gathered launches
+to 160 per-position indirect launches. Both are limited by the same thing: **the IQ2/IQ3/Q3K
+decode loop consumes one weight per lane per iteration** (`for ib32, for l, for j` with a
+`SCORIA_*_GRID` table read per 8 weights), so a 1.4 MB expert matrix takes ~40-70 us instead of
+the ~2.5 us its bytes imply. Measured: 520 MB of expert weights per visit at ~70 GB/s, and
+140 MB (gathered) at the same wall time — traffic is not the limit, decode throughput is.
+
+That is precisely milestone B's "other IQ/Q3K experts: lane -> 32-element sub-block (fixes
+nb=9 idle lanes)": with 32 weights per lane-iteration the same kernels would move ~30x the
+weights per instruction. It is the single change that lifts prefill, and it is also worth
+~1.6 GB of decode's 3.53 GB per token.
+
+**Verified.** Prefill logits vs the per-token decode path at the same position: argmax 150591
+both, 26.1234 vs 26.1235. Decode parity unchanged (4.2e-05 at 48 visits), `check.sh` ALL PASSED.
