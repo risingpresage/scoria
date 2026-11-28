@@ -857,3 +857,22 @@ attention-output probe for visit 18 already specified.
 Also recorded: the soak machinery the criterion asks for now exists and passes on a probe
 sequence (0.00 MiB over 1000 replays), so the remaining work for a model-level soak is the
 launch-only sequence, not the harness.
+
+## 2026-11-28 — prenorm, third attempt: localised to the attention output
+Re-applied with the ordering fixed (the prenorm block must precede the projections so `x_base`
+is in scope — the earlier follow-up had the projections reading `self.x`, i.e. the raw
+unnormalised streams, which is what the 1.76 was). With that in place the *inputs* still match
+the host to 1e-5 and 19 visits are still off by 1.761.
+
+The new probe localises it: dumping the post-gate attention vector for layer 6, pass 1 shows
+**every head differing** (head 0 by 7.55, head 1 by 3.8, ...) with the device values roughly an
+order of magnitude larger than the host's. So the divergence is in the projection → clip → conv →
+bias → attention stage of a prenorm visit, not in the gates (proven 1e-5) and not in the MoE.
+
+Reverted again. Decode 0.060 s/token, max|dlogit| 3.3e-05 at 48 visits, `check.sh` green.
+
+Next probe, precisely: dump the six projection outputs for layer 6 pass 1 on both paths (the
+`SCORIA_*_PROJ_DUMP` pair used earlier) — that separates "q/k/v wrong because of `x_off`" from
+"q/k/v right, attention wrong". The magnitude of the difference (device ~24x host on head 0 but
+not a constant ratio) argues against a pure scale like `tau`, and the `x_off` slot mapping for
+the three projections that share the q stream is the first thing to check.
