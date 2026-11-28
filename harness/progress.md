@@ -813,3 +813,19 @@ the remaining budget, it was **reverted**. Decode is back at 0.058-0.061 s/token
 max|dlogit| 3.3e-05 at 48 visits. The lesson is the same one the double-gate bug taught: a
 change that only shows up in the loop passes needs the 48-visit check *before* the timing, not
 after.
+
+## 2026-11-28 — second attempt at the device-gate path: inputs now proven right, output still wrong
+The shared-`gate_out` suspicion was correct but not the whole story. With a dedicated
+`streams_dev` buffer the gates and the input norms now reproduce the host's post-norm streams to
+**1e-5** (max |host - device| over all three 2304-wide streams at layer 6, pass 1), which is
+exactly the intermediate the rest of the visit consumes — so the gate/norm arithmetic on the
+device is right.
+
+The visit is still wrong: with one prenorm visit in the stack (`--max-visits 19`) the logits are
+off by **1.76** (18 visits, no prenorm, is exact at 5.7e-06). So the divergence is downstream of
+the streams, inside a visit the prenorm path participates in, and the next probe is the one that
+worked before: dump the post-gate attention vector for visit 18 on both paths and compare.
+
+Reverted again rather than shipped: decode is back at 0.060 s/token with max|dlogit| 3.3e-05 at
+48 visits, greedy `" Paris."`, check.sh green. Two things are now established for the next
+attempt: the gate/norm chain is correct, and the remaining error is not in it.
