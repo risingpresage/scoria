@@ -4198,3 +4198,69 @@ fn adversarial_inkling2_block_attention() {
         }
     }
 }
+
+/// `embed_lookup_q5_k` against the CPU dequantiser on real `token_embd` rows. The embedding is
+/// Q5_K in this checkpoint, so a captured decode needs this lookup to build its input row on
+/// the card; the 32-byte high-bit plane and the packed 6-bit scale/min pairs are exactly what a
+/// transcription gets wrong.
+#[test]
+fn adversarial_embed_lookup_q5_k() {
+    let gguf = std::path::Path::new("/home/noorm/models/inkling/Inkling-2-Mini-UD-Q3_K_XL.gguf");
+    if !gguf.exists() {
+        eprintln!("skipping: checkpoint not present");
+        return;
+    }
+    let file = GgufFile::open(gguf).expect("checkpoint");
+    let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
+    let stream = HipStream::new().expect("HipStream::new");
+    let info = file.tensor("token_embd.weight").expect("token_embd");
+    assert_eq!(info.ggml_type, GgmlType::Q5K, "embedding must be Q5_K");
+    let n_embd = info.dims[0] as usize;
+    let rows = info.n_elements().unwrap() / n_embd;
+    let row_bytes = info.ggml_type.tensor_byte_len(n_embd).unwrap();
+    let bytes = file.tensor_bytes(info).unwrap();
+
+    // A spread of rows including the first, the last and some in between.
+    let ids: Vec<u32> = [0usize, 1, 7, rows / 3, rows / 2, rows - 2, rows - 1]
+        .iter()
+        .map(|&r| r as u32)
+        .collect();
+    let mut want = vec![0f32; ids.len() * n_embd];
+    for (i, &id) in ids.iter().enumerate() {
+        scoria_gguf::dequant::dequant_row(
+            GgmlType::Q5K,
+            &bytes[id as usize * row_bytes..(id as usize + 1) * row_bytes],
+            &mut want[i * n_embd..(i + 1) * n_embd],
+        )
+        .unwrap();
+    }
+
+    let mut d_table = DeviceBuf::alloc(bytes.len()).unwrap();
+    let mut d_ids = DeviceBuf::alloc(ids.len() * 4).unwrap();
+    let d_out = DeviceBuf::alloc(want.len() * 4).unwrap();
+    d_table.copy_from_host(bytes).unwrap();
+    d_ids.copy_from_host(to_bytes(&ids)).unwrap();
+    launch(
+        &ctx,
+        &stream,
+        ctx.infer.embed_q5_k,
+        [ids.len() as u32, 1, 1],
+        [256, 1, 1],
+        vec![
+            ArgVal::Ptr(d_table.as_ptr()),
+            ArgVal::Ptr(d_ids.as_ptr()),
+            ArgVal::Ptr(d_out.as_ptr()),
+            ArgVal::U32(ids.len() as u32),
+            ArgVal::U32(n_embd as u32),
+        ],
+    );
+    stream.synchronize().unwrap();
+    let mut got = vec![0f32; want.len()];
+    d_out.copy_to_host(to_bytes_mut(&mut got)).unwrap();
+    for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+        assert!(
+            (a - b).abs() <= 1e-6 * a.abs().max(1.0),
+            "embed_lookup_q5_k at {i}: {a} vs {b}"
+        );
+    }
+}

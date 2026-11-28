@@ -48,6 +48,7 @@ define_infer_kernels! {
         embed_f16 => infer_names::EMBED_LOOKUP_F16,
         embed_q8_0 => infer_names::EMBED_LOOKUP_Q8_0,
         embed_q4_k => infer_names::EMBED_LOOKUP_Q4_K,
+        embed_q5_k => infer_names::EMBED_LOOKUP_Q5_K,
         embed_q6_k => infer_names::EMBED_LOOKUP_Q6_K,
         rmsnorm_f32 => infer_names::RMSNORM_F32,
         qk_rmsnorm_f32 => infer_names::QK_RMSNORM_F32,

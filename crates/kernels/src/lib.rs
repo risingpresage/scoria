@@ -52,6 +52,7 @@ pub mod infer_names {
     pub const EMBED_LOOKUP_F16: &str = "embed_lookup_f16";
     pub const EMBED_LOOKUP_Q8_0: &str = "embed_lookup_q8_0";
     pub const EMBED_LOOKUP_Q4_K: &str = "embed_lookup_q4_k";
+    pub const EMBED_LOOKUP_Q5_K: &str = "embed_lookup_q5_k";
     pub const EMBED_LOOKUP_Q6_K: &str = "embed_lookup_q6_k";
     pub const RMSNORM_F32: &str = "rmsnorm_f32";
     pub const QK_RMSNORM_F32: &str = "qk_rmsnorm_f32";
@@ -224,6 +225,7 @@ mod tests {
         for sym in [
             "rmsnorm_f32",
             "qk_rmsnorm_f32",
+            "embed_lookup_q5_k",
             "embed_lookup_q6_k",
             "decode_advance_u32",
             "linear_q5_0",
@@ -300,6 +302,7 @@ mod tests {
         for sym in [
             "rmsnorm_f32",
             "qk_rmsnorm_f32",
+            "embed_lookup_q5_k",
             "embed_lookup_q6_k",
             "decode_advance_u32",
             "linear_q5_0",

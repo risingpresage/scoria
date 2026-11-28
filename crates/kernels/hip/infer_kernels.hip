@@ -102,6 +102,53 @@ extern "C" __global__ void embed_lookup_q4_k(const unsigned char* __restrict__ t
     }
 }
 
+// Q5_K (176 bytes per 256 elements): d, dmin, 12 packed scale/min bytes, a 32-byte high-bit
+// plane and 128 nibble bytes. `token_embd` in this checkpoint is Q5_K, so a captured decode
+// needs this lookup to produce its input row without a host dequantisation.
+extern "C" __global__ void embed_lookup_q5_k(const unsigned char* __restrict__ table,
+                                             const unsigned* __restrict__ token_ids,
+                                             float* __restrict__ out,
+                                             unsigned n_tokens,
+                                             unsigned n_embd) {
+    unsigned tok = blockIdx.x;
+    if (tok >= n_tokens) return;
+    unsigned tid = threadIdx.x;
+    unsigned nb = n_embd / 256u;
+    const unsigned char* row = table + (size_t)token_ids[tok] * nb * 176u;
+    float* dst = out + (size_t)tok * n_embd;
+    for (unsigned b = tid; b < nb; b += blockDim.x) {
+        const unsigned char* blk = row + (size_t)b * 176u;
+        float d = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk));
+        float dmin = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk + 2u));
+        const unsigned char* scales = blk + 4u;
+        const unsigned char* qh = blk + 16u;
+        const unsigned char* qs = blk + 48u;
+        float* y = dst + (size_t)b * 256u;
+        int is = 0;
+        unsigned u1 = 1u;
+        unsigned u2 = 2u;
+        for (int c = 0; c < 4; ++c) {
+            unsigned char sc1, m1, sc2, m2;
+            scoria_get_scale_min_k4(is, scales, &sc1, &m1);
+            scoria_get_scale_min_k4(is + 1, scales, &sc2, &m2);
+            float d1 = d * (float)sc1;
+            float min1 = dmin * (float)m1;
+            float d2 = d * (float)sc2;
+            float min2 = dmin * (float)m2;
+            const unsigned char* q = qs + c * 32;
+            for (int l = 0; l < 32; ++l) {
+                float hi1 = (qh[l] & u1) ? 16.0f : 0.0f;
+                float hi2 = (qh[l] & u2) ? 16.0f : 0.0f;
+                y[c * 64 + l] = d1 * ((float)(q[l] & 0x0Fu) + hi1) - min1;
+                y[c * 64 + 32 + l] = d2 * ((float)(q[l] >> 4) + hi2) - min2;
+            }
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+}
+
 extern "C" __global__ void embed_lookup_q6_k(const unsigned char* __restrict__ table,
                                              const unsigned* __restrict__ token_ids,
                                              float* __restrict__ out,
