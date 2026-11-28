@@ -1535,3 +1535,35 @@ genuinely independent, so each visit's `seq 0` and `seq 1` launches can overlap 
 That is ~15 method signatures and ~20 buffer accesses — a session-sized change with parity to
 re-verify at 1/6/18/48 per sequence. It is not something to start with the budget left in this
 one, so it is recorded here with the measured go/no-go instead of begun.
+
+## 2026-11-28 — batch-2 step 1 landed: the per-sequence buffer set, cursor at 0, behaviour identical
+
+The batch-2 pipeline needs every piece of per-visit device state held twice. Rather than thread a
+`seq: usize` through ~15 signatures and 92 access sites, the buffers are wrapped in a `PerSeq`
+that holds two copies and resolves through a shared cursor:
+
+```rust
+struct SeqCursor(Rc<Cell<usize>>);
+struct PerSeq { bufs: [DeviceBuf; 2], cur: SeqCursor }   // Deref/DerefMut -> bufs[cur]
+```
+
+Every existing `self.h_dev.as_ptr()`, `self.y.copy_from_host(..)` and so on is unchanged — the
+cursor decides which copy. Fifteen buffers are now paired: `h_dev`, `blocks_dev`, `pre_*`,
+`prev_*`, `msg_dev`, `streams_dev`, `y`, `attn_buf`, `out_buf`, `bias_buf`, `gate_z`,
+`part_ml`, `part_acc`. With the cursor left at 0 (its only use so far) the token is
+**bit-identical**:
+
+| | before | after |
+|---|---|---|
+| 18-visit dlogit | 4.292e-05 | 4.292e-05 |
+| 48-visit dlogit | 3.862e-05 | 3.862e-05 |
+| token | 21.86–21.91 ms | 21.79 ms |
+
+`check.sh` ALL PASSED, no warnings. VRAM cost of the second copy is the buffers it touches
+(`y` 6 MiB, `bias_buf` 16 MiB, the rest a few MiB) — well inside the 2.6 GiB measured free, and
+the *visit rings* (455 MiB) are still single because `dev_visits` is the next field to pair.
+
+Remaining for batch-2: pair `dev_visits` (455 MiB, indexed by visit and used in
+`attn_finish_device`/`visit_chain`), then a host loop that runs sequence 0's visit on `stream`
+and sequence 1's on `stream2` with `cursor.select(..)` around each group and one join per visit,
+and per-sequence parity at 1/6/18/48.

@@ -884,16 +884,16 @@ struct Gpu {
     gate_in: DeviceBuf,
     /// `z = down . [norm(hidden); norm(message)]` for the two-phase message gate, one row of
     /// `rank` latents per position.
-    gate_z: DeviceBuf,
+    gate_z: PerSeq,
     gate_out: DeviceBuf,
     /// Relative-position bias on the card: the per-layer distance bank and one bias row set.
     rel_proj: Vec<Option<DeviceBuf>>,
-    bias_buf: DeviceBuf,
+    bias_buf: PerSeq,
     /// Device attention half: per-layer tables, per-visit KV/conv state, and its scratch.
     dev_attn: Vec<Option<DevAttnTables>>,
     dev_visits: Vec<Option<DevVisit>>,
-    attn_buf: DeviceBuf,
-    out_buf: DeviceBuf,
+    attn_buf: PerSeq,
+    out_buf: PerSeq,
     dyn_buf: DeviceBuf,
     /// One query position's relative state, uploaded for the bias kernel.
     rel_in: DeviceBuf,
@@ -901,22 +901,22 @@ struct Gpu {
     /// position-dependent kernels read it from memory instead of from a host argument.
     d_pos: DeviceBuf,
     /// The gated, normalised projection inputs, produced and consumed on the card.
-    streams_dev: DeviceBuf,
+    streams_dev: PerSeq,
     /// A fixed query vector for the hipGraph capture probe.
     q_probe: DeviceBuf,
     /// The token's hidden state, the loop's block snapshots, the attention residual, the
     /// MoE input and the four message vectors: everything a visit needs so that no host
     /// round trip sits between two visits.
-    h_dev: DeviceBuf,
-    blocks_dev: DeviceBuf,
+    h_dev: PerSeq,
+    blocks_dev: PerSeq,
     ffn_in_dev: DeviceBuf,
-    msg_dev: DeviceBuf,
+    msg_dev: PerSeq,
     /// The loop's pass state: the pre-loop `h` and snapshots (restored at every pass start)
     /// and the previous pass's `h` and snapshots (the context the messages read).
-    pre_hidden: DeviceBuf,
-    pre_blocks: DeviceBuf,
-    prev_hidden: DeviceBuf,
-    prev_blocks: DeviceBuf,
+    pre_hidden: PerSeq,
+    pre_blocks: PerSeq,
+    prev_hidden: PerSeq,
+    prev_blocks: PerSeq,
     /// `head.query`, one row.
     head_q_dev: DeviceBuf,
     /// The chunk MoE's epilogue output, `[CHUNK_MAX][n_embd]`.
@@ -932,10 +932,10 @@ struct Gpu {
     /// ones and the first of its own.
     n_prev_blocks: usize,
     /// Split-T attention partials: `(m, l)` and the accumulated value per split and head.
-    part_ml: DeviceBuf,
-    part_acc: DeviceBuf,
+    part_ml: PerSeq,
+    part_acc: PerSeq,
     x: DeviceBuf,
-    y: DeviceBuf,
+    y: PerSeq,
     wave_size: u32,
     /// A pinned ring for the small per-visit host-to-device uploads. Pageable
     /// `hipMemcpy` runs on the legacy default stream, which synchronises with every other
@@ -975,6 +975,45 @@ fn gemv_kernel(ctx: &EngineContext, ty: GgmlType) -> Option<(scoria_hip_rt::Kern
         GgmlType::Q6K => (ctx.infer.gemv_q6_k_f32, 2),
         _ => return None,
     })
+}
+
+/// Two copies of a buffer, selected by a shared cursor. Decode state that is per sequence (the
+/// hidden state, the block snapshots, the scratch a visit overwrites, the attention partials)
+/// is held twice so two sequences can run through the same visit chain; the host sets the cursor
+/// to the sequence it is issuing launches for, and every existing access resolves to that copy.
+/// With the cursor left at 0 the behaviour is bit-identical to a single sequence.
+#[derive(Clone)]
+struct SeqCursor(std::rc::Rc<std::cell::Cell<usize>>);
+
+impl SeqCursor {
+    fn new() -> Self {
+        Self(std::rc::Rc::new(std::cell::Cell::new(0)))
+    }
+    /// Point every per-sequence buffer at `seq`. Unused until the batch-2 host loop lands, but
+    /// it is the whole interface that loop needs.
+    #[allow(dead_code)]
+    fn select(&self, seq: usize) {
+        self.0.set(seq);
+    }
+}
+
+struct PerSeq {
+    bufs: [DeviceBuf; 2],
+    cur: SeqCursor,
+}
+
+impl std::ops::Deref for PerSeq {
+    type Target = DeviceBuf;
+    fn deref(&self) -> &DeviceBuf {
+        &self.bufs[self.cur.0.get()]
+    }
+}
+
+impl std::ops::DerefMut for PerSeq {
+    fn deref_mut(&mut self) -> &mut DeviceBuf {
+        let i = self.cur.0.get();
+        &mut self.bufs[i]
+    }
 }
 
 /// `SCORIA_SKIP_STAGE=proj,attn,...` omits those launches from a decode visit so a warm run can
@@ -2331,6 +2370,7 @@ impl Gpu {
         let stream2 = HipStream::new().expect("HIP stream 2");
         let ev_fork = scoria_hip_rt::HipEvent::new().expect("fork event");
         let ev_join = scoria_hip_rt::HipEvent::new().expect("join event");
+        let seq_cur = SeqCursor::new();
         let mut resident = 0;
         let mut out = Vec::with_capacity(layers.len());
         let mut gates: Vec<Option<[GpuGate; 4]>> = (0..layers.len()).map(|_| None).collect();
@@ -2409,24 +2449,66 @@ impl Gpu {
             rel_proj,
             // One bias block per (position, head): a chunk is `CHUNK_MAX` positions of up to
             // 2048 visible keys each.
-            bias_buf: DeviceBuf::alloc(CHUNK_MAX * 32 * 2048 * 4).expect("VRAM bias buffer"),
+            bias_buf: PerSeq {
+                bufs: [
+                    DeviceBuf::alloc(CHUNK_MAX * 32 * 2048 * 4).expect("VRAM bias buffer"),
+                    DeviceBuf::alloc(CHUNK_MAX * 32 * 2048 * 4).expect("VRAM bias buffer"),
+                ],
+                cur: seq_cur.clone(),
+            },
             rel_in: DeviceBuf::alloc(4096 * 4).expect("VRAM relative-state buffer"),
             d_pos: DeviceBuf::alloc(4).expect("VRAM position scalar"),
-            streams_dev: DeviceBuf::alloc(4 * max_out * 4).expect("VRAM stream buffer"),
+            streams_dev: PerSeq {
+                bufs: [
+                    DeviceBuf::alloc(4 * max_out * 4).expect("VRAM stream buffer"),
+                    DeviceBuf::alloc(4 * max_out * 4).expect("VRAM stream buffer"),
+                ],
+                cur: seq_cur.clone(),
+            },
             q_probe: DeviceBuf::alloc(max_out * 4).expect("VRAM probe query"),
-            part_ml: DeviceBuf::alloc(SPLITS * 64 * 2 * 4).expect("VRAM attention partials"),
-            part_acc: DeviceBuf::alloc(SPLITS * 64 * 256 * 4)
-                .expect("VRAM attention partial values"),
+            part_ml: PerSeq {
+                bufs: [
+                    DeviceBuf::alloc(SPLITS * 64 * 2 * 4).expect("VRAM attention partials"),
+                    DeviceBuf::alloc(SPLITS * 64 * 2 * 4).expect("VRAM attention partials"),
+                ],
+                cur: seq_cur.clone(),
+            },
+            part_acc: PerSeq {
+                bufs: [
+                    DeviceBuf::alloc(SPLITS * 64 * 256 * 4).expect("VRAM attention partial values"),
+                    DeviceBuf::alloc(SPLITS * 64 * 256 * 4).expect("VRAM attention partial values"),
+                ],
+                cur: seq_cur.clone(),
+            },
             dev_attn: (0..layers.len()).map(|_| None).collect(),
             dev_visits: Vec::new(),
-            attn_buf: DeviceBuf::alloc(CHUNK_MAX * max_out * 4).expect("VRAM attention buffer"),
-            out_buf: DeviceBuf::alloc(CHUNK_MAX * max_out * 4)
-                .expect("VRAM attention output buffer"),
+            attn_buf: PerSeq {
+                bufs: [
+                    DeviceBuf::alloc(CHUNK_MAX * max_out * 4).expect("VRAM attention buffer"),
+                    DeviceBuf::alloc(CHUNK_MAX * max_out * 4).expect("VRAM attention buffer"),
+                ],
+                cur: seq_cur.clone(),
+            },
+            out_buf: PerSeq {
+                bufs: [
+                    DeviceBuf::alloc(CHUNK_MAX * max_out * 4)
+                        .expect("VRAM attention output buffer"),
+                    DeviceBuf::alloc(CHUNK_MAX * max_out * 4)
+                        .expect("VRAM attention output buffer"),
+                ],
+                cur: seq_cur.clone(),
+            },
             dyn_buf: DeviceBuf::alloc(CHUNK_MAX * 64 * 2 * 4).expect("VRAM dynamic-tap buffer"),
             // Sized for a whole chunk: `apply_gate_m` uploads one (hidden, message) pair per
             // position, and a chunk has up to `CHUNK_MAX` of them.
             gate_in: DeviceBuf::alloc(CHUNK_MAX * 2 * max_in * 4).expect("VRAM gate input buffer"),
-            gate_z: DeviceBuf::alloc(CHUNK_MAX * 256 * 4).expect("VRAM gate latent buffer"),
+            gate_z: PerSeq {
+                bufs: [
+                    DeviceBuf::alloc(CHUNK_MAX * 256 * 4).expect("VRAM gate latent buffer"),
+                    DeviceBuf::alloc(CHUNK_MAX * 256 * 4).expect("VRAM gate latent buffer"),
+                ],
+                cur: seq_cur.clone(),
+            },
             gate_out: DeviceBuf::alloc(CHUNK_MAX * max_out * 4).expect("VRAM gate output buffer"),
             // `W_o` reads `n_heads * head_dim` floats, which is wider than the model's
             // hidden size, so the input buffer is sized for the widest operand.
@@ -2436,8 +2518,15 @@ impl Gpu {
                 .expect("VRAM input buffer"),
             // One batch is `top_k` expert outputs, so the output buffer is wider than a
             // single projection's.
-            y: DeviceBuf::alloc(max_out * 4 * TOP_K_FOR_BATCH * CHUNK_MAX)
-                .expect("VRAM output buffer"),
+            y: PerSeq {
+                bufs: [
+                    DeviceBuf::alloc(max_out * 4 * TOP_K_FOR_BATCH * CHUNK_MAX)
+                        .expect("VRAM output buffer"),
+                    DeviceBuf::alloc(max_out * 4 * TOP_K_FOR_BATCH * CHUNK_MAX)
+                        .expect("VRAM output buffer"),
+                ],
+                cur: seq_cur.clone(),
+            },
             ctx,
             stream,
             stream2,
@@ -2445,14 +2534,56 @@ impl Gpu {
             ev_join,
             layers: out,
             wave_size,
-            h_dev: DeviceBuf::alloc(max_in * 4).expect("VRAM hidden state"),
-            blocks_dev: DeviceBuf::alloc(8 * max_in * 4).expect("VRAM block snapshots"),
+            h_dev: PerSeq {
+                bufs: [
+                    DeviceBuf::alloc(max_in * 4).expect("VRAM hidden state"),
+                    DeviceBuf::alloc(max_in * 4).expect("VRAM hidden state"),
+                ],
+                cur: seq_cur.clone(),
+            },
+            blocks_dev: PerSeq {
+                bufs: [
+                    DeviceBuf::alloc(8 * max_in * 4).expect("VRAM block snapshots"),
+                    DeviceBuf::alloc(8 * max_in * 4).expect("VRAM block snapshots"),
+                ],
+                cur: seq_cur.clone(),
+            },
             ffn_in_dev: DeviceBuf::alloc(max_in * 4).expect("VRAM MoE input"),
-            msg_dev: DeviceBuf::alloc(4 * max_in * 4).expect("VRAM message vectors"),
-            pre_hidden: DeviceBuf::alloc(max_in * 4).expect("VRAM pre-loop hidden"),
-            pre_blocks: DeviceBuf::alloc(8 * max_in * 4).expect("VRAM pre-loop snapshots"),
-            prev_hidden: DeviceBuf::alloc(max_in * 4).expect("VRAM previous-pass hidden"),
-            prev_blocks: DeviceBuf::alloc(8 * max_in * 4).expect("VRAM previous-pass snapshots"),
+            msg_dev: PerSeq {
+                bufs: [
+                    DeviceBuf::alloc(4 * max_in * 4).expect("VRAM message vectors"),
+                    DeviceBuf::alloc(4 * max_in * 4).expect("VRAM message vectors"),
+                ],
+                cur: seq_cur.clone(),
+            },
+            pre_hidden: PerSeq {
+                bufs: [
+                    DeviceBuf::alloc(max_in * 4).expect("VRAM pre-loop hidden"),
+                    DeviceBuf::alloc(max_in * 4).expect("VRAM pre-loop hidden"),
+                ],
+                cur: seq_cur.clone(),
+            },
+            pre_blocks: PerSeq {
+                bufs: [
+                    DeviceBuf::alloc(8 * max_in * 4).expect("VRAM pre-loop snapshots"),
+                    DeviceBuf::alloc(8 * max_in * 4).expect("VRAM pre-loop snapshots"),
+                ],
+                cur: seq_cur.clone(),
+            },
+            prev_hidden: PerSeq {
+                bufs: [
+                    DeviceBuf::alloc(max_in * 4).expect("VRAM previous-pass hidden"),
+                    DeviceBuf::alloc(max_in * 4).expect("VRAM previous-pass hidden"),
+                ],
+                cur: seq_cur.clone(),
+            },
+            prev_blocks: PerSeq {
+                bufs: [
+                    DeviceBuf::alloc(8 * max_in * 4).expect("VRAM previous-pass snapshots"),
+                    DeviceBuf::alloc(8 * max_in * 4).expect("VRAM previous-pass snapshots"),
+                ],
+                cur: seq_cur.clone(),
+            },
             head_q_dev: DeviceBuf::alloc(max_in * 4).expect("VRAM head query"),
             chunk_out: DeviceBuf::alloc(CHUNK_MAX * max_in * 4).expect("VRAM chunk output"),
             chunk_stage: scoria_hip_rt::PinnedBuf::alloc(2 * CHUNK_MAX * max_in * 4)
