@@ -844,6 +844,9 @@ struct Gpu {
     dyn_buf: DeviceBuf,
     /// One query position's relative state, uploaded for the bias kernel.
     rel_in: DeviceBuf,
+    /// The 0-based key index of the position being decoded, written once per token so the
+    /// position-dependent kernels read it from memory instead of from a host argument.
+    d_pos: DeviceBuf,
     x: DeviceBuf,
     y: DeviceBuf,
     wave_size: u32,
@@ -993,6 +996,7 @@ impl Gpu {
             // 2048 visible keys each.
             bias_buf: DeviceBuf::alloc(CHUNK_MAX * 32 * 2048 * 4).expect("VRAM bias buffer"),
             rel_in: DeviceBuf::alloc(4096 * 4).expect("VRAM relative-state buffer"),
+            d_pos: DeviceBuf::alloc(4).expect("VRAM position scalar"),
             dev_attn: (0..layers.len()).map(|_| None).collect(),
             dev_visits: Vec::new(),
             attn_buf: DeviceBuf::alloc(CHUNK_MAX * max_out * 4).expect("VRAM attention buffer"),
@@ -1710,8 +1714,9 @@ impl Gpu {
         // 9. Relative-position bias, from the resident relative state.
         let bias = {
             let rel_ptr = unsafe { (self.y.as_ptr() as *mut u8).add(off[3] * 4) as *mut c_void };
+            let window = if sliding { rel_extent } else { 0 };
             self.rel_bias_at(
-                layer, rel_ptr, n_heads, d_rel, rel_extent, kv_pos, first, n_k,
+                layer, rel_ptr, n_heads, d_rel, rel_extent, kv_pos, capacity, window, 0,
             )?
         };
         if bias.len() != n_heads * n_k {
@@ -1731,14 +1736,14 @@ impl Gpu {
             let mut arg_sink =
                 unsafe { (self.y.as_ptr() as *mut u8).add(off[5] * 4) as *mut c_void };
             let mut arg_out = self.attn_buf.as_ptr();
-            let mut pos_u = kv_pos as u32;
+            let mut pos_p = self.d_pos.as_ptr();
             let mut n_heads_u = n_heads as u32;
             let mut n_kv_u = kv_heads as u32;
             let mut head_dim_u = head_dim as u32;
             let mut window = if sliding { rel_extent as u32 } else { 0u32 };
             let mut cap_u = cap as u32;
-            let mut first_u = first as u32;
             let mut nk_u = n_k as u32;
+            let mut pad_u = 0u32;
             let mut args: [*mut c_void; 14] = [
                 &mut arg_q as *mut *mut c_void as *mut c_void,
                 &mut arg_k as *mut *mut c_void as *mut c_void,
@@ -1746,14 +1751,14 @@ impl Gpu {
                 &mut arg_bias as *mut *mut c_void as *mut c_void,
                 &mut arg_sink as *mut *mut c_void as *mut c_void,
                 &mut arg_out as *mut *mut c_void as *mut c_void,
-                &mut pos_u as *mut u32 as *mut c_void,
+                &mut pos_p as *mut *mut c_void as *mut c_void,
                 &mut n_heads_u as *mut u32 as *mut c_void,
                 &mut n_kv_u as *mut u32 as *mut c_void,
                 &mut head_dim_u as *mut u32 as *mut c_void,
                 &mut window as *mut u32 as *mut c_void,
                 &mut cap_u as *mut u32 as *mut c_void,
-                &mut first_u as *mut u32 as *mut c_void,
                 &mut nk_u as *mut u32 as *mut c_void,
+                &mut pad_u as *mut u32 as *mut c_void,
             ];
             unsafe {
                 self.ctx
@@ -1884,10 +1889,12 @@ impl Gpu {
         n_heads: usize,
         d_rel: usize,
         rel_extent: usize,
-        pos: usize,
-        first: usize,
-        n_k: usize,
+        kv_pos: usize,
+        window: usize,
     ) -> Option<Vec<f32>> {
+        // The row length the caller will index with: `min(kv_pos + 1, window)`, matching both
+        // the kernel and the host's `visible`.
+        let n_k = (kv_pos + 1).min(if window != 0 { window } else { usize::MAX });
         if n_k == 0 || n_k > 4096 || n_heads * n_k * 4 > self.bias_buf.bytes() {
             return None;
         }
@@ -1897,7 +1904,9 @@ impl Gpu {
             })
             .ok()?;
         let rel_ptr = self.rel_in.as_ptr();
-        self.rel_bias_at(layer, rel_ptr, n_heads, d_rel, rel_extent, pos, first, n_k)
+        self.rel_bias_at(
+            layer, rel_ptr, n_heads, d_rel, rel_extent, kv_pos, 0, window, 0,
+        )
     }
 
     /// The bias launch reading the relative state straight out of the device buffer that
@@ -1910,31 +1919,42 @@ impl Gpu {
         n_heads: usize,
         d_rel: usize,
         rel_extent: usize,
-        pos: usize,
-        first: usize,
-        n_k: usize,
+        kv_pos: usize,
+        capacity: usize,
+        window: usize,
+        n_more: usize,
     ) -> Option<Vec<f32>> {
-        if n_k == 0 || n_k > 4096 || n_heads * n_k * 4 > self.bias_buf.bytes() {
+        let span = if window != 0 { window } else { capacity };
+        let n_k = (kv_pos + 1).min(span).max(1);
+        if n_k > 4096 || n_heads * n_k * 4 > self.bias_buf.bytes() {
             return None;
         }
+        self.d_pos
+            .copy_from_host(unsafe {
+                std::slice::from_raw_parts(&kv_pos as *const usize as *const u8, 4)
+            })
+            .ok()?;
         let mut arg_rel = rel_ptr;
         let mut arg_proj = self.rel_proj.get(layer)?.as_ref()?.as_ptr();
         let mut arg_bias = self.bias_buf.as_ptr();
         let mut n_heads_u = n_heads as u32;
         let mut d_rel_u = d_rel as u32;
         let mut extent_u = rel_extent as u32;
-        let mut pos_u = pos as u32;
-        let mut first_u = first as u32;
+        let mut pos_p = self.d_pos.as_ptr();
+        let mut cap_u = capacity as u32;
+        let mut window_u = window as u32;
         let mut nk_u = n_k as u32;
-        let mut args: [*mut c_void; 9] = [
+        let _ = n_more;
+        let mut args: [*mut c_void; 10] = [
             &mut arg_rel as *mut *mut c_void as *mut c_void,
             &mut arg_proj as *mut *mut c_void as *mut c_void,
             &mut arg_bias as *mut *mut c_void as *mut c_void,
             &mut n_heads_u as *mut u32 as *mut c_void,
             &mut d_rel_u as *mut u32 as *mut c_void,
             &mut extent_u as *mut u32 as *mut c_void,
-            &mut pos_u as *mut u32 as *mut c_void,
-            &mut first_u as *mut u32 as *mut c_void,
+            &mut pos_p as *mut *mut c_void as *mut c_void,
+            &mut cap_u as *mut u32 as *mut c_void,
+            &mut window_u as *mut u32 as *mut c_void,
             &mut nk_u as *mut u32 as *mut c_void,
         ];
         unsafe {
@@ -3883,18 +3903,24 @@ impl Model {
         let pos_k: Vec<usize> = (first_visible..=kv_pos).collect();
         let t_bias = std::time::Instant::now();
         let mut bias = vec![0f32; n_heads * visible];
-        let device_bias = self.gpu.as_mut().and_then(|g| {
-            g.rel_bias_device(
-                layer,
-                &rel,
-                n_heads,
-                lw.d_rel,
-                lw.rel_extent,
-                kv_pos,
-                first_visible,
-                visible,
-            )
-        });
+        // Only when the window is the model's own: a `configure_kv` override changes what the
+        // host considers visible, and the device kernel derives it independently.
+        let device_bias = if self.kv_window_override.is_none() {
+            let window = if lw.sliding { lw.rel_extent } else { 0 };
+            self.gpu.as_mut().and_then(|g| {
+                g.rel_bias_device(
+                    layer,
+                    &rel,
+                    n_heads,
+                    lw.d_rel,
+                    lw.rel_extent,
+                    kv_pos,
+                    window,
+                )
+            })
+        } else {
+            None
+        };
         match device_bias {
             Some(b) => bias = b,
             None => relative_bias(

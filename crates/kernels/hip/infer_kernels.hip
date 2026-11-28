@@ -5052,19 +5052,29 @@ extern "C" __global__ void inkling2_conv4_dyn_f32(float* __restrict__ x,
 //   bias[h][i] = rel_states[h] . bank[.., dist] with dist = pos - (first + i),
 // and zero outside `[0, rel_extent)`. This is `inkling2_attn::relative_bias` transcribed:
 // the bank is the GGUF tensor as stored, so entry (r, distance) is `distance * d_rel + r`.
+// The query position is read from device memory (`pos_in` holds the 0-based key index), so a
+// captured graph replays the same launch with a new position instead of needing the host to
+// rewrite a scalar argument.
 extern "C" __global__ void inkling2_rel_bias_f32(const float* __restrict__ rel_states,
                                                  const float* __restrict__ proj,
                                                  float* __restrict__ bias,
                                                  unsigned n_heads,
                                                  unsigned d_rel,
                                                  unsigned rel_extent,
-                                                 unsigned pos,
-                                                 unsigned first,
-                                                 unsigned n_k) {
+                                                 const unsigned* __restrict__ pos_in,
+                                                 unsigned capacity,
+                                                 unsigned window,
+                                                 unsigned nk_stride) {
     unsigned h = blockIdx.x;
     if (h >= n_heads) return;
+    unsigned pos = *pos_in;
+    // `window == 0 && capacity == 0` means unbounded history.
+    unsigned span = window ? window : (capacity ? capacity : 0xFFFFFFFFu);
+    unsigned first = (pos + 1 > span) ? (pos + 1 - span) : 0u;
+    unsigned n_k = pos + 1 - first;
+    if (n_k > nk_stride) n_k = nk_stride;
     const float* rs = rel_states + (size_t)h * d_rel;
-    float* row = bias + (size_t)h * n_k;
+    float* row = bias + (size_t)h * nk_stride;
     for (unsigned i = threadIdx.x; i < n_k; i += blockDim.x) {
         unsigned t = first + i;
         if (t > pos) {
@@ -5093,18 +5103,24 @@ extern "C" __global__ void inkling2_attn_decode_ring_f32(const float* __restrict
                                                          const float* __restrict__ bias,
                                                          const float* __restrict__ sink,
                                                          float* __restrict__ out,
-                                                         unsigned pos,
+                                                         const unsigned* __restrict__ pos_in,
                                                          unsigned n_heads,
                                                          unsigned n_kv_heads,
                                                          unsigned head_dim,
                                                          unsigned window,
                                                          unsigned capacity,
-                                                         unsigned first,
-                                                         unsigned n_k) {
+                                                         unsigned nk_stride) {
     unsigned q_head = blockIdx.x;
     if (q_head >= n_heads) return;
     unsigned lane = threadIdx.x;
     if (lane >= SCORIA_WAVE_SIZE) return;
+    unsigned pos = *pos_in;
+    // `window == 0 && capacity == 0` means unbounded history (`span` is then effectively
+    // infinite); with a ring it is the ring's width.
+    unsigned span = window ? window : (capacity ? capacity : 0xFFFFFFFFu);
+    unsigned first = (pos + 1 > span) ? (pos + 1 - span) : 0u;
+    unsigned n_k = pos + 1 - first;
+    if (n_k > nk_stride) n_k = nk_stride;
 
     unsigned kv_group = n_heads / n_kv_heads;
     unsigned kv_head = q_head / kv_group;
@@ -5122,7 +5138,7 @@ extern "C" __global__ void inkling2_attn_decode_ring_f32(const float* __restrict
     float sink_v = sink[q_head];
     float m_i = sink_v;
     float l_i = 1.0f;
-    const float* bias_row = bias + (size_t)q_head * n_k;
+    const float* bias_row = bias + (size_t)q_head * nk_stride;
 
     for (unsigned t = first; t <= pos; ++t) {
         if (window != 0u && (pos - t) >= window) continue;

@@ -3723,6 +3723,9 @@ fn adversarial_inkling2_device_attention_half() {
         let mut d_q = DeviceBuf::alloc(q.len() * 4).unwrap();
         let mut d_sink = DeviceBuf::alloc(sink.len() * 4).unwrap();
         let d_out = DeviceBuf::alloc(want.len() * 4).unwrap();
+        // The position is read from device memory now.
+        let mut d_pos = DeviceBuf::alloc(4).unwrap();
+        d_pos.copy_from_host(to_bytes(&[pos as u32])).unwrap();
         d_rel_v.copy_from_host(to_bytes(&rel)).unwrap();
         d_proj.copy_from_host(to_bytes(&proj)).unwrap();
         d_k.copy_from_host(to_bytes(&k_cache)).unwrap();
@@ -3742,8 +3745,9 @@ fn adversarial_inkling2_device_attention_half() {
                 ArgVal::U32(n_heads as u32),
                 ArgVal::U32(d_rel as u32),
                 ArgVal::U32(rel_extent as u32),
-                ArgVal::U32(pos as u32),
-                ArgVal::U32(first as u32),
+                ArgVal::Ptr(d_pos.as_ptr()),
+                ArgVal::U32(capacity as u32),
+                ArgVal::U32(0),
                 ArgVal::U32(visible as u32),
             ],
         );
@@ -3760,13 +3764,12 @@ fn adversarial_inkling2_device_attention_half() {
                 ArgVal::Ptr(d_bias.as_ptr()),
                 ArgVal::Ptr(d_sink.as_ptr()),
                 ArgVal::Ptr(d_out.as_ptr()),
-                ArgVal::U32(pos as u32),
+                ArgVal::Ptr(d_pos.as_ptr()),
                 ArgVal::U32(n_heads as u32),
                 ArgVal::U32(n_kv_heads as u32),
                 ArgVal::U32(head_dim as u32),
                 ArgVal::U32(0),
                 ArgVal::U32(capacity as u32),
-                ArgVal::U32(first as u32),
                 ArgVal::U32(visible as u32),
             ],
         );
@@ -3781,7 +3784,9 @@ fn adversarial_inkling2_device_attention_half() {
         for (i, (a, b)) in want.iter().zip(&got).enumerate() {
             assert!(
                 (a - b).abs() <= 1e-5 * a.abs().max(1.0),
-                "decode_ring at {i} (pos={pos}, cap={capacity}): {a} vs {b}"
+                "decode_ring at {i} (pos={pos}, cap={capacity}, visible={visible}): want {a} got {b}; want[0..3]={:?} got[0..3]={:?}",
+                &want[0..3.min(want.len())],
+                &got[0..3.min(got.len())]
             );
         }
         let _ = l2_clip;
