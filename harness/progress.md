@@ -700,3 +700,22 @@ would capture fragments with host work between them. The remaining work is mecha
 `add_inplace_f32` and `rmsnorm_f32`), let the MoE read and write device buffers directly, and
 compute `pos`/`tau` from a device scalar — then the 48-visit sequence plus the head is one
 capture.
+
+## 2026-11-28 — fusing the ffn tail: neutral on time, and that is the diagnostic
+The ffn message gate, the MoE input RMSNorm and the expert sequence now run as **one** launch
+stream with a single synchronisation: the gate writes `gate_out`, the norm rewrites it in place,
+and `run_moe_indirect_at` reads it from there (it gained a device-input path, so the per-visit
+H2D of the MoE input is gone). Parity is unchanged (3.6e-05 at 48 visits, 7.6e-06 at 6, greedy
+`" Paris."`, `check.sh` ALL PASSED).
+
+**It did not make decode faster: 0.059 s/token before and after.** That is the useful result.
+Removing one of two per-visit synchronisations moved nothing, so synchronisation is not what
+dominates; 0.059 / 48 = **1.23 ms per visit against ~18 kernel launches per visit** points at
+launch overhead instead. Every launch goes through `hipModuleLaunchKernel` with nine host-side
+argument pointers, ~15-20 us each, which is 0.3-0.4 ms of a 1.23 ms visit before any arithmetic.
+
+That is precisely what a hipGraph replaces: one launch for the whole token instead of ~900.
+The host stages that remain between launches (`attn_tail`'s residual add and block-residual
+query, `moe_input`'s norm on the non-fused path) are the last thing standing between the
+current code and a single captured sequence, and `inkling2_block_attn_f32`, `add_inplace_f32`
+and `rmsnorm_f32` are all in place to replace them.
