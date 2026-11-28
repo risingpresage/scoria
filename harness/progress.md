@@ -626,3 +626,24 @@ per-position stride so their six launches cover the whole chunk.
 Reverted again: a wash does not justify the extra code. The committed state is decode
 **0.059 s/token (16.8 tok/s)** and prefill **0.041 s/token (24.35 tok/s)** at length 128, both
 verified with `check.sh` green.
+
+## 2026-11-28 — position-parallel attention chain kernels (groundwork, no throughput claim)
+Nine kernels now take `grid.y = position` so a chunk can issue one launch per stage instead of
+one per position: `q_prep`, `rel_prep`, `conv4`, `conv4_dyn`, `head_clip`, `head_rmsnorm`,
+`rel_bias`, `attn_decode_ring`, `mul_sigmoid`. The two convolution variants walk the chunk
+inside the kernel, carrying the three taps in registers and writing the cache image back, which
+is what keeps a chunk's convolution exact without a launch per position. All have 0 spills and
+7-24 VGPRs; `gfx1201` and `gfx942` ISA tests green; `check.sh` ALL PASSED.
+
+`adversarial_inkling2_chunk_attention_kernels` compares every one against the per-position
+kernel it replaces (which is itself oracle-checked against the host references): prep with
+`pos0=0, alpha=0.05, floor=8`, static and dynamic convolution over four positions **with the
+cache image compared word for word**, and bias plus ring attention at `pos0=5, capacity=8,
+window=8`. It failed once in the full suite and passed alone — the buffer for the bias rows was
+uninitialised past each row's `n_k`, so the comparison was reading another test's leftovers.
+Zeroing it makes the test also assert that the kernel writes nothing beyond `n_k`.
+
+**Not wired yet.** `chunk_visit` still runs the host half; with these kernels the wiring is six
+projection launches into region-major device buffers, one kv-append-ring kernel, then the ten
+chain launches and a single download — ~16 launches per visit instead of ~448, which is the
+change that should finally make prefill beat decode by 2x.
