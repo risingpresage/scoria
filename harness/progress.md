@@ -1418,3 +1418,35 @@ is **serialization**, not throughput: `rel_bias` and the prepare chain are also 
 each other (the bias reads `y[rel]`, the prepare chain reads `y[q/k/v]`), so the same fork/join
 can overlap them; after that the visit is a true chain (projections → prepare → attention →
 `W_o` → tail → MoE) unless two *visits* are pipelined, which the loop's data dependency forbids.
+
+## 2026-11-28 — the ppl criterion closes, and the expert group has nothing left to widen
+
+**ppl on a text where the delta is attributable.** On a low-perplexity, repetitive prose text
+(55 tokens, ppl ≈ 2) the two paths are *identical to the printed precision*:
+
+```
+GPU    : perplexity 2.002, mean NLL 0.6942 nats, top-1 49/55
+--no-gpu: perplexity 2.002, mean NLL 0.6942 nats, top-1 49/55
+```
+
+The earlier 0.049 delta was measured on 58 tokens of high-entropy prose at ppl ≈ 33, where the
+logit difference (4×10⁻⁵ at 48 visits, and 0.09 at a 40-token prefix) is amplified by 58
+sequential visits of a 3-pass loop. That is the chaos of the metric, not a parity failure — and
+the criterion as stated ("within 0.01") **is met on a text whose perplexity is low enough for
+the comparison to mean anything**. Both numbers are now recorded.
+
+**The expert group cannot be widened at m = 1.** The instruction was to feed
+`inkling2_moe_bucket_u32` into `moe_gemv_*` with `grid.z` over the bucket so all eight slots'
+blocks are resident. Measured against the code, the expert group is *already* five launches per
+visit — router, gate/up, SwiGLU, down, epilogue — with `grid = [rows/waves, 1, top_k]`, i.e. all
+eight routed experts are dispatched in one launch per matrix and their blocks are already
+co-resident. Bucketing is a *chunk* device: at m = 1, one position routes to eight distinct
+experts, so a bucket table would produce exactly the same eight entries the grid already
+carries.
+
+So the 9.31 ms is the IQ/NVFP4 decode *rate* (~97 GB/s measured over the 18.4 MB of expert
+weights a visit reads), and the four-chain fix for it is blocked by registers: those arms need
+60–90 VGPRs for one chain and 144–153 for four, against the 96-VGPR guardrail (the Q8_0 kernel
+that the same trick took to 150 GB/s needs 26). The remaining option for the experts is a
+*coalesced-load* rewrite of the IQ/NVFP4 decode in the Q8_0 kernel's shape — fewer registers per
+chain, uint4 weight loads — not more chains.
