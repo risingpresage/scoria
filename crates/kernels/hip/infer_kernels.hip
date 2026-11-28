@@ -5527,3 +5527,106 @@ extern "C" __global__ void inkling2_kv_append_ring_chunk(const float* __restrict
         vd[i] = vs[i];
     }
 }
+
+// The loop's block-residual attention, on the card: `n_q` learned queries attending over the
+// `n_blocks` block snapshots plus the current hidden state, each RMS-normalised, with a
+// non-causal softmax and a convex combination. Mirrors `inkling2_model::block_attention`,
+// which is the oracle. One workgroup per query; the per-snapshot RMS scales are recomputed by
+// every query block (deterministic and cheap next to the dots) so that no state has to be
+// carried between launches, which is what makes this capturable.
+extern "C" __global__ void inkling2_block_attn_f32(const float* __restrict__ queries,
+                                                    const float* __restrict__ blocks,
+                                                    const float* __restrict__ partial,
+                                                    float* __restrict__ out,
+                                                    unsigned n_q,
+                                                    unsigned n_blocks,
+                                                    unsigned n_embd,
+                                                    float eps) {
+    // One slot per thread: the reduction is a whole-block tree, so `s_ss[tid]` is indexed by
+    // the thread id, not by the snapshot. Sizing these 8 (one per snapshot) wrote past the
+    // arrays and corrupted the weights.
+    __shared__ float s_ss[256];
+    __shared__ float s_dot[256];
+    __shared__ float s_w[9];
+    unsigned qi = blockIdx.x;
+    if (qi >= n_q || n_blocks + 1u > 8u) return;
+    unsigned tid = threadIdx.x;
+    unsigned nthr = blockDim.x;
+    unsigned nb = n_blocks + 1u;
+    const float* q = queries + (size_t)qi * n_embd;
+
+    // Sum of squares of every snapshot, then its inverse RMS.
+    float ss[8];
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) ss[b] = 0.0f;
+    for (unsigned i = tid; i < n_embd; i += nthr) {
+        float v = partial[i];
+        ss[n_blocks] += v * v;
+        for (unsigned b = 0; b < n_blocks; ++b) {
+            float w = blocks[(size_t)b * n_embd + i];
+            ss[b] += w * w;
+        }
+    }
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        // Reduce one snapshot at a time through the shared array.
+        s_ss[tid] = ss[b];
+        __syncthreads();
+        for (unsigned stride = nthr >> 1; stride > 0u; stride >>= 1) {
+            if (tid < stride) s_ss[tid] += s_ss[tid + stride];
+            __syncthreads();
+        }
+        ss[b] = s_ss[0];
+        __syncthreads();
+    }
+
+    float scale = rsqrtf((float)n_embd);
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        float inv = rsqrtf(ss[b] / (float)n_embd + eps);
+        float dot = 0.0f;
+        if ((unsigned)b < n_blocks) {
+            for (unsigned i = tid; i < n_embd; i += nthr) {
+                dot += q[i] * blocks[(size_t)b * n_embd + i] * inv;
+            }
+        } else if ((unsigned)b == n_blocks) {
+            for (unsigned i = tid; i < n_embd; i += nthr) {
+                dot += q[i] * partial[i] * inv;
+            }
+        }
+        if ((unsigned)b <= n_blocks) {
+            s_dot[tid] = dot;
+            __syncthreads();
+            for (unsigned stride = nthr >> 1; stride > 0u; stride >>= 1) {
+                if (tid < stride) s_dot[tid] += s_dot[tid + stride];
+                __syncthreads();
+            }
+            dot = s_dot[0];
+            __syncthreads();
+            if (tid == 0) s_w[b] = dot * scale;
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        float mx = s_w[0];
+        for (unsigned b = 1; b < nb; ++b) mx = fmaxf(mx, s_w[b]);
+        float sum = 0.0f;
+        for (unsigned b = 0; b < nb; ++b) {
+            s_w[b] = expf(s_w[b] - mx);
+            sum += s_w[b];
+        }
+        float inv = 1.0f / sum;
+        for (unsigned b = 0; b < nb; ++b) s_w[b] *= inv;
+    }
+    __syncthreads();
+
+    float* o = out + (size_t)qi * n_embd;
+    for (unsigned i = tid; i < n_embd; i += nthr) {
+        float acc = s_w[n_blocks] * partial[i] * rsqrtf(ss[n_blocks] / (float)n_embd + eps);
+        for (unsigned b = 0; b < n_blocks; ++b) {
+            acc += s_w[b] * blocks[(size_t)b * n_embd + i] * rsqrtf(ss[b] / (float)n_embd + eps);
+        }
+        o[i] = acc;
+    }
+}

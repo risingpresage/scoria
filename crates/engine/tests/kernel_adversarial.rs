@@ -4100,3 +4100,96 @@ fn adversarial_inkling2_chunk_attention_kernels() {
 fn kvdim_or(kv_dim: usize, _dyn: bool) -> usize {
     kv_dim
 }
+
+/// The device block-residual attention against `inkling2_model::block_attention` (the oracle):
+/// `n_q` queries over the block snapshots plus the partial vector, each RMS-normalised, with a
+/// non-causal softmax and a convex combination.
+#[test]
+fn adversarial_inkling2_block_attention() {
+    let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
+    let stream = HipStream::new().expect("HipStream::new");
+    let eps = 1e-6f32;
+    for &(n_q, n_blocks, n_embd) in &[(1usize, 0usize, 64usize), (3, 4, 1024), (4, 3, 2304)] {
+        let blocks: Vec<f32> = (0..n_blocks * n_embd)
+            .map(|i| (((i * 13 + 5) % 61) as f32 - 30.0) * 0.03)
+            .collect();
+        let partial: Vec<f32> = (0..n_embd)
+            .map(|i| (((i * 29 + 7) % 37) as f32 - 18.0) * 0.02)
+            .collect();
+        let queries: Vec<f32> = (0..n_q * n_embd)
+            .map(|i| (((i * 17 + 3) % 43) as f32 - 21.0) * 0.02)
+            .collect();
+        // Reference: the same arithmetic in Rust, transcribed from `block_attention`.
+        let mut want = vec![0f32; n_q * n_embd];
+        {
+            let mut stacked: Vec<Vec<f32>> = (0..n_blocks)
+                .map(|b| blocks[b * n_embd..(b + 1) * n_embd].to_vec())
+                .collect();
+            stacked.push(partial.clone());
+            for v in stacked.iter_mut() {
+                scoria_engine::inkling2_attn::unweighted_rmsnorm(v, eps);
+            }
+            let scale = (n_embd as f32).sqrt().recip();
+            for qi in 0..n_q {
+                let q = &queries[qi * n_embd..(qi + 1) * n_embd];
+                let mut w: Vec<f32> = stacked
+                    .iter()
+                    .map(|v| q.iter().zip(v).map(|(a, b)| a * b).sum::<f32>() * scale)
+                    .collect();
+                let mx = w.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0f32;
+                for v in w.iter_mut() {
+                    *v = (*v - mx).exp();
+                    sum += *v;
+                }
+                let inv = 1.0 / sum;
+                for v in w.iter_mut() {
+                    *v *= inv;
+                }
+                for (b, v) in stacked.iter().enumerate() {
+                    for (o, vi) in want[qi * n_embd..(qi + 1) * n_embd].iter_mut().zip(v) {
+                        *o += w[b] * vi;
+                    }
+                }
+            }
+        }
+
+        let mut d_q = DeviceBuf::alloc(queries.len() * 4).unwrap();
+        let mut d_b = DeviceBuf::alloc(blocks.len().max(4) * 4).unwrap();
+        let mut d_p = DeviceBuf::alloc(partial.len() * 4).unwrap();
+        let d_o = DeviceBuf::alloc(want.len() * 4).unwrap();
+        d_q.copy_from_host(to_bytes(&queries)).unwrap();
+        if !blocks.is_empty() {
+            d_b.copy_from_host(to_bytes(&blocks)).unwrap();
+        }
+        d_p.copy_from_host(to_bytes(&partial)).unwrap();
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.block_attn_f32,
+            [n_q as u32, 1, 1],
+            [256, 1, 1],
+            vec![
+                ArgVal::Ptr(d_q.as_ptr()),
+                ArgVal::Ptr(d_b.as_ptr()),
+                ArgVal::Ptr(d_p.as_ptr()),
+                ArgVal::Ptr(d_o.as_ptr()),
+                ArgVal::U32(n_q as u32),
+                ArgVal::U32(n_blocks as u32),
+                ArgVal::U32(n_embd as u32),
+                ArgVal::F32(eps),
+            ],
+        );
+        stream.synchronize().unwrap();
+        let mut got = vec![0f32; want.len()];
+        d_o.copy_to_host(to_bytes_mut(&mut got)).unwrap();
+        // A convex combination of unit-RMS vectors: compare against the magnitude, not 1e-5 of
+        // an absolute value that can be ~1.
+        for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-4 * a.abs().max(1.0),
+                "block_attn (n_q={n_q}, blocks={n_blocks}, embd={n_embd}) at {i}: {a} vs {b}"
+            );
+        }
+    }
+}
