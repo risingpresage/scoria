@@ -656,6 +656,9 @@ const TOP_K_FOR_BATCH: usize = 8;
 const CHUNK_MAX: usize = 64;
 /// Blocks for the first argmax stage, matching `qwen2`'s decode sampler.
 const ARGMAX_STAGE1_BLOCKS: u32 = 64;
+/// Key-range splits per query head in the decode attention: with 24 heads this puts ~96 waves
+/// in flight instead of 24, which is what the serial single-wave form is limited by.
+const SPLITS: usize = 4;
 
 /// One projection weight, resident in the encoding the checkpoint stores it in.
 ///
@@ -847,6 +850,9 @@ struct Gpu {
     /// The 0-based key index of the position being decoded, written once per token so the
     /// position-dependent kernels read it from memory instead of from a host argument.
     d_pos: DeviceBuf,
+    /// Split-T attention partials: `(m, l)` and the accumulated value per split and head.
+    part_ml: DeviceBuf,
+    part_acc: DeviceBuf,
     x: DeviceBuf,
     y: DeviceBuf,
     wave_size: u32,
@@ -997,6 +1003,9 @@ impl Gpu {
             bias_buf: DeviceBuf::alloc(CHUNK_MAX * 32 * 2048 * 4).expect("VRAM bias buffer"),
             rel_in: DeviceBuf::alloc(4096 * 4).expect("VRAM relative-state buffer"),
             d_pos: DeviceBuf::alloc(4).expect("VRAM position scalar"),
+            part_ml: DeviceBuf::alloc(SPLITS * 64 * 2 * 4).expect("VRAM attention partials"),
+            part_acc: DeviceBuf::alloc(SPLITS * 64 * 256 * 4)
+                .expect("VRAM attention partial values"),
             dev_attn: (0..layers.len()).map(|_| None).collect(),
             dev_visits: Vec::new(),
             attn_buf: DeviceBuf::alloc(CHUNK_MAX * max_out * 4).expect("VRAM attention buffer"),
@@ -1735,7 +1744,8 @@ impl Gpu {
             let mut arg_bias = self.bias_buf.as_ptr();
             let mut arg_sink =
                 unsafe { (self.y.as_ptr() as *mut u8).add(off[5] * 4) as *mut c_void };
-            let mut arg_out = self.attn_buf.as_ptr();
+            let mut arg_ml = self.part_ml.as_ptr();
+            let mut arg_pacc = self.part_acc.as_ptr();
             let mut pos_p = self.d_pos.as_ptr();
             let mut n_heads_u = n_heads as u32;
             let mut n_kv_u = kv_heads as u32;
@@ -1743,14 +1753,15 @@ impl Gpu {
             let mut window = if sliding { rel_extent as u32 } else { 0u32 };
             let mut cap_u = cap as u32;
             let mut nk_u = n_k as u32;
-            let mut pad_u = 0u32;
-            let mut args: [*mut c_void; 14] = [
+            let mut splits_u = SPLITS as u32;
+            let mut args: [*mut c_void; 15] = [
                 &mut arg_q as *mut *mut c_void as *mut c_void,
                 &mut arg_k as *mut *mut c_void as *mut c_void,
                 &mut arg_v as *mut *mut c_void as *mut c_void,
                 &mut arg_bias as *mut *mut c_void as *mut c_void,
                 &mut arg_sink as *mut *mut c_void as *mut c_void,
-                &mut arg_out as *mut *mut c_void as *mut c_void,
+                &mut arg_ml as *mut *mut c_void as *mut c_void,
+                &mut arg_pacc as *mut *mut c_void as *mut c_void,
                 &mut pos_p as *mut *mut c_void as *mut c_void,
                 &mut n_heads_u as *mut u32 as *mut c_void,
                 &mut n_kv_u as *mut u32 as *mut c_void,
@@ -1758,13 +1769,43 @@ impl Gpu {
                 &mut window as *mut u32 as *mut c_void,
                 &mut cap_u as *mut u32 as *mut c_void,
                 &mut nk_u as *mut u32 as *mut c_void,
-                &mut pad_u as *mut u32 as *mut c_void,
+                &mut splits_u as *mut u32 as *mut c_void,
             ];
             unsafe {
                 self.ctx
                     .infer_module
                     .launch_handle(
-                        self.ctx.infer.inkling2_attn_decode_ring_f32,
+                        self.ctx.infer.attn_decode_ring_split_f32,
+                        [n_heads as u32, SPLITS as u32, 1],
+                        [32, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+        // Merge the splits into the attention output.
+        {
+            let mut arg_ml = self.part_ml.as_ptr();
+            let mut arg_acc = self.part_acc.as_ptr();
+            let mut arg_out = self.attn_buf.as_ptr();
+            let mut n_heads_u = n_heads as u32;
+            let mut head_dim_u = head_dim as u32;
+            let mut splits_u = SPLITS as u32;
+            let mut args: [*mut c_void; 6] = [
+                &mut arg_ml as *mut *mut c_void as *mut c_void,
+                &mut arg_acc as *mut *mut c_void as *mut c_void,
+                &mut arg_out as *mut *mut c_void as *mut c_void,
+                &mut n_heads_u as *mut u32 as *mut c_void,
+                &mut head_dim_u as *mut u32 as *mut c_void,
+                &mut splits_u as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.attn_merge_f32,
                         [n_heads as u32, 1, 1],
                         [32, 1, 1],
                         0,

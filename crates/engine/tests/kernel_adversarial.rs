@@ -4383,3 +4383,132 @@ fn adversarial_inkling2_moe_reduce_postconv() {
         }
     }
 }
+
+/// Split-T decode attention + its merge against the single-pass kernel (the oracle). The split
+/// form must reproduce the same online softmax however the visible range is divided, including
+/// when it wraps a ring.
+#[test]
+fn adversarial_inkling2_attn_split_merge() {
+    let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
+    let stream = HipStream::new().expect("HipStream::new");
+    let n_heads = 4usize;
+    let kv_heads = 2usize;
+    let head_dim = 128usize;
+    let kv_dim = kv_heads * head_dim;
+    for &(pos, capacity, window, nk_stride, splits) in &[
+        (10usize, 0usize, 0u32, 11usize, 1usize),
+        (10, 0, 0, 11, 2),
+        (40, 16, 16, 16, 4),
+        (7, 0, 0, 8, 8),
+        (33, 64, 32, 32, 4),
+    ] {
+        let slots_total = if capacity == 0 { pos + 1 } else { capacity };
+        let mut k_cache = vec![0f32; slots_total * kv_dim];
+        let mut v_cache = vec![0f32; slots_total * kv_dim];
+        for t in 0..=pos {
+            let slot = if capacity == 0 { t } else { t % capacity };
+            for i in 0..kv_dim {
+                k_cache[slot * kv_dim + i] = (((t * 31 + i * 7 + 3) % 53) as f32 - 26.0) * 0.02;
+                v_cache[slot * kv_dim + i] = (((t * 17 + i * 11 + 5) % 41) as f32 - 20.0) * 0.03;
+            }
+        }
+        let q: Vec<f32> = (0..n_heads * head_dim)
+            .map(|i| (((i * 19 + 3) % 37) as f32 - 18.0) * 0.02)
+            .collect();
+        let sink: Vec<f32> = (0..n_heads).map(|i| (i as f32 - 2.0) * 0.3).collect();
+        let bias: Vec<f32> = (0..n_heads * nk_stride)
+            .map(|i| (((i * 13 + 7) % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        let mut d_q = DeviceBuf::alloc(q.len() * 4).unwrap();
+        let mut d_k = DeviceBuf::alloc(k_cache.len() * 4).unwrap();
+        let mut d_v = DeviceBuf::alloc(v_cache.len() * 4).unwrap();
+        let mut d_sink = DeviceBuf::alloc(sink.len() * 4).unwrap();
+        let mut d_bias = DeviceBuf::alloc(bias.len() * 4).unwrap();
+        let mut d_pos = DeviceBuf::alloc(4).unwrap();
+        let want_buf = DeviceBuf::alloc(q.len() * 4).unwrap();
+        let got_buf = DeviceBuf::alloc(q.len() * 4).unwrap();
+        let d_ml = DeviceBuf::alloc(splits * n_heads * 2 * 4).unwrap();
+        let d_acc = DeviceBuf::alloc(splits * n_heads * head_dim * 4).unwrap();
+        d_q.copy_from_host(to_bytes(&q)).unwrap();
+        d_k.copy_from_host(to_bytes(&k_cache)).unwrap();
+        d_v.copy_from_host(to_bytes(&v_cache)).unwrap();
+        d_sink.copy_from_host(to_bytes(&sink)).unwrap();
+        d_bias.copy_from_host(to_bytes(&bias)).unwrap();
+        d_pos.copy_from_host(to_bytes(&[pos as u32])).unwrap();
+
+        // Oracle: the single-pass kernel.
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.inkling2_attn_decode_ring_f32,
+            [n_heads as u32, 1, 1],
+            [32, 1, 1],
+            vec![
+                ArgVal::Ptr(d_q.as_ptr()),
+                ArgVal::Ptr(d_k.as_ptr()),
+                ArgVal::Ptr(d_v.as_ptr()),
+                ArgVal::Ptr(d_bias.as_ptr()),
+                ArgVal::Ptr(d_sink.as_ptr()),
+                ArgVal::Ptr(want_buf.as_ptr()),
+                ArgVal::Ptr(d_pos.as_ptr()),
+                ArgVal::U32(n_heads as u32),
+                ArgVal::U32(kv_heads as u32),
+                ArgVal::U32(head_dim as u32),
+                ArgVal::U32(window),
+                ArgVal::U32(capacity as u32),
+                ArgVal::U32(nk_stride as u32),
+            ],
+        );
+        // Split + merge.
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.attn_decode_ring_split_f32,
+            [n_heads as u32, splits as u32, 1],
+            [32, 1, 1],
+            vec![
+                ArgVal::Ptr(d_q.as_ptr()),
+                ArgVal::Ptr(d_k.as_ptr()),
+                ArgVal::Ptr(d_v.as_ptr()),
+                ArgVal::Ptr(d_bias.as_ptr()),
+                ArgVal::Ptr(d_sink.as_ptr()),
+                ArgVal::Ptr(d_ml.as_ptr()),
+                ArgVal::Ptr(d_acc.as_ptr()),
+                ArgVal::Ptr(d_pos.as_ptr()),
+                ArgVal::U32(n_heads as u32),
+                ArgVal::U32(kv_heads as u32),
+                ArgVal::U32(head_dim as u32),
+                ArgVal::U32(window),
+                ArgVal::U32(capacity as u32),
+                ArgVal::U32(nk_stride as u32),
+                ArgVal::U32(splits as u32),
+            ],
+        );
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.attn_merge_f32,
+            [n_heads as u32, 1, 1],
+            [32, 1, 1],
+            vec![
+                ArgVal::Ptr(d_ml.as_ptr()),
+                ArgVal::Ptr(d_acc.as_ptr()),
+                ArgVal::Ptr(got_buf.as_ptr()),
+                ArgVal::U32(n_heads as u32),
+                ArgVal::U32(head_dim as u32),
+                ArgVal::U32(splits as u32),
+            ],
+        );
+        stream.synchronize().unwrap();
+        let mut want = vec![0f32; q.len()];
+        let mut got = vec![0f32; q.len()];
+        want_buf.copy_to_host(to_bytes_mut(&mut want)).unwrap();
+        got_buf.copy_to_host(to_bytes_mut(&mut got)).unwrap();
+        for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-5 * a.abs().max(1.0),
+                "split/merge (pos={pos}, cap={capacity}, win={window}, splits={splits}) at {i}: {a} vs {b}"
+            );
+        }
+    }
+}

@@ -5731,3 +5731,131 @@ extern "C" __global__ void inkling2_moe_reduce_postconv_f32(
         post_cache[2u * n_embd + i] = lag3;
     }
 }
+
+// Split-T decode attention. The single-wave-per-head kernel walks the whole visible range
+// serially, so at a 1024-key window it is latency-bound with only `n_heads` waves in flight
+// (24 on this model, against 32 CUs). `grid.y` splits the range into `splits` contiguous
+// chunks, each running the same online softmax and writing its partial `(m, l, acc)`; the
+// merge kernel then combines them exactly as a single pass would.
+extern "C" __global__ void inkling2_attn_decode_ring_split_f32(
+    const float* __restrict__ q, const float* __restrict__ k_cache,
+    const float* __restrict__ v_cache, const float* __restrict__ bias,
+    const float* __restrict__ sink, float* __restrict__ part_ml, float* __restrict__ part_acc,
+    const unsigned* __restrict__ pos_in, unsigned n_heads, unsigned n_kv_heads,
+    unsigned head_dim, unsigned window, unsigned capacity, unsigned nk_stride, unsigned splits) {
+    unsigned q_head = blockIdx.x;
+    unsigned split = blockIdx.y;
+    if (q_head >= n_heads || split >= splits) return;
+    unsigned lane = threadIdx.x;
+    if (lane >= SCORIA_WAVE_SIZE) return;
+
+    unsigned pos = *pos_in;
+    unsigned span = window ? window : (capacity ? capacity : 0xFFFFFFFFu);
+    unsigned first = (pos + 1 > span) ? (pos + 1 - span) : 0u;
+    unsigned n_k = pos + 1 - first;
+    if (n_k > nk_stride) n_k = nk_stride;
+
+    // This split's half-open key range, in absolute positions.
+    unsigned per = (n_k + splits - 1u) / splits;
+    unsigned lo = split * per;
+    unsigned hi = min(n_k, lo + per);
+    const float* q_vec = q + (size_t)q_head * head_dim;
+    unsigned kv_group = n_heads / n_kv_heads;
+    unsigned kv_head = q_head / kv_group;
+    float scale = rsqrtf((float)head_dim);
+
+    float q_r[4];
+    float acc[4];
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+        q_r[e] = (d < head_dim) ? q_vec[d] : 0.0f;
+        acc[e] = 0.0f;
+    }
+    const float* bias_row = bias + (size_t)q_head * nk_stride;
+    // Start every split at the sink with l = 1 so the merge is a plain weighted combination;
+    // only split 0 carries the sink's actual weight, the others start from -inf.
+    float m_i = (split == 0u) ? sink[q_head] : -__builtin_huge_valf();
+    float l_i = (split == 0u) ? 1.0f : 0.0f;
+
+    for (unsigned i = lo; i < hi; ++i) {
+        unsigned t = first + i;
+        unsigned slot = capacity ? (t % capacity) : t;
+        const float* k_ptr = k_cache + ((size_t)slot * n_kv_heads + kv_head) * head_dim;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+            if (d < head_dim) dot += q_r[e] * k_ptr[d];
+        }
+        float score = scoria_wave_sum(dot) * scale + bias_row[i];
+        float m_new = fmaxf(m_i, score);
+        float alpha = expf(m_i - m_new);
+        float beta = expf(score - m_new);
+        l_i = l_i * alpha + beta;
+        const float* v_ptr = v_cache + ((size_t)slot * n_kv_heads + kv_head) * head_dim;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+            if (d < head_dim) acc[e] = acc[e] * alpha + beta * v_ptr[d];
+        }
+        m_i = m_new;
+    }
+
+    float* ml = part_ml + ((size_t)split * n_heads + q_head) * 2u;
+    float* pa = part_acc + ((size_t)split * n_heads + q_head) * head_dim;
+    if (lane == 0) {
+        ml[0] = m_i;
+        ml[1] = l_i;
+    }
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+        if (d < head_dim) pa[d] = acc[e];
+    }
+}
+
+// Merge the per-split partials: `m = max_s m_s`, `l = sum_s l_s exp(m_s - m)`,
+// `acc = sum_s acc_s exp(m_s - m)`, `out = acc / l`. That is exactly the single-pass online
+// softmax's result, because each split already normalised its own range against its own max.
+extern "C" __global__ void inkling2_attn_merge_f32(const float* __restrict__ part_ml,
+                                                   const float* __restrict__ part_acc,
+                                                   float* __restrict__ out,
+                                                   unsigned n_heads,
+                                                   unsigned head_dim,
+                                                   unsigned splits) {
+    unsigned q_head = blockIdx.x;
+    if (q_head >= n_heads) return;
+    unsigned lane = threadIdx.x;
+    if (lane >= SCORIA_WAVE_SIZE) return;
+
+    float m_final = -__builtin_huge_valf();
+    for (unsigned split = 0; split < splits; ++split) {
+        float m_s = part_ml[((size_t)split * n_heads + q_head) * 2u];
+        if (part_ml[((size_t)split * n_heads + q_head) * 2u + 1u] > 0.0f) {
+            m_final = fmaxf(m_final, m_s);
+        }
+    }
+    float l = 0.0f;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (unsigned split = 0; split < splits; ++split) {
+        size_t base = (size_t)split * n_heads + q_head;
+        float l_s = part_ml[base * 2u + 1u];
+        if (l_s <= 0.0f) continue;
+        float w = expf(part_ml[base * 2u] - m_final);
+        l += l_s * w;
+        const float* pa = part_acc + base * head_dim;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+            if (d < head_dim) acc[e] += pa[d] * w;
+        }
+    }
+    float inv = (l > 0.0f) ? 1.0f / l : 0.0f;
+    float* o = out + (size_t)q_head * head_dim;
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+        if (d < head_dim) o[d] = acc[e] * inv;
+    }
+}
