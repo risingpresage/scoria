@@ -971,6 +971,18 @@ fn gemv_kernel(ctx: &EngineContext, ty: GgmlType) -> Option<(scoria_hip_rt::Kern
     })
 }
 
+/// `SCORIA_SKIP_STAGE=proj,attn,...` omits those launches from a decode visit so a warm run can
+/// attribute the token time to a stage group. The output is wrong by construction; only the
+/// timing is meaningful, and every skipped buffer keeps its previous (finite) contents.
+fn skip_stage(name: &str) -> bool {
+    static MASK: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        std::env::var("SCORIA_SKIP_STAGE")
+            .map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
+            .unwrap_or_default()
+    });
+    MASK.iter().any(|s| s == name)
+}
+
 /// The codec ids `moe_expert_gemv_indirect` decodes, for the formats with no fused MoE kernel.
 fn expert_codec(ty: GgmlType) -> Option<u32> {
     Some(match ty {
@@ -1320,6 +1332,7 @@ impl Gpu {
 
         // 1. The three q/k/v streams.
         match attn_q {
+            _ if skip_stage("streams") => {}
             Some(q) => {
                 let h = self.h_dev.as_ptr();
                 let s = self.streams_dev.as_ptr();
@@ -1355,7 +1368,9 @@ impl Gpu {
 
         mark!("attn half (gates norms proj prep attn Wo postconv)");
         // 3. The attention residual, the block boundary and the MoE input.
-        let resid = {
+        let resid = if skip_stage("tail") {
+            self.out_buf.as_ptr()
+        } else {
             let out_ptr = self.out_buf.as_ptr();
             if boundary {
                 let bytes = n_embd * 4;
@@ -1390,18 +1405,21 @@ impl Gpu {
                 out_ptr
             }
         };
-        let n_blocks = self.n_blocks;
-        let blocks = self.blocks_dev.as_ptr();
-        self.block_attn_launch(
-            ffn_q?,
-            1,
-            blocks,
-            n_blocks,
-            resid,
-            self.ffn_in_dev.as_ptr(),
-            n_embd,
-            eps,
-        )?;
+        if !skip_stage("tail") {
+            let n_blocks = self.n_blocks;
+            let blocks = self.blocks_dev.as_ptr();
+            self.block_attn_launch(
+                ffn_q?,
+                1,
+                blocks,
+                n_blocks,
+                resid,
+                self.ffn_in_dev.as_ptr(),
+                n_embd,
+                eps,
+            )?;
+        }
+        ffn_q?;
 
         // 3b. A layer whose experts are not NVFP4 cannot run the indirect kernels: hand the
         //     MoE input and the residual to the host rather than falling back for the token.
@@ -1410,7 +1428,7 @@ impl Gpu {
         //    fused reduce + `ffn_post_conv` + residual epilogue that writes `h_dev`.
         let ffn_norm = self.dev_attn.get(layer)?.as_ref()?.ffn_norm.as_ptr();
         let ffn_conv = self.dev_visits.get(visit)?.as_ref()?.ffn_conv.as_ptr();
-        let x_dev = if msg_on_card || msg.is_some() {
+        let x_dev = if (msg_on_card || msg.is_some()) && !skip_stage("moegate") {
             let hidden_p = self.ffn_in_dev.as_ptr();
             let message_p =
                 unsafe { (self.msg_dev.as_ptr() as *mut u8).add(3 * n_embd * 4) as *mut c_void };
@@ -1486,6 +1504,9 @@ impl Gpu {
             boundary: false,
         };
         mark!("moe gate+norm+experts+epilogue");
+        if skip_stage("experts") {
+            return Some(());
+        }
         self.run_moe_indirect_at(layer, &[], Some(x_dev), 1, n_embd, Some(epilogue))?;
         mark!("nvfp4 fused moe");
         Some(())
@@ -3003,6 +3024,9 @@ impl Gpu {
         let dims = [q_dim, kv_dim, kv_dim, n_heads * d_rel, q_dim, n_heads];
         let x_off = [0usize, n_embd, 2 * n_embd, 0usize, 0usize, 0usize];
         for i in 0..6 {
+            if skip_stage("proj") {
+                continue;
+            }
             let mut arg_w = weights[i].ptr;
             let mut arg_x = unsafe { (x_base as *mut u8).add(x_off[i] * 4) as *mut c_void };
             let mut arg_bias: *mut c_void = std::ptr::null_mut();
@@ -3067,7 +3091,7 @@ impl Gpu {
         // because a visit is a dependent chain.
         let has_dyn = self.dev_attn.get(layer)?.as_ref()?.conv_k_proj.is_some();
         let n_tap = kv_heads * 4;
-        {
+        if !skip_stage("prep") {
             let tables = self.dev_attn.get(layer)?.as_ref()?;
             let (dyn_k, dyn_v) = if has_dyn {
                 (
@@ -3135,7 +3159,7 @@ impl Gpu {
         }
 
         // Both 4-tap convolutions, one launch.
-        {
+        if !skip_stage("prep") {
             let tables = self.dev_attn.get(layer)?.as_ref()?;
             let dv = self.dev_visits.get(visit)?.as_ref()?;
             let mut arg_x = unsafe { (self.y.as_ptr() as *mut u8).add(off[1] * 4) as *mut c_void };
@@ -3181,7 +3205,7 @@ impl Gpu {
 
         // K clip, V RMSNorm, and the ring append, one launch.
         let slot = if sliding { kv_pos % capacity } else { kv_pos };
-        {
+        if !skip_stage("prep") {
             let dv = self.dev_visits.get(visit)?.as_ref()?;
             let mut arg_x = unsafe { (self.y.as_ptr() as *mut u8).add(off[1] * 4) as *mut c_void };
             let mut n_kv_u = kv_heads as u32;
@@ -3217,7 +3241,9 @@ impl Gpu {
         }
 
         // 9. Relative-position bias, from the resident relative state.
-        let bias = {
+        let bias = if skip_stage("relbias") {
+            Vec::new()
+        } else {
             let rel_ptr = unsafe { (self.y.as_ptr() as *mut u8).add(off[3] * 4) as *mut c_void };
             let window = if sliding { rel_extent } else { 0 };
             self.rel_bias_at(
@@ -3255,7 +3281,7 @@ impl Gpu {
         }
 
         // 9. Ring decode attention.
-        {
+        if !skip_stage("attn") {
             let (kv_ptr, cap) = {
                 let dv = self.dev_visits.get(visit)?.as_ref()?;
                 (dv.kv.as_ptr(), dv.capacity)
@@ -3309,7 +3335,7 @@ impl Gpu {
         }
         // 9b. Merge the splits and apply the output gate in one launch (they are both
         // per-head over the same layout).
-        {
+        if !skip_stage("attn") {
             let mut arg_ml = self.part_ml.as_ptr();
             let mut arg_acc = self.part_acc.as_ptr();
             let mut arg_gate =
@@ -3343,7 +3369,7 @@ impl Gpu {
         }
 
         // 11. `W_o` into the output buffer.
-        {
+        if !skip_stage("wo") {
             let refs = self.layers[layer].refs();
             let mut arg_w = refs.o.ptr;
             let mut arg_x = self.attn_buf.as_ptr();
@@ -3401,7 +3427,7 @@ impl Gpu {
         }
 
         // 12. Post-convolution, then the single download.
-        {
+        if !skip_stage("wo") {
             let (w, cache) = {
                 let tables = self.dev_attn.get(layer)?.as_ref()?;
                 let dv = self.dev_visits.get(visit)?.as_ref()?;

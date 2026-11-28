@@ -1246,7 +1246,7 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             let per = started.elapsed().as_secs_f64() / generate as f64;
             println!(
-                "decode: {per:.3}s/token ({:.2} tok/s, trial {})",
+                "decode: {per:.5}s/token ({:.2} tok/s, trial {})",
                 1.0 / per,
                 trial + 1
             );
@@ -1259,7 +1259,7 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         decode_trials.sort_by(|a, b| a.total_cmp(b));
         let median = decode_trials[decode_trials.len() / 2];
         println!(
-            "decode median over {} trials: {:.3}s/token, {:.2} tok/s",
+            "decode median over {} trials: {:.5}s/token, {:.2} tok/s",
             decode_trials.len(),
             median,
             1.0 / median

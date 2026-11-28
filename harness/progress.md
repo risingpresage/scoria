@@ -1359,3 +1359,32 @@ What that leaves is a structural measurement, not another guess: the sync-per-st
 ~40 us wake-up, and the only honest attribution left is to *remove* one stage group at a time
 from a warm run and diff the token time. That is the next step, and it needs a `--skip-stage`
 switch rather than more fusion.
+
+## 2026-11-28 — the visit attributed, at last: the MoE experts are 39 % of a decode token
+
+`SCORIA_SKIP_STAGE=<name[,name]>` omits a stage group from an otherwise warm decode visit, so
+the *marginal* cost of each group can be read off the token time. The output is wrong by
+construction (each skipped buffer keeps its previous, finite contents); only the timing means
+anything. `--generate 16 --trials 2`, baseline **23.98 ms/token**:
+
+| skipped group | ms/token | marginal cost | share |
+|---|---|---|---|
+| **experts** (router + gate/up + SwiGLU + down + epilogue) | 14.67 | **+9.31 ms** | **38.8 %** |
+| proj (the six attention projections) | 20.56 | +3.42 ms | 14.3 % |
+| relbias | 22.48 | +1.50 ms | 6.3 % |
+| attn (split + merge) | 22.51 | +1.47 ms | 6.1 % |
+| moegate | 23.41 | +0.57 ms | 2.4 % |
+| prep (prep + conv4_kv + kv_finalize) | 23.50 | +0.48 ms | 2.0 % |
+| tail (residual add + ffn block attn) | 23.61 | +0.37 ms | 1.5 % |
+| streams (q/k/v block attention) | 24.02 | −0.04 ms | — |
+
+So the 40-to-60 gap is **the expert GEMVs**: 9.3 ms of 24 ms, i.e. 0.19 ms per visit for 16 MB
+of expert weights = **~84 GB/s**, the same serial-load-chain shape that the Q8_0 fix improved to
+150 GB/s. A first attempt at the cheap version (an accumulator array indexed by the loop
+counter) measured 24.94 ms — no gain, reverted; the expert GEMV needs the same treatment the
+Q8_0 one got, applied per codec arm (four *unrolled sub-block bodies*, not an indexed array),
+which is the next concrete change and is worth ~6 ms/token by the table above if it lands.
+
+This also closes the loop on three earlier guesses: launches 18 %, projection bandwidth and host
+copies are each measured and rejected; the experts were hiding in the "MoE" bucket that no
+previous probe split.
