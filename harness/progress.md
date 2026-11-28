@@ -906,3 +906,29 @@ Reverted again: decode 0.062 s/token, max|dlogit| 3.3e-05 at 48 visits, `check.s
 next probe is now a single narrow one — the six projection outputs and the post-conv K/V for
 **layer 11, pass 1** — because the depth sweep has already told us which visit and which feature
 (full layer ⇒ separate norms + dynamic conv) to look at.
+
+## 2026-11-28 — the prenorm failure is one specific visit; the mapping, written down
+`--max-visits N` runs visits `0..N-1`, and visits 18..29 are pass 1 of layers 6..17. So the
+depth sweep reads:
+
+| max-visits | last visit | layer | kind | result |
+|---|---|---|---|---|
+| 19 | 18 | 6 | sliding | 4.1e-05 |
+| 23 | 22 | 10 | sliding | 3.2e-05 |
+| **24** | **23** | **11** | **FULL** | **3.8e-01** |
+| 30 | 29 | 17 | FULL | *not measured* |
+
+The one failing visit is therefore **layer 11 on pass 1 under prenorm**, i.e. the first
+full-attention layer reached with the device gates and norms. Three things are unique to that
+combination and are the whole hypothesis space for the next probe:
+1. `queries = 3`, so the three streams are *different* vectors (every sliding visit has three
+   copies of one vector, and all of those pass);
+2. three separate input norms (`q_norm`/`k_norm`/`v_norm`) instead of one shared `input_norm`;
+3. the dynamic 4-tap convolution, whose taps are projected from the same input.
+
+Correcting an earlier guess in this file: 23 visits ends on **layer 10 (sliding)**, not layer 11.
+That makes the pattern clean — *every* sliding prenorm visit passes and the first full one fails —
+and it points at (1) or (3) rather than at the norms, whose arithmetic was verified to 1e-5.
+
+Nothing else was changed this turn: the tree is at the committed state (`171cde2`), decode
+0.062 s/token, max|dlogit| 3.3e-05 at 48 visits, `check.sh` green.
