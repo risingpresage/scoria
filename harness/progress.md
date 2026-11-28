@@ -1450,3 +1450,27 @@ weights a visit reads), and the four-chain fix for it is blocked by registers: t
 that the same trick took to 150 GB/s needs 26). The remaining option for the experts is a
 *coalesced-load* rewrite of the IQ/NVFP4 decode in the Q8_0 kernel's shape — fewer registers per
 chain, uint4 weight loads — not more chains.
+
+## 2026-11-28 — IQ2_XS into the Q8_0 register shape: 98 → 36 VGPRs, guardrail restored
+
+The expert decode's over-budget arms were the last guardrail violation. `moe_gemv_iq2_xs` is now
+one lane per **8-weight group** — a u16 code, a u64 grid, a sign byte and eight x values per
+iteration, with the block scale hoisted — instead of the sub-block body that needed 98 VGPRs:
+
+```
+moe_gemv_iq2_xs   vgpr_count 36   sgpr_spill 0   vgpr_spill 0     (was 98)
+```
+
+That is the register class of `gemv_q8_0_f32` (26), and it comes from *removing* live state
+rather than adding chains: the sub-block body kept `d`, `db0`, `db1`, the scale byte, four
+`g_sum`/`blk_sum` temps and the block pointer alive across four groups, where the group shape
+holds one group's worth.
+
+Parity unchanged at every depth — 4.58e-05 / 4.29e-05 / 4.29e-05 / 4.05e-05 at 1/6/18/48 — gated
+by `adversarial_moe_expert_gemv_indirect_matches_the_linear_kernels` against the untouched
+`linear_iq2_xs`. A/B token time 21.61 ms vs 21.86–21.87 ms, i.e. flat to slightly better (this is
+1 of 16 expert tensors, so a real token effect is not expected). `check.sh` ALL PASSED.
+
+`moe_gemv_q3_k` remains at **128 VGPRs**, the only arm still over the 96 budget; `iq2_s` is 95 and
+`iq3_xxs` 88, so they comply. The q3_k arm is the most entangled of the six (hmask, qsrc and four
+`sc_words` unpacked per iteration), which is why it is the last one, and it is the next target.

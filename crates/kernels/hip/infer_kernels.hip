@@ -5713,38 +5713,35 @@ for (unsigned b0 = 0u; b0 < nb; b0 += SCORIA_WAVE_SIZE) {
     }
     // ---- codec 2: IQ2_XS, 74 B per 256
     if (CODEC == 2u) {
-
-for (unsigned sub = lane; sub < nb * 8u; sub += SCORIA_WAVE_SIZE) {
-unsigned b = sub >> 3;
-unsigned ib32 = sub & 7u;
-    const unsigned char* blk = w_row + (size_t)b * 74u;
-    float d = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk));
-    const unsigned char* scales = blk + 66u;
-    const float* xp = x_row + (size_t)b * 256u;
-    float blk_sum = 0.0f;
-    {
-// one 32-element sub-block per lane-iteration
-        unsigned char sc_byte = scales[ib32];
-        float db0 = d * (0.5f + (float)(sc_byte & 0x0Fu)) * 0.25f;
-        float db1 = d * (0.5f + (float)(sc_byte >> 4)) * 0.25f;
-        for (unsigned l = 0u; l < 4u; ++l) {
-            unsigned short code = scoria_read_u16_unaligned(blk + 2u + 2u * (4u * ib32 + l));
+        // One lane per 8-weight group: a u16 code, a u64 grid, a sign byte and eight x values
+        // per iteration, which is `gemv_q8_0_f32`'s register shape (26 VGPRs). The sub-block
+        // body this replaces needed 98 VGPRs, over the 96-VGPR decode budget, and only two of
+        // the wave's 32 lanes were left with work once the row was 9 blocks long.
+        unsigned ngroups = nb * 32u;
+        for (unsigned g = lane; g < ngroups; g += SCORIA_WAVE_SIZE) {
+            unsigned b = g >> 5;
+            unsigned r = g & 31u;
+            unsigned ib32 = r >> 2;
+            unsigned l = r & 3u;
+            const unsigned char* blk = w_row + (size_t)b * 74u;
+            float d = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk));
+            unsigned char sc_byte = blk[66u + ib32];
+            float scale = (l < 2u) ? d * (0.5f + (float)(sc_byte & 0x0Fu)) * 0.25f
+                                   : d * (0.5f + (float)(sc_byte >> 4)) * 0.25f;
+            unsigned short code = scoria_read_u16_unaligned(blk + 2u + 2u * r);
             unsigned long long grid = SCORIA_IQ2XS_GRID[code & 511u];
             unsigned signs = (unsigned)SCORIA_KSIGNS_IQ2XS[code >> 9];
-            float scale = (l < 2u) ? db0 : db1;
-            const float* xg = xp + ib32 * 32u + l * 8u;
-            float g_sum = 0.0f;
+            const float* xg = x_row + (size_t)b * 256u + ib32 * 32u + l * 8u;
+            float gsum = 0.0f;
             #pragma unroll
             for (unsigned j = 0u; j < 8u; ++j) {
                 float w = (float)((unsigned)((grid >> (j * 8u)) & 0xFFull));
-                g_sum += w * scoria_iq_sign(signs, j) * xg[j];
+                gsum += w * scoria_iq_sign(signs, j) * xg[j];
             }
-            blk_sum += scale * g_sum;
+            acc += scale * gsum;
         }
     }
-    acc += blk_sum;
-}
-    }
+
     // ---- codec 3: IQ2_S, 82 B per 256
     if (CODEC == 3u) {
 

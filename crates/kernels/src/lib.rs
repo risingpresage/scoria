@@ -455,7 +455,7 @@ mod tests {
             // iq2_s 98, iq3_xxs 69, iq3_s 72, q3_k 128), which is why the ceiling follows
             // the format rather than the 96-VGPR fused-GEMV budget; 0 spills is the invariant.
             ("moe_gemv_iq4nl", 64u32),
-            ("moe_gemv_iq2_xs", 104u32),
+            ("moe_gemv_iq2_xs", 48u32),
             ("moe_gemv_iq2_s", 104u32),
             ("moe_gemv_iq3_xxs", 96u32),
             ("moe_gemv_iq3_s", 80u32),
