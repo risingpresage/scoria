@@ -1190,3 +1190,37 @@ to 128 x 64 KiB (with a comment recording that the depth is a correctness bound)
 chunk-sized uploads use a pinned buffer of their own — synchronously they cost ~4 tok/s
 (58.6 -> 54.4), async they do not. Re-verified: `gpu-vs-host` 4.2e-05, 48 visits 4.196e-05,
 prefill 58.32 tok/s with the same argmax as the decode path.
+
+## 2026-11-28 — prefill criterion met: **92.4 tok/s = 2.37x decode**
+
+Two changes, and the second is the one that mattered:
+
+1. **IQ2_XS / IQ2_S / IQ3_XXS decode 32-element sub-blocks, not whole 256-blocks.** At
+   k = 2304 a row is 9 blocks, so one lane per block left 23 of 32 lanes idle (`nb = 9`); one
+   lane per sub-block spreads the row over 72. Decode 38.02 → 38.97, prefill 58.3 → 60.6 —
+   smaller than the lane arithmetic suggested, which says these decoders are not
+   lane-occupancy-bound after all.
+2. **The chunk MoE is five launches, not 608.** The position is now the grid's `y` axis
+   (`grid = [ceil(rows/waves), m, top_k]`, ids are the router's `[m][top_k]` layout, and the
+   input takes a position stride as well as a slot stride), so a chunk visit runs: router,
+   indirect gate/up, SwiGLU, indirect down, fused epilogue. The per-position form it replaced
+   issued 19 launches per position (32 positions = 608 per visit) and measured the same as the
+   host gather — at this size the launch, not the weights, was the cost.
+
+| metric | before | after |
+|---|---|---|
+| decode | 38.02 tok/s | **38.97 tok/s** |
+| prefill(c=32) | 58.60 tok/s | **92.37 tok/s** |
+| prefill / decode | 1.54x | **2.37x** |
+
+`adversarial_moe_expert_gemv_indirect_positions` covers the new dimension: two positions with
+*different* id rows read different slabs, and the down form takes one input per (position, slot).
+
+**Verified.** `--max-visits` 1/6/18/48 against `--no-gpu`: 4.58e-05 / 3.91e-05 / 3.91e-05 /
+4.01e-05, argmax agrees, greedy `" Paris."`. Prefill logits equal the per-token path at the same
+position (argmax 150591, 26.1234). `./scripts/check.sh` ALL PASSED.
+
+**Where decode stands.** 38.97 tok/s = 3.53 GB / 26.5 ms = 133 GB/s of 561. A visit is ~40
+launches and the MoE is 5 of them, so decode is back to launch-bound now that the queue is
+continuous; the remaining lever is milestone C (capture the 48-visit+head decode, which is
+launch-only for decode today) rather than more kernel fusion.

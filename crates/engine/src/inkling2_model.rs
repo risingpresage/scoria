@@ -1569,7 +1569,9 @@ impl Gpu {
             let mut tk = top_k as u32;
             let mut ao = apply_outer;
             let mut xs = x_stride as u32;
-            let mut args: [*mut c_void; 11] = [
+            let mut mp = 1u32;
+            let mut xps = k as u32;
+            let mut args: [*mut c_void; 13] = [
                 &mut w as *mut *mut c_void as *mut c_void,
                 &mut idp as *mut *mut c_void as *mut c_void,
                 &mut xp as *mut *mut c_void as *mut c_void,
@@ -1581,13 +1583,15 @@ impl Gpu {
                 &mut tk as *mut u32 as *mut c_void,
                 &mut ao as *mut u32 as *mut c_void,
                 &mut xs as *mut u32 as *mut c_void,
+                &mut mp as *mut u32 as *mut c_void,
+                &mut xps as *mut u32 as *mut c_void,
             ];
             unsafe {
                 gpu.ctx
                     .infer_module
                     .launch_handle(
                         handle,
-                        [(rows as u32).div_ceil(waves_per_wg), top_k as u32, 1],
+                        [(rows as u32).div_ceil(waves_per_wg), 1, top_k as u32],
                         [256, 1, 1],
                         0,
                         &gpu.stream,
@@ -1678,6 +1682,346 @@ impl Gpu {
         Some(())
     }
 
+    /// The generic device MoE for `m` positions in five launches: one router over the chunk,
+    /// one indirect gate/up GEMV with the position on the grid's `y` axis and the routed slot
+    /// on `z`, the softcapped SwiGLU, one indirect down GEMV, and the fused
+    /// reduce + `ffn_post_conv` + residual epilogue.
+    ///
+    /// The per-position form issued ~600 launches per visit (19 per position) and measured the
+    /// same as the gathered host path: at this size the launch, not the weights, is the cost.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_generic_chunk_m(
+        &mut self,
+        layer: usize,
+        moe_ins: &[Vec<f32>],
+        residuals: &[Vec<f32>],
+        post_w: *mut c_void,
+        post_cache: *mut c_void,
+        n_embd: usize,
+        ff: usize,
+    ) -> Option<Vec<f32>> {
+        let m = moe_ins.len();
+        if m == 0 || m > CHUNK_MAX || residuals.len() != m {
+            return None;
+        }
+        let (
+            gu_ptr,
+            gu_slab,
+            gu_rows,
+            gu_outer,
+            gu_codec,
+            dn_ptr,
+            dn_slab,
+            dn_rows,
+            dn_outer,
+            dn_codec,
+            router_w,
+            router_b,
+            scale,
+            n_experts,
+            top_k,
+            softmax,
+            gate_cap,
+            up_cap,
+        ) = {
+            let e = self.experts.get(layer)?.as_ref()?;
+            let gu = e.gate_up.as_ref()?;
+            let dn = e.down.as_ref()?;
+            let r = e.router.as_ref()?;
+            (
+                gu.buf.as_ptr(),
+                gu.slab,
+                gu.rows,
+                gu.outer_dev.as_ptr(),
+                expert_codec(gu.format)?,
+                dn.buf.as_ptr(),
+                dn.slab,
+                dn.rows,
+                dn.outer_dev.as_ptr(),
+                expert_codec(dn.format)?,
+                r.w.as_ptr(),
+                r.bias.as_ptr(),
+                r.scale,
+                r.n_experts,
+                r.top_k,
+                r.softmax,
+                r.gate_cap,
+                r.up_cap,
+            )
+        };
+        if gu_rows != 2 * ff || dn_rows != n_embd {
+            return None;
+        }
+        let mut x_flat = Vec::with_capacity(m * n_embd);
+        let mut r_flat = Vec::with_capacity(m * n_embd);
+        for i in 0..m {
+            if moe_ins[i].len() != n_embd || residuals[i].len() != n_embd {
+                return None;
+            }
+            x_flat.extend_from_slice(&moe_ins[i]);
+            r_flat.extend_from_slice(&residuals[i]);
+        }
+        if 2 * m * n_embd * 4 > self.chunk_stage.bytes() {
+            return None;
+        }
+        {
+            let xb = unsafe {
+                std::slice::from_raw_parts(x_flat.as_ptr() as *const u8, x_flat.len() * 4)
+            };
+            let rb = unsafe {
+                std::slice::from_raw_parts(r_flat.as_ptr() as *const u8, r_flat.len() * 4)
+            };
+            let stage = self.chunk_stage.as_mut_slice();
+            stage[..x_flat.len() * 4].copy_from_slice(xb);
+            let off = m * n_embd * 4;
+            stage[off..off + r_flat.len() * 4].copy_from_slice(rb);
+        }
+        let x_dev = self.gate_in.as_ptr();
+        let r_dev = unsafe { (x_dev as *mut u8).add(m * n_embd * 4) as *mut c_void };
+        let base = self.chunk_stage.as_ptr();
+        unsafe {
+            scoria_hip_rt::DeviceBuf::h2d_async(x_dev, base, x_flat.len() * 4, &self.stream)
+                .ok()?;
+            scoria_hip_rt::DeviceBuf::h2d_async(
+                r_dev,
+                base.add(m * n_embd * 4),
+                r_flat.len() * 4,
+                &self.stream,
+            )
+            .ok()?;
+        }
+        self.ensure_moe_scratch(m, n_experts, top_k, ff, n_embd)?;
+        let (ids, wts, act, swig, down) = {
+            let s = self.moe.as_ref()?;
+            (
+                s.ids.as_ptr(),
+                s.wts.as_ptr(),
+                s.act.as_ptr(),
+                s.swig.as_ptr(),
+                s.down.as_ptr(),
+            )
+        };
+        // 1. The router, one block per position.
+        {
+            let mut rw = router_w;
+            let mut rb = router_b;
+            let mut xp = x_dev;
+            let mut idp = ids;
+            let mut wp = wts;
+            let mut ne = n_experts as u32;
+            let mut embd = n_embd as u32;
+            let mut tk = top_k as u32;
+            let mut sc = scale;
+            let mut sm = u32::from(softmax);
+            let mut args: [*mut c_void; 10] = [
+                &mut rw as *mut *mut c_void as *mut c_void,
+                &mut rb as *mut *mut c_void as *mut c_void,
+                &mut xp as *mut *mut c_void as *mut c_void,
+                &mut idp as *mut *mut c_void as *mut c_void,
+                &mut wp as *mut *mut c_void as *mut c_void,
+                &mut ne as *mut u32 as *mut c_void,
+                &mut embd as *mut u32 as *mut c_void,
+                &mut tk as *mut u32 as *mut c_void,
+                &mut sc as *mut f32 as *mut c_void,
+                &mut sm as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.inkling2_router_topk_f32,
+                        [1, m as u32, 1],
+                        [n_experts as u32, 1, 1],
+                        (n_experts * 4) as u32,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+        // 2. gate/up over every (position, slot); the input is shared across slots.
+        let gu_handle = self.moe_gemv_handle(gu_codec)?;
+        let dn_handle = self.moe_gemv_handle(dn_codec)?;
+        {
+            let waves_per_wg = 256u32 / self.wave_size.max(1);
+            let mut w = gu_ptr;
+            let mut idp = ids;
+            let mut xp = x_dev;
+            let mut yp = act;
+            let mut op = gu_outer;
+            let mut slab_u = gu_slab as u32;
+            let mut rows_u = gu_rows as u32;
+            let mut k_u = n_embd as u32;
+            let mut tk = top_k as u32;
+            let mut ao = 0u32;
+            let mut xs = 0u32;
+            let mut mp = m as u32;
+            let mut xps = n_embd as u32;
+            let mut args: [*mut c_void; 13] = [
+                &mut w as *mut *mut c_void as *mut c_void,
+                &mut idp as *mut *mut c_void as *mut c_void,
+                &mut xp as *mut *mut c_void as *mut c_void,
+                &mut yp as *mut *mut c_void as *mut c_void,
+                &mut op as *mut *mut c_void as *mut c_void,
+                &mut slab_u as *mut u32 as *mut c_void,
+                &mut rows_u as *mut u32 as *mut c_void,
+                &mut k_u as *mut u32 as *mut c_void,
+                &mut tk as *mut u32 as *mut c_void,
+                &mut ao as *mut u32 as *mut c_void,
+                &mut xs as *mut u32 as *mut c_void,
+                &mut mp as *mut u32 as *mut c_void,
+                &mut xps as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        gu_handle,
+                        [
+                            (gu_rows as u32).div_ceil(waves_per_wg),
+                            m as u32,
+                            top_k as u32,
+                        ],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+        // 3. Softcapped SwiGLU, the expert's own outer scale applied before the caps.
+        {
+            let mut v = act;
+            let mut sc = gu_outer;
+            let mut idp = ids;
+            let mut o = swig;
+            let mut ff_u = ff as u32;
+            let mut n_slots = (m * top_k) as u32;
+            let mut gc = gate_cap;
+            let mut uc = up_cap;
+            let mut args: [*mut c_void; 8] = [
+                &mut v as *mut *mut c_void as *mut c_void,
+                &mut sc as *mut *mut c_void as *mut c_void,
+                &mut idp as *mut *mut c_void as *mut c_void,
+                &mut o as *mut *mut c_void as *mut c_void,
+                &mut ff_u as *mut u32 as *mut c_void,
+                &mut n_slots as *mut u32 as *mut c_void,
+                &mut gc as *mut f32 as *mut c_void,
+                &mut uc as *mut f32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.swiglu_capped_f32,
+                        [(ff as u32).div_ceil(256), (m * top_k) as u32, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+        // 4. down, one input per (position, slot).
+        {
+            let waves_per_wg = 256u32 / self.wave_size.max(1);
+            let mut w = dn_ptr;
+            let mut idp = ids;
+            let mut xp = swig;
+            let mut yp = down;
+            let mut op = dn_outer;
+            let mut slab_u = dn_slab as u32;
+            let mut rows_u = dn_rows as u32;
+            let mut k_u = ff as u32;
+            let mut tk = top_k as u32;
+            let mut ao = 1u32;
+            let mut xs = ff as u32;
+            let mut mp = m as u32;
+            let mut xps = (top_k * ff) as u32;
+            let mut args: [*mut c_void; 13] = [
+                &mut w as *mut *mut c_void as *mut c_void,
+                &mut idp as *mut *mut c_void as *mut c_void,
+                &mut xp as *mut *mut c_void as *mut c_void,
+                &mut yp as *mut *mut c_void as *mut c_void,
+                &mut op as *mut *mut c_void as *mut c_void,
+                &mut slab_u as *mut u32 as *mut c_void,
+                &mut rows_u as *mut u32 as *mut c_void,
+                &mut k_u as *mut u32 as *mut c_void,
+                &mut tk as *mut u32 as *mut c_void,
+                &mut ao as *mut u32 as *mut c_void,
+                &mut xs as *mut u32 as *mut c_void,
+                &mut mp as *mut u32 as *mut c_void,
+                &mut xps as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        dn_handle,
+                        [
+                            (dn_rows as u32).div_ceil(waves_per_wg),
+                            m as u32,
+                            top_k as u32,
+                        ],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+        // 5. The epilogue over every position.
+        let out_dev = self.chunk_out.as_ptr();
+        {
+            let mut d = down;
+            let mut w = wts;
+            let mut assign: *mut c_void = std::ptr::null_mut();
+            let mut res = r_dev;
+            let mut pw = post_w;
+            let mut pc = post_cache;
+            let mut o = out_dev;
+            let mut ne = n_embd as u32;
+            let mut tk = top_k as u32;
+            let mut m_u = m as u32;
+            let mut boundary = 0u32;
+            let mut args: [*mut c_void; 11] = [
+                &mut d as *mut *mut c_void as *mut c_void,
+                &mut w as *mut *mut c_void as *mut c_void,
+                &mut assign as *mut *mut c_void as *mut c_void,
+                &mut res as *mut *mut c_void as *mut c_void,
+                &mut pw as *mut *mut c_void as *mut c_void,
+                &mut pc as *mut *mut c_void as *mut c_void,
+                &mut o as *mut *mut c_void as *mut c_void,
+                &mut ne as *mut u32 as *mut c_void,
+                &mut tk as *mut u32 as *mut c_void,
+                &mut m_u as *mut u32 as *mut c_void,
+                &mut boundary as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.moe_reduce_postconv_f32,
+                        [(n_embd as u32).div_ceil(256), 1, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+        self.stream.synchronize().ok()?;
+        let mut out = vec![0f32; m * n_embd];
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
+        self.chunk_out.copy_to_host(dst).ok()?;
+        Some(out)
+    }
+
     /// The generic device MoE for `m` positions of one layer: one call per position into the
     /// same scratch, all on one stream, one download of the epilogue's output.
     ///
@@ -1685,7 +2029,8 @@ impl Gpu {
     /// positions exactly as the host's `ffn_half` loop does. This replaces the gathered host
     /// path, which launched one kernel per distinct expert (~100 per visit at chunk 32).
     #[allow(clippy::too_many_arguments)]
-    fn moe_generic_chunk(
+    #[allow(dead_code)]
+    fn moe_generic_chunk_per_position(
         &mut self,
         layer: usize,
         moe_ins: &[Vec<f32>],
@@ -3395,7 +3740,7 @@ impl Gpu {
             awt: alloc(n_experts * emax * 4)?,
             aof: alloc(top_k * emax * 4)?,
             act: alloc(n_experts * emax * ff * 4)?,
-            swig: alloc(top_k * ff * 4)?,
+            swig: alloc(top_k * ff * 4 * emax)?,
             down: alloc(n_experts * emax * n_embd * 4)?,
             x: alloc(emax * n_embd * 4)?,
             out: alloc(emax * n_embd * 4)?,
@@ -6011,7 +6356,9 @@ impl Model {
             };
             if ready && ff > 0 {
                 self.gpu.as_mut().and_then(|g| {
-                    g.moe_generic_chunk(layer, &moe_ins, &residuals, post_w, post_cache, n_embd, ff)
+                    g.moe_generic_chunk_m(
+                        layer, &moe_ins, &residuals, post_w, post_cache, n_embd, ff,
+                    )
                 })
             } else {
                 None

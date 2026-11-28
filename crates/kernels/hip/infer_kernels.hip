@@ -5489,6 +5489,9 @@ extern "C" __global__ void inkling2_swiglu_capped_f32(const float* __restrict__ 
 }
 
 // One GEMV row across the row's quantisation blocks, for the codecs with no fused MoE kernel.
+// IQ2_XS / IQ2_S / IQ3_XXS iterate over 32-element *sub-blocks*: at k = 2304 a row is 9 whole
+// 256-blocks, so one lane per block leaves 23 of 32 lanes idle (`nb = 9`), while one lane per
+// sub-block spreads the row over 72.
 // Each arm is the loop body of the corresponding `linear_*` kernel, copied verbatim so the two
 // decode identically; `adversarial_moe_expert_gemv_indirect_matches_the_linear_kernels` holds
 // that equivalence. `CODEC` is a template parameter so a wrapper kernel contains exactly one
@@ -5528,13 +5531,16 @@ for (unsigned b0 = 0u; b0 < nb; b0 += SCORIA_WAVE_SIZE) {
     // ---- codec 2: IQ2_XS, 74 B per 256
     if (CODEC == 2u) {
 
-for (unsigned b = lane; b < nb; b += SCORIA_WAVE_SIZE) {
+for (unsigned sub = lane; sub < nb * 8u; sub += SCORIA_WAVE_SIZE) {
+unsigned b = sub >> 3;
+unsigned ib32 = sub & 7u;
     const unsigned char* blk = w_row + (size_t)b * 74u;
     float d = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk));
     const unsigned char* scales = blk + 66u;
     const float* xp = x_row + (size_t)b * 256u;
     float blk_sum = 0.0f;
-    for (unsigned ib32 = 0u; ib32 < 8u; ++ib32) {
+    {
+// one 32-element sub-block per lane-iteration
         unsigned char sc_byte = scales[ib32];
         float db0 = d * (0.5f + (float)(sc_byte & 0x0Fu)) * 0.25f;
         float db1 = d * (0.5f + (float)(sc_byte >> 4)) * 0.25f;
@@ -5559,7 +5565,9 @@ for (unsigned b = lane; b < nb; b += SCORIA_WAVE_SIZE) {
     // ---- codec 3: IQ2_S, 82 B per 256
     if (CODEC == 3u) {
 
-for (unsigned b = lane; b < nb; b += SCORIA_WAVE_SIZE) {
+for (unsigned sub = lane; sub < nb * 8u; sub += SCORIA_WAVE_SIZE) {
+unsigned b = sub >> 3;
+unsigned ib32 = sub & 7u;
     const unsigned char* blk = w_row + (size_t)b * 82u;
     float d = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk));
     const unsigned char* qs = blk + 2u;
@@ -5567,7 +5575,8 @@ for (unsigned b = lane; b < nb; b += SCORIA_WAVE_SIZE) {
     const unsigned char* scales = blk + 74u;
     const float* xp = x_row + (size_t)b * 256u;
     float blk_sum = 0.0f;
-    for (unsigned ib32 = 0u; ib32 < 8u; ++ib32) {
+    {
+// one 32-element sub-block per lane-iteration
         unsigned char sc_byte = scales[ib32];
         unsigned char qh_byte = qh[ib32];
         float db0 = d * (0.5f + (float)(sc_byte & 0x0Fu)) * 0.25f;
@@ -5594,13 +5603,16 @@ for (unsigned b = lane; b < nb; b += SCORIA_WAVE_SIZE) {
     // ---- codec 4: IQ3_XXS, 98 B per 256
     if (CODEC == 4u) {
 
-for (unsigned b = lane; b < nb; b += SCORIA_WAVE_SIZE) {
+for (unsigned sub = lane; sub < nb * 8u; sub += SCORIA_WAVE_SIZE) {
+unsigned b = sub >> 3;
+unsigned ib32 = sub & 7u;
     const unsigned char* blk = w_row + (size_t)b * 98u;
     float d = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk));
     const unsigned char* qs = blk + 2;
     const float* xp = x_row + (size_t)b * 256u;
     float blk_sum = 0.0f;
-    for (unsigned ib32 = 0; ib32 < 8u; ++ib32) {
+    {
+// one 32-element sub-block per lane-iteration
         unsigned aux = (unsigned)qs[64 + 4 * ib32]
                      | ((unsigned)qs[65 + 4 * ib32] << 8)
                      | ((unsigned)qs[66 + 4 * ib32] << 16)
@@ -5773,9 +5785,12 @@ __device__ __forceinline__ void moe_expert_gemv_body(const unsigned char* __rest
                                                      unsigned k,
                                                      unsigned top_k,
                                                      unsigned apply_outer,
-                                                     unsigned x_stride) {
-    unsigned slot = blockIdx.y;
-    if (slot >= top_k) return;
+                                                     unsigned x_stride,
+                                                     unsigned m,
+                                                     unsigned x_pos_stride) {
+    unsigned pos = blockIdx.y;
+    unsigned slot = blockIdx.z;
+    if (slot >= top_k || pos >= m) return;
     unsigned wave_id = threadIdx.x / SCORIA_WAVE_SIZE;
     unsigned lane = threadIdx.x & (SCORIA_WAVE_SIZE - 1u);
     unsigned waves_per_wg = blockDim.x / SCORIA_WAVE_SIZE;
@@ -5791,16 +5806,19 @@ __device__ __forceinline__ void moe_expert_gemv_body(const unsigned char* __rest
         case 7u: block_bytes = 36u; break;
         default: block_bytes = 110u; break;
     }
-    unsigned expert = ids[slot];
+    // `m` positions share the launch: `grid.y` is the position, `grid.z` the routed slot, and
+    // the ids are the router's `[m][top_k]` layout.
+    unsigned entry = pos * top_k + slot;
+    unsigned expert = ids[entry];
     const unsigned char* w_row =
         weight + (size_t)expert * slab + (size_t)row * nb * block_bytes;
-    const float* x_row = x + (size_t)slot * x_stride;
+    const float* x_row = x + (size_t)pos * x_pos_stride + (size_t)slot * x_stride;
     float acc = scoria_dot_blocks<CODEC>(w_row, x_row, nb, lane);
     float sum = scoria_wave_sum(acc);
     if (lane == 0u) {
         float v = sum;
         if (apply_outer != 0u) v *= outer[expert];
-        y[(size_t)slot * rows + row] = v;
+        y[(size_t)entry * rows + row] = v;
     }
 }
 
@@ -5815,9 +5833,11 @@ __device__ __forceinline__ void moe_expert_gemv_body(const unsigned char* __rest
                                     unsigned k,                                        \
                                     unsigned top_k,                                    \
                                     unsigned apply_outer,                              \
-                                    unsigned x_stride) {                               \
+                                    unsigned x_stride,                                 \
+                                    unsigned m,                                        \
+                                    unsigned x_pos_stride) {                           \
         moe_expert_gemv_body<CODEC>(weight, ids, x, y, outer, slab, rows, k, top_k,    \
-                                    apply_outer, x_stride);                            \
+                                    apply_outer, x_stride, m, x_pos_stride);           \
     }
 
 SCORIA_MOE_GEMV_WRAPPER(moe_gemv_iq4nl, 1u)

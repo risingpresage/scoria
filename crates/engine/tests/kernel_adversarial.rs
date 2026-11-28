@@ -5173,7 +5173,7 @@ fn adversarial_moe_expert_gemv_indirect_matches_the_linear_kernels() {
                 &ctx,
                 &stream,
                 indirect,
-                [(n as u32).div_ceil(256), top_k as u32, 1],
+                [(n as u32).div_ceil(256), 1, top_k as u32],
                 [256, 1, 1],
                 vec![
                     ArgVal::Ptr(w_buf.as_ptr()),
@@ -5187,6 +5187,8 @@ fn adversarial_moe_expert_gemv_indirect_matches_the_linear_kernels() {
                     ArgVal::U32(top_k as u32),
                     ArgVal::U32(apply_outer),
                     ArgVal::U32(x_stride as u32),
+                    ArgVal::U32(1),
+                    ArgVal::U32(if x_stride == 0 { k as u32 } else { 0 }),
                 ],
             );
             stream.synchronize().unwrap();
@@ -5237,6 +5239,126 @@ fn adversarial_moe_expert_gemv_indirect_matches_the_linear_kernels() {
                 }
             }
             let _ = (&mut w, &mut got);
+        }
+    }
+}
+
+/// The position dimension of `moe_expert_gemv_indirect`: `grid.y` selects the position,
+/// `grid.z` the routed slot, and the ids are the router's `[m][top_k]` layout. Two positions
+/// with *different* id rows must read different slabs, and the down form takes one input per
+/// (position, slot) via `x_pos_stride`.
+#[test]
+fn adversarial_moe_expert_gemv_indirect_positions() {
+    let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
+    let stream = HipStream::new().expect("HipStream::new");
+    let (handle, indirect, block_bytes, per) = (
+        ctx.infer.linear_iq2_xs,
+        ctx.infer.moe_gemv_iq2_xs,
+        74usize,
+        256usize,
+    );
+    let n = 3usize;
+    let k = 2 * per;
+    let nb = k / per;
+    let slab = n * nb * block_bytes;
+    let experts = 5usize;
+    let mut w = vec![0u8; experts * slab];
+    for (i, byte) in w.iter_mut().enumerate() {
+        *byte = (((i * 31 + 7) % 251) as u8).max(3);
+    }
+    for e in 0..experts {
+        for row in 0..n {
+            for b in 0..nb {
+                let blk = e * slab + row * nb * block_bytes + b * block_bytes;
+                w[blk] = 0x00;
+                w[blk + 1] = 0x24;
+            }
+        }
+    }
+    let m = 2usize;
+    let top_k = 3usize;
+    let ids: Vec<u32> = vec![4, 0, 2, 1, 3, 0];
+    let x: Vec<f32> = (0..m * top_k * k)
+        .map(|i| (((i * 13 + 5) % 37) as f32 - 18.0) * 0.017)
+        .collect();
+    let outer: Vec<f32> = (0..experts).map(|e| 0.5 + e as f32 * 0.31).collect();
+
+    let mut w_buf = DeviceBuf::alloc(w.len()).unwrap();
+    let mut x_buf = DeviceBuf::alloc(x.len() * 4).unwrap();
+    let mut outer_buf = DeviceBuf::alloc(outer.len() * 4).unwrap();
+    let mut ids_buf = DeviceBuf::alloc(ids.len() * 4).unwrap();
+    w_buf.copy_from_host(&w).unwrap();
+    x_buf.copy_from_host(to_bytes(&x)).unwrap();
+    outer_buf.copy_from_host(to_bytes(&outer)).unwrap();
+    let id_bytes: Vec<u8> = ids.iter().flat_map(|i| i.to_le_bytes()).collect();
+    ids_buf.copy_from_host(&id_bytes).unwrap();
+    let mut got = vec![f32::NAN; m * top_k * n];
+    let mut got_buf = DeviceBuf::alloc(got.len() * 4).unwrap();
+    got_buf.copy_from_host(to_bytes(&got)).unwrap();
+
+    launch(
+        &ctx,
+        &stream,
+        indirect,
+        [(n as u32).div_ceil(256), m as u32, top_k as u32],
+        [256, 1, 1],
+        vec![
+            ArgVal::Ptr(w_buf.as_ptr()),
+            ArgVal::Ptr(ids_buf.as_ptr()),
+            ArgVal::Ptr(x_buf.as_ptr()),
+            ArgVal::Ptr(got_buf.as_ptr()),
+            ArgVal::Ptr(outer_buf.as_ptr()),
+            ArgVal::U32(slab as u32),
+            ArgVal::U32(n as u32),
+            ArgVal::U32(k as u32),
+            ArgVal::U32(top_k as u32),
+            ArgVal::U32(1),
+            ArgVal::U32(k as u32),
+            ArgVal::U32(m as u32),
+            // one input per (position, slot): [m][top_k][k]
+            ArgVal::U32((top_k * k) as u32),
+        ],
+    );
+    stream.synchronize().unwrap();
+    got_buf.copy_to_host(to_bytes_mut(&mut got)).unwrap();
+
+    for pos in 0..m {
+        for slot in 0..top_k {
+            let expert = ids[pos * top_k + slot] as usize;
+            let mut want = vec![0f32; n];
+            let want_buf = DeviceBuf::alloc(n * 4).unwrap();
+            launch(
+                &ctx,
+                &stream,
+                handle,
+                [(n as u32).div_ceil(256), 1, 1],
+                [256, 1, 1],
+                vec![
+                    ArgVal::Ptr(unsafe {
+                        (w_buf.as_ptr() as *mut u8).add(expert * slab) as *mut c_void
+                    }),
+                    ArgVal::Ptr(unsafe {
+                        (x_buf.as_ptr() as *mut u8).add((pos * top_k + slot) * k * 4) as *mut c_void
+                    }),
+                    ArgVal::Ptr(std::ptr::null_mut()),
+                    ArgVal::Ptr(want_buf.as_ptr()),
+                    ArgVal::U32(1),
+                    ArgVal::U32(n as u32),
+                    ArgVal::U32(k as u32),
+                ],
+            );
+            stream.synchronize().unwrap();
+            let mut wv = vec![0f32; n];
+            want_buf.copy_to_host(to_bytes_mut(&mut wv)).unwrap();
+            want.copy_from_slice(&wv);
+            for row in 0..n {
+                let expect = want[row] * outer[expert];
+                let actual = got[(pos * top_k + slot) * n + row];
+                assert!(
+                    (expect - actual).abs() <= 1e-4 * expect.abs().max(1.0),
+                    "positions pos {pos} slot {slot} row {row}: {expect} vs {actual}"
+                );
+            }
         }
     }
 }
