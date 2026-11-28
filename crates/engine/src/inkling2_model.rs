@@ -805,6 +805,9 @@ struct DevAttnTables {
     attn_q: Option<DeviceBuf>,
     /// `ffn_res_query`, one row.
     ffn_q: Option<DeviceBuf>,
+    /// `loop_msg_query`, four rows: the message vectors are computed on the card so a loop
+    /// pass needs no host round trip between its first and last visit.
+    msg_q: Option<DeviceBuf>,
     /// `ffn_post_conv`, applied by the fused MoE epilogue.
     ffn_post_conv: DeviceBuf,
     boundary: bool,
@@ -902,6 +905,12 @@ struct Gpu {
     blocks_dev: DeviceBuf,
     ffn_in_dev: DeviceBuf,
     msg_dev: DeviceBuf,
+    /// The loop's pass state: the pre-loop `h` and snapshots (restored at every pass start)
+    /// and the previous pass's `h` and snapshots (the context the messages read).
+    pre_hidden: DeviceBuf,
+    pre_blocks: DeviceBuf,
+    prev_hidden: DeviceBuf,
+    prev_blocks: DeviceBuf,
     /// `head.query`, one row.
     head_q_dev: DeviceBuf,
     /// The chunk MoE's epilogue output, `[CHUNK_MAX][n_embd]`.
@@ -913,6 +922,9 @@ struct Gpu {
     /// Block snapshots currently in `blocks_dev` (mirrored on the host, which needs only
     /// the count to decide when a visit opens a new one).
     n_blocks: usize,
+    /// Snapshots in `prev_blocks`, i.e. the previous pass's block count minus the pre-loop
+    /// ones and the first of its own.
+    n_prev_blocks: usize,
     /// Split-T attention partials: `(m, l)` and the accumulated value per split and head.
     part_ml: DeviceBuf,
     part_acc: DeviceBuf,
@@ -1020,11 +1032,14 @@ fn upload_f32(ctx: &EngineContext, data: &[f32]) -> ProjTensor {
 /// The ring depth is a correctness bound, not a tuning knob: the host writes a slot and the
 /// async copy reads it later, so a slot must not be reused until its copy has run. There is no
 /// synchronisation inside a loop pass (~36 uploads), and 32 slots was shallow enough to
-/// corrupt the decode (max |dlogit| 4.0e-03 against the host); 128 is clear of it.
+/// corrupt the decode (max |dlogit| 4.0e-03 against the host); 128 is clear of it. A captured
+/// token also re-executes its uploads on replay, so the ring must not wrap *within* a token
+/// either: 256 slots covers a token's ~200 uploads, which is what makes the captured copies
+/// reproducible.
 const STAGE_BYTES: usize = 1 << 16;
 /// Ring depth: the host can only run a couple of visits ahead (each visit ends in a
 /// download and a synchronisation), so 128 slots is far more than the in-flight window.
-const STAGE_SLOTS: usize = 128;
+const STAGE_SLOTS: usize = 256;
 
 impl Gpu {
     /// Uploads `src` on `self.stream` through the pinned ring, without a device-wide sync.
@@ -1142,6 +1157,7 @@ impl Gpu {
         &mut self,
         queries: *mut c_void,
         n_q: usize,
+        blocks_ptr: *mut c_void,
         n_blocks: usize,
         partial: *mut c_void,
         out: *mut c_void,
@@ -1152,7 +1168,7 @@ impl Gpu {
             return None;
         }
         let mut q = queries;
-        let mut blocks = self.blocks_dev.as_ptr();
+        let mut blocks = blocks_ptr;
         let mut p = partial;
         let mut o = out;
         let mut nq = n_q as u32;
@@ -1183,6 +1199,23 @@ impl Gpu {
                 .ok()?;
         }
         Some(())
+    }
+
+    /// The four loop message vectors for one layer, computed on the card from the previous
+    /// pass's snapshots and hidden state (`block_attention(msg_query, 4, prev_blocks,
+    /// prev_hidden)`), so a pass needs no host round trip between its visits.
+    fn messages_launch(
+        &mut self,
+        layer: usize,
+        n_prev_blocks: usize,
+        n_embd: usize,
+        eps: f32,
+    ) -> Option<()> {
+        let q = self.dev_attn.get(layer)?.as_ref()?.msg_q.as_ref()?.as_ptr();
+        let blocks = self.prev_blocks.as_ptr();
+        let hidden = self.prev_hidden.as_ptr();
+        let out = self.msg_dev.as_ptr();
+        self.block_attn_launch(q, 4, blocks, n_prev_blocks, hidden, out, n_embd, eps)
     }
 
     /// One visit start to finish on the card. Nothing synchronises: `h_dev` is both the input
@@ -1244,6 +1277,7 @@ impl Gpu {
         n_embd: usize,
         eps: f32,
         msg: Option<&[Vec<f32>]>,
+        msg_on_card: bool,
     ) -> Option<()> {
         let (attn_q, ffn_q, boundary, ffn_post_conv) = {
             let t = self.dev_attn.get(layer)?.as_ref()?;
@@ -1255,8 +1289,12 @@ impl Gpu {
             )
         };
         ffn_q?;
-        // The message vectors for all four gates go up once, before the half reads them.
-        if let Some(msg) = msg {
+        // The message vectors for all four gates: either uploaded from the host or computed
+        // here from the previous pass's card state.
+        if msg_on_card {
+            let n_prev = self.n_prev_blocks;
+            self.messages_launch(layer, n_prev, n_embd, eps)?;
+        } else if let Some(msg) = msg {
             let mut flat = Vec::with_capacity(4 * n_embd);
             for m in msg.iter().take(4) {
                 flat.extend_from_slice(m);
@@ -1271,7 +1309,8 @@ impl Gpu {
             Some(q) => {
                 let h = self.h_dev.as_ptr();
                 let s = self.streams_dev.as_ptr();
-                self.block_attn_launch(q, 3, self.n_blocks, h, s, n_embd, eps)?;
+                let blocks = self.blocks_dev.as_ptr();
+                self.block_attn_launch(q, 3, blocks, self.n_blocks, h, s, n_embd, eps)?;
             }
             None => {
                 // Layer 0 has no residual query: every stream *is* the hidden state.
@@ -1291,7 +1330,7 @@ impl Gpu {
             kn: Vec::new(),
             vn: Vec::new(),
             tau: 0.0,
-            prenorm: msg.is_some(),
+            prenorm: msg_on_card || msg.is_some(),
             streams_on_card: true,
         };
         let kept = self.attn_finish_device(layer, visit, &ins, pos, n_embd, eps, msg, true)?;
@@ -1336,9 +1375,11 @@ impl Gpu {
             }
         };
         let n_blocks = self.n_blocks;
+        let blocks = self.blocks_dev.as_ptr();
         self.block_attn_launch(
             ffn_q?,
             1,
+            blocks,
             n_blocks,
             resid,
             self.ffn_in_dev.as_ptr(),
@@ -1352,7 +1393,7 @@ impl Gpu {
         //    fused reduce + `ffn_post_conv` + residual epilogue that writes `h_dev`.
         let ffn_norm = self.dev_attn.get(layer)?.as_ref()?.ffn_norm.as_ptr();
         let ffn_conv = self.dev_visits.get(visit)?.as_ref()?.ffn_conv.as_ptr();
-        let x_dev = if msg.is_some() {
+        let x_dev = if msg_on_card || msg.is_some() {
             let hidden_p = self.ffn_in_dev.as_ptr();
             let message_p =
                 unsafe { (self.msg_dev.as_ptr() as *mut u8).add(3 * n_embd * 4) as *mut c_void };
@@ -2224,11 +2265,16 @@ impl Gpu {
             blocks_dev: DeviceBuf::alloc(8 * max_in * 4).expect("VRAM block snapshots"),
             ffn_in_dev: DeviceBuf::alloc(max_in * 4).expect("VRAM MoE input"),
             msg_dev: DeviceBuf::alloc(4 * max_in * 4).expect("VRAM message vectors"),
+            pre_hidden: DeviceBuf::alloc(max_in * 4).expect("VRAM pre-loop hidden"),
+            pre_blocks: DeviceBuf::alloc(8 * max_in * 4).expect("VRAM pre-loop snapshots"),
+            prev_hidden: DeviceBuf::alloc(max_in * 4).expect("VRAM previous-pass hidden"),
+            prev_blocks: DeviceBuf::alloc(8 * max_in * 4).expect("VRAM previous-pass snapshots"),
             head_q_dev: DeviceBuf::alloc(max_in * 4).expect("VRAM head query"),
             chunk_out: DeviceBuf::alloc(CHUNK_MAX * max_in * 4).expect("VRAM chunk output"),
             chunk_stage: scoria_hip_rt::PinnedBuf::alloc(2 * CHUNK_MAX * max_in * 4)
                 .expect("pinned chunk upload buffer"),
             n_blocks: 0,
+            n_prev_blocks: 0,
             stage: scoria_hip_rt::PinnedBuf::alloc(STAGE_BYTES * STAGE_SLOTS)
                 .expect("pinned upload ring"),
             stage_slot: 0,
@@ -2508,6 +2554,9 @@ impl Gpu {
                         }
                     },
                     ffn_q: upload(&lw.ffn_res_query),
+                    msg_q: (!lw.msg_query.is_empty())
+                        .then(|| upload(&lw.msg_query))
+                        .flatten(),
                     ffn_post_conv: upload(&lw.ffn_post_conv)?,
                     boundary: lw.boundary,
                 })
@@ -2671,7 +2720,6 @@ impl Gpu {
             q_dim + 2 * kv_dim + n_heads * d_rel + q_dim,
         ];
 
-        let mut tau_local = ins.tau;
         // 1. Inputs: qn, kn, vn contiguous. Skipped when `block_attention` already wrote
         // them into `streams_dev` on the card.
         if !ins.streams_on_card {
@@ -2706,21 +2754,27 @@ impl Gpu {
                 )
             };
             if ins.prenorm {
-                let msg = msg?;
-                let mut mflat = Vec::with_capacity(3 * n_embd);
-                for m in msg.iter().take(3) {
-                    mflat.extend_from_slice(m);
-                }
-                let mb = unsafe {
-                    std::slice::from_raw_parts(mflat.as_ptr() as *const u8, mflat.len() * 4)
+                // The four message vectors are either uploaded from the host or already in
+                // `msg_dev`, computed by `messages_launch` from the previous pass's card state.
+                let msg_base = match msg {
+                    Some(msg) => {
+                        let mut mflat = Vec::with_capacity(3 * n_embd);
+                        for m in msg.iter().take(3) {
+                            mflat.extend_from_slice(m);
+                        }
+                        let mb = unsafe {
+                            std::slice::from_raw_parts(mflat.as_ptr() as *const u8, mflat.len() * 4)
+                        };
+                        self.stage_upload(self.gate_in.as_ptr(), mb)?;
+                        self.gate_in.as_ptr()
+                    }
+                    None => self.msg_dev.as_ptr(),
                 };
-                self.stage_upload(self.gate_in.as_ptr(), mb)?;
                 for slot in 0..3 {
                     let hidden_p =
                         unsafe { (hidden_base as *mut u8).add(slot * n_embd * 4) as *mut c_void };
-                    let message_p = unsafe {
-                        (self.gate_in.as_ptr() as *mut u8).add(slot * n_embd * 4) as *mut c_void
-                    };
+                    let message_p =
+                        unsafe { (msg_base as *mut u8).add(slot * n_embd * 4) as *mut c_void };
                     let out_p = unsafe {
                         (self.streams_dev.as_ptr() as *mut u8).add(slot * n_embd * 4) as *mut c_void
                     };
@@ -2766,12 +2820,7 @@ impl Gpu {
                 }
             }
             x_base = self.streams_dev.as_ptr();
-            tau_local = if sliding {
-                1.0
-            } else {
-                let x = (pos as f32) / log_floor.max(1) as f32;
-                1.0 + log_alpha * x.max(1.0).ln()
-            };
+            let _ = (log_alpha, log_floor);
         }
 
         // 2. The six projections into `self.y`.
@@ -2867,11 +2916,15 @@ impl Gpu {
             let mut d_rel_u = d_rel as u32;
             let mut q_clip_f = qk_clip;
             let mut rel_clip_f = tables.rel_clip;
-            let mut tau = tau_local;
             let mut n_embd_u = n_embd as u32;
             let mut n_tap_u = if has_dyn { n_tap as u32 } else { 0u32 };
             let mut head_dim_u = head_dim as u32;
-            let mut args: [*mut c_void; 16] = [
+            // The log-scale factor is computed on the card from the visit's position, so a
+            // captured graph knows no host scalar. `alpha == 0` is the sliding case (tau = 1).
+            let mut pos_arg = self.d_pos.as_ptr();
+            let mut alpha_f = if sliding { 0.0f32 } else { tables.log_alpha };
+            let mut floor_u = tables.log_floor as u32;
+            let mut args: [*mut c_void; 18] = [
                 &mut arg_q as *mut *mut c_void as *mut c_void,
                 &mut arg_qs as *mut *mut c_void as *mut c_void,
                 &mut arg_rel as *mut *mut c_void as *mut c_void,
@@ -2884,10 +2937,12 @@ impl Gpu {
                 &mut d_rel_u as *mut u32 as *mut c_void,
                 &mut q_clip_f as *mut f32 as *mut c_void,
                 &mut rel_clip_f as *mut f32 as *mut c_void,
-                &mut tau as *mut f32 as *mut c_void,
                 &mut n_embd_u as *mut u32 as *mut c_void,
                 &mut n_tap_u as *mut u32 as *mut c_void,
                 &mut head_dim_u as *mut u32 as *mut c_void,
+                &mut pos_arg as *mut *mut c_void as *mut c_void,
+                &mut alpha_f as *mut f32 as *mut c_void,
+                &mut floor_u as *mut u32 as *mut c_void,
             ];
             let blocks = 2 * n_heads as u32 + 2 * n_tap_u;
             unsafe {
@@ -4325,6 +4380,19 @@ pub struct Model {
 
 /// Diagnostics for the last layer visited, so a wrong-looking logit can be traced back to
 /// the layer that produced it.
+/// What a captured decode graph did: the direct run, the replayed run, whether they agree,
+/// and the VRAM drift over the soak.
+#[derive(Debug, Clone, Copy)]
+pub struct DecodeGraphReport {
+    pub visits: usize,
+    pub direct_s: f64,
+    pub replay_s: f64,
+    pub matches: bool,
+    pub worst: f32,
+    pub drift_mib: f64,
+    pub total_mib: f64,
+}
+
 /// Where a token's time goes, in seconds. Two buckets are enough to decide what to
 /// optimise next.
 #[derive(Debug, Clone, Copy, Default)]
@@ -4882,14 +4950,20 @@ impl Model {
 
     /// One visit on the card, with the host bridge for the layers whose experts the indirect
     /// kernels cannot decode.
-    fn device_visit(&mut self, layer: usize, visit: usize, msg: Option<&[Vec<f32>]>) -> Option<()> {
+    fn device_visit(
+        &mut self,
+        layer: usize,
+        visit: usize,
+        msg: Option<&[Vec<f32>]>,
+        msg_on_card: bool,
+    ) -> Option<()> {
         let n_embd = self.cfg.n_embd;
         let eps = self.cfg.rms_eps;
         let pos = self.pos;
         self.profile.visits += 1;
         self.gpu
             .as_mut()?
-            .visit_chain(layer, visit, pos, n_embd, eps, msg)?;
+            .visit_chain(layer, visit, pos, n_embd, eps, msg, msg_on_card)?;
         Some(())
     }
 
@@ -4906,7 +4980,7 @@ impl Model {
     /// The whole token visit-by-visit on the card. `None` means the device chain is not
     /// available (no GPU, a configured KV window, or a table that did not fit), in which case
     /// the caller keeps the verified host path.
-    fn forward_normed_device(&mut self, token: u32) -> Option<Vec<f32>> {
+    fn forward_normed_device(&mut self, token: u32, head: bool) -> Option<Vec<f32>> {
         if !self.device_token_ready() {
             return None;
         }
@@ -4942,58 +5016,177 @@ impl Model {
             }
         };
         let mut done = 0usize;
+        let n_embd = self.cfg.n_embd;
 
         for layer in 0..start {
             if done >= budget {
-                return self.device_finish();
+                return if head {
+                    self.device_finish()
+                } else {
+                    Some(Vec::new())
+                };
             }
-            self.device_visit(layer, visit_of(layer, 0), None)?;
+            self.device_visit(layer, visit_of(layer, 0), None, false)?;
             done += 1;
         }
-        // The pass state the loop restarts from, and the context the messages read.
-        let mut h = self.gpu_download_state()?;
-        let pre_hidden = h.clone();
-        let pre_blocks = self.block_states.clone();
-        let num_pre = pre_blocks.len();
-
+        // Snapshot the pre-loop state on the card: the loop restarts from it at every pass and
+        // its snapshots are the prefix the messages skip.
+        let num_pre = {
+            let g = self.gpu.as_mut()?;
+            let bytes = n_embd * 4;
+            g.pre_hidden
+                .copy_from_device_async(0, &g.h_dev, 0, bytes, &g.stream)
+                .ok()?;
+            let nb = g.n_blocks;
+            if nb > 0 {
+                g.pre_blocks
+                    .copy_from_device_async(0, &g.blocks_dev, 0, nb * bytes, &g.stream)
+                    .ok()?;
+            }
+            nb
+        };
         for layer in start..end {
             if done >= budget {
-                return self.device_finish();
+                return if head {
+                    self.device_finish()
+                } else {
+                    Some(Vec::new())
+                };
             }
-            self.device_visit(layer, visit_of(layer, 0), None)?;
+            self.device_visit(layer, visit_of(layer, 0), None, false)?;
             done += 1;
         }
         for pass in 1..passes {
-            // The previous pass's last hidden state plus every snapshot from `num_pre + 1` on.
-            h = self.gpu_download_state()?;
-            let prev_hidden = h.clone();
-            let len = self.block_states.len();
-            let prev_blocks: Vec<Vec<f32>> = self
-                .block_states
-                .iter()
-                .skip((num_pre + 1).min(len))
-                .cloned()
-                .collect();
-            self.gpu_upload_state(&pre_hidden, &pre_blocks)?;
+            // The previous pass's hidden state and its snapshots from `num_pre + 1` on: the
+            // context every message in this pass reads, copied device-to-device.
+            let n_prev = {
+                let g = self.gpu.as_mut()?;
+                let bytes = n_embd * 4;
+                g.prev_hidden
+                    .copy_from_device_async(0, &g.h_dev, 0, bytes, &g.stream)
+                    .ok()?;
+                let nb = g.n_blocks;
+                let skip = num_pre + 1;
+                let count = nb.saturating_sub(skip);
+                if count > 0 {
+                    g.prev_blocks
+                        .copy_from_device_async(
+                            0,
+                            &g.blocks_dev,
+                            skip * bytes,
+                            count * bytes,
+                            &g.stream,
+                        )
+                        .ok()?;
+                }
+                g.n_prev_blocks = count;
+                count
+            };
+            if std::env::var_os("SCORIA_PASS_DEBUG").is_some() {
+                let g = self.gpu.as_ref()?;
+                eprintln!(
+                    "[pass] pass {pass}: num_pre {num_pre} n_prev_blocks {n_prev} n_blocks {}",
+                    g.n_blocks
+                );
+            }
+            {
+                // Restart from the pre-loop state.
+                let g = self.gpu.as_mut()?;
+                let bytes = n_embd * 4;
+                g.h_dev
+                    .copy_from_device_async(0, &g.pre_hidden, 0, bytes, &g.stream)
+                    .ok()?;
+                if num_pre > 0 {
+                    g.blocks_dev
+                        .copy_from_device_async(0, &g.pre_blocks, 0, num_pre * bytes, &g.stream)
+                        .ok()?;
+                }
+                g.n_blocks = num_pre;
+            }
             for layer in start..end {
                 if done >= budget {
                     return self.device_finish();
                 }
-                let i = layer - start;
-                let msg = self.messages(layer, &prev_blocks, &prev_hidden, i);
-                self.device_visit(layer, visit_of(layer, pass), Some(&msg))?;
+                self.device_visit(layer, visit_of(layer, pass), None, true)?;
                 done += 1;
             }
         }
         for layer in end..self.cfg.n_layers {
             if done >= budget {
-                return self.device_finish();
+                return if head {
+                    self.device_finish()
+                } else {
+                    Some(Vec::new())
+                };
             }
-            self.device_visit(layer, visit_of(layer, 0), None)?;
+            self.device_visit(layer, visit_of(layer, 0), None, false)?;
             done += 1;
         }
 
-        self.device_finish()
+        if head {
+            self.device_finish()
+        } else {
+            Some(Vec::new())
+        }
+    }
+
+    /// Capture the whole decode token — its 48 visits, the loop-pass restores and the device
+    /// message launches — into a hipGraph, verify the replay reproduces the direct result, then
+    /// replay it `replays` times and report the VRAM drift.
+    ///
+    /// The visit sequence is launch-only: no synchronisation, no host scalar arguments (the
+    /// position is read from `d_pos`), and no host reads between visits, which is what makes a
+    /// capture possible at all. The head stays outside the graph because it downloads.
+    pub fn capture_decode_graph(
+        &mut self,
+        token: u32,
+        replays: usize,
+    ) -> Option<DecodeGraphReport> {
+        if !self.device_token_ready() {
+            return None;
+        }
+        // The direct run, and the reference output it produces.
+        self.reset();
+        let t0 = std::time::Instant::now();
+        let direct = self.forward_normed(token);
+        let direct_s = t0.elapsed().as_secs_f64();
+
+        // Capture the same position the direct run used: the position feeds the log-scale
+        // factor and the ring slot, so the two runs must start from the same state.
+        self.reset();
+        self.gpu.as_ref()?.stream.begin_capture().ok()?;
+        let captured = self.forward_normed_device(token, false);
+        let graph = self.gpu.as_ref()?.stream.end_capture().ok()?;
+        captured?;
+        let exec = graph.instantiate().ok()?;
+
+        let (free0, total) = scoria_hip_rt::mem_info().ok()?;
+        exec.launch(&self.gpu.as_ref()?.stream).ok()?;
+        self.gpu.as_ref()?.stream.synchronize().ok()?;
+        let replay = self.device_head()?;
+        let mut worst = 0f32;
+        for (a, b) in direct.iter().zip(&replay) {
+            worst = worst.max((a - b).abs());
+        }
+        let matches = worst <= 1e-4;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..replays {
+            exec.launch(&self.gpu.as_ref()?.stream).ok()?;
+        }
+        self.gpu.as_ref()?.stream.synchronize().ok()?;
+        let replay_s = t1.elapsed().as_secs_f64() / replays.max(1) as f64;
+        let (free1, _) = scoria_hip_rt::mem_info().ok()?;
+        let drift_mib = (free0 as f64 - free1 as f64) / (1024.0 * 1024.0);
+        Some(DecodeGraphReport {
+            visits: self.visits.len().min(self.max_visits),
+            direct_s,
+            replay_s,
+            matches,
+            worst,
+            drift_mib,
+            total_mib: total as f64 / (1024.0 * 1024.0),
+        })
     }
 
     /// The head plus the report, for both the full token and a `--max-visits` truncation.
@@ -5008,7 +5201,7 @@ impl Model {
     }
 
     fn forward_normed(&mut self, token: u32) -> Vec<f32> {
-        if let Some(normed) = self.forward_normed_device(token) {
+        if let Some(normed) = self.forward_normed_device(token, true) {
             return normed;
         }
         self.pos += 1;

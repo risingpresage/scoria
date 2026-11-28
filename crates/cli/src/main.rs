@@ -1345,6 +1345,29 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err("non-deterministic logits".into());
     }
 
+    if want_gpu
+        && let Some(replays) = arg_val(rest, "--graph-decode")
+            .map(|s| s.parse::<usize>())
+            .transpose()?
+    {
+        match model.capture_decode_graph(tokens[0], replays.max(1)) {
+            Some(r) => {
+                println!(
+                    "decode graph: visits={} direct={:.2}ms replay={:.2}ms speedup={:.2}x matches={} max|dlogit|={:.2e} drift={:.3}MiB total={:.2}MiB replays={replays}",
+                    r.visits,
+                    r.direct_s * 1e3,
+                    r.replay_s * 1e3,
+                    r.direct_s / r.replay_s.max(1e-9),
+                    r.matches,
+                    r.worst,
+                    r.drift_mib,
+                    r.total_mib,
+                );
+            }
+            None => println!("decode graph: not available (device chain unavailable)"),
+        }
+    }
+
     // The host path is the oracle for the GPU path: same weights, same arithmetic, only the
     // reduction order differs. It costs a second 12.7 GiB model and a host MoE pass, so a
     // timing run turns it off explicitly rather than silently.

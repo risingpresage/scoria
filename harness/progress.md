@@ -1224,3 +1224,44 @@ position (argmax 150591, 26.1234). `./scripts/check.sh` ALL PASSED.
 launches and the MoE is 5 of them, so decode is back to launch-bound now that the queue is
 continuous; the remaining lever is milestone C (capture the 48-visit+head decode, which is
 launch-only for decode today) rather than more kernel fusion.
+
+## 2026-11-28 — milestone C: the 48-visit decode is captured, and the soak passes
+
+The capture needed two things first, both now done:
+
+1. **The log-scale factor comes from the card.** `inkling2_prep_f32` takes `d_pos`, `log_alpha`
+   and `log_floor` and computes `tau = 1 + alpha*ln(max(1, (pos+1)/floor))` itself (alpha = 0 is
+   the sliding case), so there is no host scalar left in a visit.
+2. **The loop messages are computed on the card.** `messages_launch` runs
+   `block_attention(msg_query, 4, prev_blocks, prev_hidden)` into `msg_dev`, and the pass state
+   the messages read (`pre_hidden`, `pre_blocks`, `prev_hidden`, `prev_blocks`) lives in VRAM,
+   advanced with device-to-device copies. A decode token now contains **no synchronisation at
+   all** until the head download.
+
+That found a real bug the parity gate caught: with the messages on the card the half's gate
+branch still required a host slice, so pass 1 onward silently ran *without* the MessageGates
+(max |dlogit| 11.3). The gate now reads `msg_dev` when the card computed the vectors: parity is
+back to 4.05e-05.
+
+**Capture** (`logits --graph-decode N`):
+
+```
+decode graph: visits=48 direct=24.52ms replay=22.71ms speedup=1.08x matches=true
+              max|dlogit|=0.00e0 drift=0.000MiB total=16304.00MiB replays=1000
+```
+
+* the replay reproduces the direct run **bit for bit** (max |dlogit| 0.00e0);
+* **1000 replays leak nothing** (0.000 MiB, criterion ≤ 16 MiB);
+* replay is **1.08x** faster than direct.
+
+Two capture hazards had to be fixed to get there: the pinned upload ring wrapped *within* a
+token (a replay re-executes the same copies, so a wrap makes them read the wrong slot — 256
+slots now, with the reason recorded), and the capture must start from the same position as the
+direct run (the position feeds the log scale and the ring slot).
+
+**The answer to the question the milestone asked: capture is worth 8 %, so it is not the route
+to 60 tok/s.** Decode is 39.0 tok/s with ~30 launches per visit at ~10 us each, i.e. ~0.3 ms of
+the 0.55 ms visit is launch cost that a graph can only partly hide. The remaining lever is
+fewer, fatter per-visit kernels.
+
+Quiet 3x3: decode **38.84 / 39.05 / 39.16**, prefill(c=32) **95.24** (2.44x decode).

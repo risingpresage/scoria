@@ -5393,12 +5393,22 @@ extern "C" __global__ void inkling2_prep_f32(float* __restrict__ q,
                                              unsigned d_rel,
                                              float q_clip,
                                              float rel_clip,
-                                             float tau,
                                              unsigned n_embd,
                                              unsigned n_tap,
-                                             unsigned head_dim) {
+                                             unsigned head_dim,
+                                             const unsigned* __restrict__ pos_in,
+                                             float log_alpha,
+                                             unsigned log_floor) {
     unsigned b = blockIdx.x;
     unsigned lane = threadIdx.x;
+    // The log-scale factor from the device position, so a captured graph replays with the
+    // token's own position instead of a host scalar. `log_alpha == 0` is the sliding case,
+    // whose factor is exactly 1.
+    float tau = 1.0f;
+    if (log_alpha != 0.0f) {
+        float ratio = (float)(*pos_in + 1u) / (float)(log_floor ? log_floor : 1u);
+        tau = 1.0f + log_alpha * logf(fmaxf(ratio, 1.0f));
+    }
     if (b < n_heads) {
         scoria_scaled_clip_tau(q + (size_t)b * head_dim, q_scale ? q_scale + (size_t)b * head_dim
                                                                   : nullptr,

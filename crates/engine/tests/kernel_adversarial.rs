@@ -4668,7 +4668,12 @@ fn adversarial_inkling2_device_prepare_kernels_match_the_host_arithmetic() {
     ] {
         let q_clip = 0.7f32;
         let rel_clip = 0.5f32;
-        let tau = 1.15f32;
+        // The log-scale factor is computed by the kernel from the device position:
+        // tau = 1 + alpha * ln(max(1, (pos + 1) / floor)), which is the host formula.
+        let pos_dev = 5u32;
+        let log_alpha = 0.03f32;
+        let log_floor = 4u32;
+        let tau = 1.0 + log_alpha * (((pos_dev + 1) as f32 / log_floor as f32).max(1.0)).ln();
         let q_scale: Vec<f32> = (0..n_heads * head_dim)
             .map(|i| 0.5 + ((i * 7) % 11) as f32 * 0.05)
             .collect();
@@ -4699,6 +4704,7 @@ fn adversarial_inkling2_device_prepare_kernels_match_the_host_arithmetic() {
         let mut dv_buf = DeviceBuf::alloc(dyn_v.len() * 4).unwrap();
         let mut x_buf = DeviceBuf::alloc(streams.len() * 4).unwrap();
         let out_buf = DeviceBuf::alloc(2 * n_tap * 4).unwrap();
+        let mut pos_buf = DeviceBuf::alloc(4).unwrap();
         q_buf.copy_from_host(to_bytes(&q)).unwrap();
         qs_buf.copy_from_host(to_bytes(&q_scale)).unwrap();
         rel_buf.copy_from_host(to_bytes(&rel)).unwrap();
@@ -4706,6 +4712,7 @@ fn adversarial_inkling2_device_prepare_kernels_match_the_host_arithmetic() {
         dk_buf.copy_from_host(to_bytes(&dyn_k)).unwrap();
         dv_buf.copy_from_host(to_bytes(&dyn_v)).unwrap();
         x_buf.copy_from_host(to_bytes(&streams)).unwrap();
+        pos_buf.copy_from_host(&pos_dev.to_le_bytes()).unwrap();
 
         launch(
             &ctx,
@@ -4726,10 +4733,12 @@ fn adversarial_inkling2_device_prepare_kernels_match_the_host_arithmetic() {
                 ArgVal::U32(d_rel as u32),
                 ArgVal::F32(q_clip),
                 ArgVal::F32(rel_clip),
-                ArgVal::F32(tau),
                 ArgVal::U32(n_embd as u32),
                 ArgVal::U32(n_tap as u32),
                 ArgVal::U32(head_dim as u32),
+                ArgVal::Ptr(pos_buf.as_ptr()),
+                ArgVal::F32(log_alpha),
+                ArgVal::U32(log_floor),
             ],
         );
         stream.synchronize().unwrap();
