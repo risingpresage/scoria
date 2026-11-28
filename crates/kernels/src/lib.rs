@@ -93,6 +93,15 @@ pub mod infer_names {
     pub const INKLING2_REL_BIAS_F32: &str = "inkling2_rel_bias_f32";
     pub const INKLING2_ATTN_DECODE_RING_F32: &str = "inkling2_attn_decode_ring_f32";
     pub const INKLING2_MUL_SIGMOID_F32: &str = "inkling2_mul_sigmoid_f32";
+    pub const INKLING2_Q_PREP_CHUNK_F32: &str = "inkling2_q_prep_chunk_f32";
+    pub const INKLING2_REL_PREP_CHUNK_F32: &str = "inkling2_rel_prep_chunk_f32";
+    pub const INKLING2_CONV4_CHUNK_F32: &str = "inkling2_conv4_chunk_f32";
+    pub const INKLING2_CONV4_DYN_CHUNK_F32: &str = "inkling2_conv4_dyn_chunk_f32";
+    pub const INKLING2_HEAD_CLIP_CHUNK_F32: &str = "inkling2_head_clip_chunk_f32";
+    pub const INKLING2_HEAD_RMSNORM_CHUNK_F32: &str = "inkling2_head_rmsnorm_chunk_f32";
+    pub const INKLING2_REL_BIAS_CHUNK_F32: &str = "inkling2_rel_bias_chunk_f32";
+    pub const INKLING2_ATTN_DECODE_RING_CHUNK_F32: &str = "inkling2_attn_decode_ring_chunk_f32";
+    pub const INKLING2_MUL_SIGMOID_CHUNK_F32: &str = "inkling2_mul_sigmoid_chunk_f32";
     pub const MOE_GATE_UP_NVFP4: &str = "moe_gate_up_nvfp4";
     pub const MOE_DOWN_NVFP4: &str = "moe_down_nvfp4";
     pub const GATED_DELTA_NET_STEP_F32: &str = "gated_delta_net_step_f32";
@@ -228,6 +237,15 @@ mod tests {
             "inkling2_rel_bias_f32",
             "inkling2_attn_decode_ring_f32",
             "inkling2_mul_sigmoid_f32",
+            "inkling2_q_prep_chunk_f32",
+            "inkling2_rel_prep_chunk_f32",
+            "inkling2_conv4_chunk_f32",
+            "inkling2_conv4_dyn_chunk_f32",
+            "inkling2_head_clip_chunk_f32",
+            "inkling2_head_rmsnorm_chunk_f32",
+            "inkling2_rel_bias_chunk_f32",
+            "inkling2_attn_decode_ring_chunk_f32",
+            "inkling2_mul_sigmoid_chunk_f32",
             "moe_gate_up_nvfp4",
             "moe_down_nvfp4",
             "linear_q4_k",
@@ -391,6 +409,15 @@ mod tests {
             ("inkling2_rel_bias_f32", 32u32),
             ("inkling2_attn_decode_ring_f32", 48u32),
             ("inkling2_mul_sigmoid_f32", 16u32),
+            ("inkling2_q_prep_chunk_f32", 96u32),
+            ("inkling2_rel_prep_chunk_f32", 96u32),
+            ("inkling2_conv4_chunk_f32", 96u32),
+            ("inkling2_conv4_dyn_chunk_f32", 96u32),
+            ("inkling2_head_clip_chunk_f32", 96u32),
+            ("inkling2_head_rmsnorm_chunk_f32", 96u32),
+            ("inkling2_rel_bias_chunk_f32", 96u32),
+            ("inkling2_attn_decode_ring_chunk_f32", 96u32),
+            ("inkling2_mul_sigmoid_chunk_f32", 96u32),
         ] {
             let (_, vgpr, _, _) = infer_1201
                 .iter()

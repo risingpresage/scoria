@@ -5190,3 +5190,312 @@ extern "C" __global__ void inkling2_rel_prep_f32(float* __restrict__ rel,
     float factor = fminf(threshold / (norm + 1e-6f), 1.0f) * tau;
     if (active) vec[lane] = v * factor;
 }
+
+// ---------------------------------------------------------------------------------------
+// Position-parallel forms of the attention chain: `grid.y` selects a position, so a chunk
+// runs one launch per stage instead of one per position. Each is the same arithmetic as its
+// single-position counterpart (`inkling2_*`), which stays the decode path and the oracle.
+// ---------------------------------------------------------------------------------------
+
+__device__ __forceinline__ float scoria_log_scale(unsigned pos1, unsigned floor, float alpha) {
+    if (alpha == 0.0f) return 1.0f;
+    float ratio = (float)pos1 / (float)(floor ? floor : 1u);
+    return 1.0f + alpha * logf(fmaxf(ratio, 1.0f));
+}
+
+extern "C" __global__ void inkling2_q_prep_chunk_f32(float* __restrict__ q,
+                                                      const float* __restrict__ scale,
+                                                      unsigned n_heads,
+                                                      unsigned head_dim,
+                                                      float threshold,
+                                                      unsigned pos0,
+                                                      float alpha,
+                                                      unsigned floor) {
+    unsigned h = blockIdx.x;
+    unsigned p = blockIdx.y;
+    if (h >= n_heads) return;
+    unsigned lane = threadIdx.x;
+    float tau = scoria_log_scale(pos0 + p, floor, alpha);
+    float* vec = q + ((size_t)p * n_heads + h) * head_dim;
+    const float* sc = scale ? scale + (size_t)h * head_dim : nullptr;
+    float local[4];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+        float v = (d < head_dim) ? vec[d] : 0.0f;
+        if (d < head_dim && sc != nullptr) v *= sc[d];
+        local[e] = v;
+        ss += v * v;
+    }
+    float norm = sqrtf(scoria_wave_sum(ss));
+    float factor = fminf(threshold / (norm + 1e-6f), 1.0f) * tau;
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+        if (d < head_dim) vec[d] = local[e] * factor;
+    }
+}
+
+extern "C" __global__ void inkling2_rel_prep_chunk_f32(float* __restrict__ rel,
+                                                        const float* __restrict__ scale,
+                                                        unsigned n_heads,
+                                                        unsigned d_rel,
+                                                        float threshold,
+                                                        unsigned pos0,
+                                                        float alpha,
+                                                        unsigned floor) {
+    unsigned h = blockIdx.x;
+    unsigned p = blockIdx.y;
+    if (h >= n_heads) return;
+    unsigned lane = threadIdx.x;
+    float tau = scoria_log_scale(pos0 + p, floor, alpha);
+    float* vec = rel + ((size_t)p * n_heads + h) * d_rel;
+    bool active = lane < d_rel;
+    float v = active ? vec[lane] : 0.0f;
+    if (active && scale != nullptr) v *= scale[(size_t)h * d_rel + lane];
+    float norm = sqrtf(scoria_wave_sum(v * v));
+    float factor = fminf(threshold / (norm + 1e-6f), 1.0f) * tau;
+    if (active) vec[lane] = v * factor;
+}
+
+// The static 4-tap convolution over a whole chunk: one block per channel range walks the
+// positions in order, carrying the three lags in registers, and writes the final cache image
+// back. `cache` must hold the state *before* position 0 of the chunk.
+extern "C" __global__ void inkling2_conv4_chunk_f32(float* __restrict__ x,
+                                                     const float* __restrict__ weight,
+                                                     float* __restrict__ cache,
+                                                     unsigned channels,
+                                                     unsigned m) {
+    for (unsigned c = blockIdx.x * blockDim.x + threadIdx.x; c < channels;
+         c += gridDim.x * blockDim.x) {
+        const float* w = weight + (size_t)c * 4u;
+        float lag1 = cache[c];
+        float lag2 = cache[channels + c];
+        float lag3 = cache[2u * channels + c];
+        for (unsigned p = 0; p < m; ++p) {
+            float* slot = x + (size_t)p * channels + c;
+            float current = *slot;
+            float acc = w[0] * lag3 + w[1] * lag2 + w[2] * lag1 + w[3] * current;
+            lag3 = lag2;
+            lag2 = lag1;
+            lag1 = current;
+            *slot = (acc + current) * 0.447213595499958f;
+        }
+        cache[c] = lag1;
+        cache[channels + c] = lag2;
+        cache[2u * channels + c] = lag3;
+    }
+}
+
+// The dynamic variant over a chunk; `dyn` holds `m * kv_heads * 4` taps, `[p][head][tap]`.
+extern "C" __global__ void inkling2_conv4_dyn_chunk_f32(float* __restrict__ x,
+                                                        const float* __restrict__ static_w,
+                                                        const float* __restrict__ dyn,
+                                                        float* __restrict__ cache,
+                                                        unsigned channels,
+                                                        unsigned head_dim,
+                                                        unsigned m) {
+    unsigned kv_heads = channels / head_dim;
+    for (unsigned c = blockIdx.x * blockDim.x + threadIdx.x; c < channels;
+         c += gridDim.x * blockDim.x) {
+        const float* s = static_w + (size_t)c * 4u;
+        unsigned head = c / head_dim;
+        float lag1 = cache[c];
+        float lag2 = cache[channels + c];
+        float lag3 = cache[2u * channels + c];
+        for (unsigned p = 0; p < m; ++p) {
+            float* slot = x + (size_t)p * channels + c;
+            float current = *slot;
+            const float* d = dyn + ((size_t)p * kv_heads + head) * 4u;
+            float acc = (s[0] + d[0]) * lag3 + (s[1] + d[1]) * lag2 + (s[2] + d[2]) * lag1 +
+                        (s[3] + d[3]) * current;
+            lag3 = lag2;
+            lag2 = lag1;
+            lag1 = current;
+            *slot = (acc + current) * 0.3333333333333333f;
+        }
+        cache[c] = lag1;
+        cache[channels + c] = lag2;
+        cache[2u * channels + c] = lag3;
+    }
+}
+
+extern "C" __global__ void inkling2_head_clip_chunk_f32(float* __restrict__ x,
+                                                        const float* __restrict__ scale,
+                                                        unsigned n_heads,
+                                                        unsigned head_dim,
+                                                        float threshold,
+                                                        unsigned m) {
+    unsigned p = blockIdx.y;
+    if (p >= m) return;
+    unsigned h = blockIdx.x;
+    if (h >= n_heads) return;
+    unsigned lane = threadIdx.x;
+    float* vec = x + ((size_t)p * n_heads + h) * head_dim;
+    float local[4];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+        float v = (d < head_dim) ? vec[d] : 0.0f;
+        if (d < head_dim && scale != nullptr) v *= scale[(size_t)h * head_dim + d];
+        local[e] = v;
+        ss += v * v;
+    }
+    float norm = sqrtf(scoria_wave_sum(ss));
+    float factor = fminf(threshold / (norm + 1e-6f), 1.0f);
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+        if (d < head_dim) vec[d] = local[e] * factor;
+    }
+}
+
+extern "C" __global__ void inkling2_head_rmsnorm_chunk_f32(float* __restrict__ x,
+                                                           unsigned n_heads,
+                                                           unsigned head_dim,
+                                                           float eps,
+                                                           unsigned m) {
+    unsigned p = blockIdx.y;
+    if (p >= m) return;
+    unsigned h = blockIdx.x;
+    if (h >= n_heads) return;
+    unsigned lane = threadIdx.x;
+    float* vec = x + ((size_t)p * n_heads + h) * head_dim;
+    float ss = 0.0f;
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+        if (d < head_dim) {
+            float v = vec[d];
+            ss += v * v;
+        }
+    }
+    float mean_sq = scoria_wave_sum(ss) / (float)head_dim;
+    float inv = 1.0f / sqrtf(mean_sq + eps);
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+        if (d < head_dim) vec[d] *= inv;
+    }
+}
+
+// Relative bias for a chunk. `bias` is `[m][n_heads][nk_stride]`, and each position derives its
+// own visible window from `pos0 + p`, `capacity` and `window`.
+extern "C" __global__ void inkling2_rel_bias_chunk_f32(const float* __restrict__ rel_states,
+                                                        const float* __restrict__ proj,
+                                                        float* __restrict__ bias,
+                                                        unsigned n_heads,
+                                                        unsigned d_rel,
+                                                        unsigned rel_extent,
+                                                        unsigned pos0,
+                                                        unsigned m,
+                                                        unsigned capacity,
+                                                        unsigned window,
+                                                        unsigned nk_stride) {
+    unsigned h = blockIdx.x;
+    unsigned p = blockIdx.y;
+    if (h >= n_heads || p >= m) return;
+    unsigned kv_pos = pos0 + p;
+    unsigned span = window ? window : capacity;
+    unsigned first = (kv_pos + 1 > span) ? (kv_pos + 1 - span) : 0u;
+    unsigned n_k = kv_pos + 1 - first;
+    if (n_k > nk_stride) n_k = nk_stride;
+    const float* rs = rel_states + ((size_t)p * n_heads + h) * d_rel;
+    float* row = bias + (((size_t)p * n_heads) + h) * nk_stride;
+    for (unsigned i = threadIdx.x; i < n_k; i += blockDim.x) {
+        unsigned t = first + i;
+        unsigned dist = kv_pos - t;
+        if (dist >= rel_extent) {
+            row[i] = 0.0f;
+            continue;
+        }
+        const float* bank = proj + (size_t)dist * d_rel;
+        float acc = 0.0f;
+        for (unsigned r = 0; r < d_rel; ++r) acc += rs[r] * bank[r];
+        row[i] = acc;
+    }
+}
+
+extern "C" __global__ void inkling2_attn_decode_ring_chunk_f32(
+    const float* __restrict__ q, const float* __restrict__ k_cache,
+    const float* __restrict__ v_cache, const float* __restrict__ bias,
+    const float* __restrict__ sink, float* __restrict__ out, unsigned pos0,
+    unsigned n_heads, unsigned n_kv_heads, unsigned head_dim, unsigned window,
+    unsigned capacity, unsigned nk_stride, unsigned m) {
+    unsigned q_head = blockIdx.x;
+    unsigned p = blockIdx.y;
+    if (q_head >= n_heads || p >= m) return;
+    unsigned lane = threadIdx.x;
+    if (lane >= SCORIA_WAVE_SIZE) return;
+
+    unsigned kv_group = n_heads / n_kv_heads;
+    unsigned kv_head = q_head / kv_group;
+    float scale = rsqrtf((float)head_dim);
+    unsigned pos = pos0 + p;
+    unsigned span = window ? window : capacity;
+    unsigned first = (pos + 1 > span) ? (pos + 1 - span) : 0u;
+    unsigned n_k = pos + 1 - first;
+    if (n_k > nk_stride) n_k = nk_stride;
+
+    const float* q_vec = q + ((size_t)p * n_heads + q_head) * head_dim;
+    float q_r[4];
+    float acc[4];
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+        q_r[e] = (d < head_dim) ? q_vec[d] : 0.0f;
+        acc[e] = 0.0f;
+    }
+
+    float sink_v = sink[q_head];
+    float m_i = sink_v;
+    float l_i = 1.0f;
+    const float* bias_row = bias + (((size_t)p * n_heads) + q_head) * nk_stride;
+
+    for (unsigned t = first; t <= pos; ++t) {
+        unsigned slot = capacity ? (t % capacity) : t;
+        unsigned bi = t - first;
+        if (bi >= n_k) break;
+        const float* k_ptr = k_cache + ((size_t)slot * n_kv_heads + kv_head) * head_dim;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+            if (d < head_dim) dot += q_r[e] * k_ptr[d];
+        }
+        float score = scoria_wave_sum(dot) * scale + bias_row[bi];
+        float m_new = fmaxf(m_i, score);
+        float alpha = expf(m_i - m_new);
+        float beta = expf(score - m_new);
+        l_i = l_i * alpha + beta;
+        const float* v_ptr = v_cache + ((size_t)slot * n_kv_heads + kv_head) * head_dim;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+            if (d < head_dim) acc[e] = acc[e] * alpha + beta * v_ptr[d];
+        }
+        m_i = m_new;
+    }
+
+    float inv_l = (l_i > 0.0f) ? 1.0f / l_i : 0.0f;
+    float* o = out + ((size_t)p * n_heads + q_head) * head_dim;
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+        if (d < head_dim) o[d] = acc[e] * inv_l;
+    }
+}
+
+extern "C" __global__ void inkling2_mul_sigmoid_chunk_f32(float* __restrict__ attn,
+                                                          const float* __restrict__ gate,
+                                                          unsigned n,
+                                                          unsigned m) {
+    unsigned p = blockIdx.y;
+    if (p >= m) return;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        size_t k = (size_t)p * n + i;
+        attn[k] *= 1.0f / (1.0f + expf(-gate[k]));
+    }
+}

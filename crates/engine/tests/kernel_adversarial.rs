@@ -3788,3 +3788,311 @@ fn adversarial_inkling2_device_attention_half() {
         let _ = eps;
     }
 }
+
+/// The position-parallel (`grid.y = position`) attention chain against the per-position
+/// kernels it replaces. Those are already oracle-checked against the host references, so this
+/// is an equivalence check: a chunk of `m` positions must produce exactly what `m` sequential
+/// single-position launches produce, including the convolution cache carried across them.
+#[test]
+fn adversarial_inkling2_chunk_attention_kernels() {
+    use scoria_engine::inkling2_attn::{
+        decode_head_in_cache, relative_bias, scaled_l2_clip, short_conv1d_4tap,
+        short_conv1d_4tap_dynamic,
+    };
+    let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
+    let stream = HipStream::new().expect("HipStream::new");
+    let m = 4usize;
+    let n_heads = 4usize;
+    let head_dim = 128usize;
+    let kv_heads = 2usize;
+    let kv_dim = kv_heads * head_dim;
+    let d_rel = 16usize;
+    let rel_extent = 1024usize;
+
+    // 1. Q and relative-state preparation.
+    let (clip, alpha, floor) = (22.0f32, 0.05f32, 8u32);
+    let q0: Vec<f32> = (0..m * n_heads * head_dim)
+        .map(|i| (((i * 13 + 7) % 71) as f32 - 35.0) * 0.02)
+        .collect();
+    let scale: Vec<f32> = (0..n_heads * head_dim)
+        .map(|i| 0.5 + ((i * 7) % 11) as f32 * 0.1)
+        .collect();
+    let mut want = q0.clone();
+    for p in 0..m {
+        let tau = 1.0 + alpha * (((p as f32 + 1.0) / floor as f32).max(1.0)).ln();
+        for h in 0..n_heads {
+            let base = (p * n_heads + h) * head_dim;
+            scaled_l2_clip(
+                &mut want[base..base + head_dim],
+                &scale[h * head_dim..(h + 1) * head_dim],
+                clip,
+            );
+            for v in want[base..base + head_dim].iter_mut() {
+                *v *= tau;
+            }
+        }
+    }
+    let mut d_q = DeviceBuf::alloc(q0.len() * 4).unwrap();
+    let mut d_s = DeviceBuf::alloc(scale.len() * 4).unwrap();
+    d_q.copy_from_host(to_bytes(&q0)).unwrap();
+    d_s.copy_from_host(to_bytes(&scale)).unwrap();
+    launch(
+        &ctx,
+        &stream,
+        ctx.infer.q_prep_chunk_f32,
+        [n_heads as u32, m as u32, 1],
+        [32, 1, 1],
+        vec![
+            ArgVal::Ptr(d_q.as_ptr()),
+            ArgVal::Ptr(d_s.as_ptr()),
+            ArgVal::U32(n_heads as u32),
+            ArgVal::U32(head_dim as u32),
+            ArgVal::F32(clip),
+            ArgVal::U32(0),
+            ArgVal::F32(alpha),
+            ArgVal::U32(floor),
+        ],
+    );
+    stream.synchronize().unwrap();
+    let mut got = vec![0f32; q0.len()];
+    d_q.copy_to_host(to_bytes_mut(&mut got)).unwrap();
+    for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+        assert!((a - b).abs() <= 1e-5, "q_prep_chunk at {i}: {a} vs {b}");
+    }
+
+    // 2. Static and dynamic convolutions across the chunk, with the cache image compared.
+    for dyn_mode in [false, true] {
+        let channels = kvdim_or(kv_dim, dyn_mode);
+        let x0: Vec<f32> = (0..m * channels)
+            .map(|i| (((i * 17 + 5) % 43) as f32 - 21.0) * 0.02)
+            .collect();
+        let sw: Vec<f32> = (0..channels * 4)
+            .map(|i| (((i * 7 + 1) % 19) as f32 - 9.0) * 0.01)
+            .collect();
+        let heads = channels / head_dim;
+        let dyn_w: Vec<f32> = (0..m * heads * 4)
+            .map(|i| (((i * 11 + 2) % 23) as f32 - 11.0) * 0.02)
+            .collect();
+        let cache0: Vec<f32> = (0..3 * channels)
+            .map(|i| (((i * 5 + 3) % 17) as f32 - 8.0) * 0.03)
+            .collect();
+
+        let mut want_x = x0.clone();
+        let mut want_cache = cache0.clone();
+        for p in 0..m {
+            let slice = &mut want_x[p * channels..(p + 1) * channels];
+            if dyn_mode {
+                short_conv1d_4tap_dynamic(
+                    slice,
+                    &sw,
+                    &dyn_w[p * heads * 4..(p + 1) * heads * 4],
+                    &mut want_cache,
+                    channels,
+                    head_dim,
+                );
+            } else {
+                short_conv1d_4tap(slice, &sw, &mut want_cache, channels);
+            }
+        }
+
+        let mut d_x = DeviceBuf::alloc(x0.len() * 4).unwrap();
+        let mut d_sw = DeviceBuf::alloc(sw.len() * 4).unwrap();
+        let mut d_dyn = DeviceBuf::alloc(dyn_w.len() * 4).unwrap();
+        let mut d_cache = DeviceBuf::alloc(cache0.len() * 4).unwrap();
+        d_x.copy_from_host(to_bytes(&x0)).unwrap();
+        d_sw.copy_from_host(to_bytes(&sw)).unwrap();
+        d_dyn.copy_from_host(to_bytes(&dyn_w)).unwrap();
+        d_cache.copy_from_host(to_bytes(&cache0)).unwrap();
+        let grid = [(channels as u32).div_ceil(256), 1, 1];
+        if dyn_mode {
+            launch(
+                &ctx,
+                &stream,
+                ctx.infer.conv4_dyn_chunk_f32,
+                grid,
+                [256, 1, 1],
+                vec![
+                    ArgVal::Ptr(d_x.as_ptr()),
+                    ArgVal::Ptr(d_sw.as_ptr()),
+                    ArgVal::Ptr(d_dyn.as_ptr()),
+                    ArgVal::Ptr(d_cache.as_ptr()),
+                    ArgVal::U32(channels as u32),
+                    ArgVal::U32(head_dim as u32),
+                    ArgVal::U32(m as u32),
+                ],
+            );
+        } else {
+            launch(
+                &ctx,
+                &stream,
+                ctx.infer.conv4_chunk_f32,
+                grid,
+                [256, 1, 1],
+                vec![
+                    ArgVal::Ptr(d_x.as_ptr()),
+                    ArgVal::Ptr(d_sw.as_ptr()),
+                    ArgVal::Ptr(d_cache.as_ptr()),
+                    ArgVal::U32(channels as u32),
+                    ArgVal::U32(m as u32),
+                ],
+            );
+        }
+        stream.synchronize().unwrap();
+        let mut got_x = vec![0f32; x0.len()];
+        let mut got_cache = vec![0f32; cache0.len()];
+        d_x.copy_to_host(to_bytes_mut(&mut got_x)).unwrap();
+        d_cache.copy_to_host(to_bytes_mut(&mut got_cache)).unwrap();
+        for (i, (a, b)) in want_x.iter().zip(&got_x).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-5,
+                "conv chunk (dyn={dyn_mode}) at {i}: {a} vs {b}"
+            );
+        }
+        for (i, (a, b)) in want_cache.iter().zip(&got_cache).enumerate() {
+            assert_eq!(a, b, "conv chunk cache (dyn={dyn_mode}) at {i}");
+        }
+    }
+
+    // 3. Bias and ring attention for the chunk, against the host pair per position.
+    let q_attn: Vec<f32> = (0..m * n_heads * head_dim)
+        .map(|i| (((i * 19 + 3) % 37) as f32 - 18.0) * 0.02)
+        .collect();
+    let rel: Vec<f32> = (0..m * n_heads * d_rel)
+        .map(|i| (((i * 29 + 7) % 43) as f32 - 21.0) * 0.02)
+        .collect();
+    let proj: Vec<f32> = (0..rel_extent * d_rel)
+        .map(|i| (((i * 13 + 9) % 31) as f32 - 15.0) * 0.01)
+        .collect();
+    let sink: Vec<f32> = (0..n_heads).map(|i| (i as f32 - 2.0) * 0.3).collect();
+    let pos0 = 5u32;
+    let capacity = 8usize;
+    let window = 8u32;
+    let nk_stride = 8usize;
+    let mut k_cache = vec![0f32; capacity * kv_dim];
+    let mut v_cache = vec![0f32; capacity * kv_dim];
+    for t in 0..(pos0 as usize + m) {
+        let slot = t % capacity;
+        for i in 0..kv_dim {
+            k_cache[slot * kv_dim + i] = (((t * 31 + i * 7 + 3) % 53) as f32 - 26.0) * 0.02;
+            v_cache[slot * kv_dim + i] = (((t * 17 + i * 11 + 5) % 41) as f32 - 20.0) * 0.03;
+        }
+    }
+    let mut want_bias = vec![0f32; m * n_heads * nk_stride];
+    let mut want_attn = vec![0f32; m * n_heads * head_dim];
+    for p in 0..m {
+        let kv_pos = pos0 as usize + p;
+        let first = (kv_pos + 1).saturating_sub(window as usize);
+        let n_k = kv_pos + 1 - first;
+        let pos_k: Vec<usize> = (first..=kv_pos).collect();
+        let mut row = vec![0f32; n_heads * n_k];
+        relative_bias(
+            &rel[p * n_heads * d_rel..(p + 1) * n_heads * d_rel],
+            n_heads,
+            d_rel,
+            &proj,
+            rel_extent,
+            kv_pos,
+            &pos_k,
+            &mut row,
+        );
+        for h in 0..n_heads {
+            let dst = ((p * n_heads) + h) * nk_stride;
+            want_bias[dst..dst + n_k].copy_from_slice(&row[h * n_k..(h + 1) * n_k]);
+            let kvh = h / (n_heads / kv_heads);
+            let slots: Vec<usize> = pos_k.iter().map(|&t| t % capacity).collect();
+            let out = decode_head_in_cache(
+                &q_attn[(p * n_heads + h) * head_dim..(p * n_heads + h + 1) * head_dim],
+                &k_cache,
+                &v_cache,
+                &slots,
+                kv_heads,
+                kvh,
+                &row[h * n_k..(h + 1) * n_k],
+                sink[h],
+            );
+            want_attn[(p * n_heads + h) * head_dim..(p * n_heads + h + 1) * head_dim]
+                .copy_from_slice(&out);
+        }
+    }
+
+    let mut d_relv = DeviceBuf::alloc(rel.len() * 4).unwrap();
+    let mut d_proj = DeviceBuf::alloc(proj.len() * 4).unwrap();
+    let mut d_bias = DeviceBuf::alloc(want_bias.len() * 4).unwrap();
+    // Entries past each row's `n_k` are never written by the kernel, so the buffer must start
+    // zeroed for the comparison to mean "wrote the first n_k and nothing beyond".
+    d_bias.zero_async(&stream).unwrap();
+    let mut d_k = DeviceBuf::alloc(k_cache.len() * 4).unwrap();
+    let mut d_v = DeviceBuf::alloc(v_cache.len() * 4).unwrap();
+    let mut d_q = DeviceBuf::alloc(q_attn.len() * 4).unwrap();
+    let mut d_sink = DeviceBuf::alloc(sink.len() * 4).unwrap();
+    let d_out = DeviceBuf::alloc(want_attn.len() * 4).unwrap();
+    d_relv.copy_from_host(to_bytes(&rel)).unwrap();
+    d_proj.copy_from_host(to_bytes(&proj)).unwrap();
+    d_k.copy_from_host(to_bytes(&k_cache)).unwrap();
+    d_v.copy_from_host(to_bytes(&v_cache)).unwrap();
+    d_q.copy_from_host(to_bytes(&q_attn)).unwrap();
+    d_sink.copy_from_host(to_bytes(&sink)).unwrap();
+    launch(
+        &ctx,
+        &stream,
+        ctx.infer.rel_bias_chunk_f32,
+        [n_heads as u32, m as u32, 1],
+        [256, 1, 1],
+        vec![
+            ArgVal::Ptr(d_relv.as_ptr()),
+            ArgVal::Ptr(d_proj.as_ptr()),
+            ArgVal::Ptr(d_bias.as_ptr()),
+            ArgVal::U32(n_heads as u32),
+            ArgVal::U32(d_rel as u32),
+            ArgVal::U32(rel_extent as u32),
+            ArgVal::U32(pos0),
+            ArgVal::U32(m as u32),
+            ArgVal::U32(capacity as u32),
+            ArgVal::U32(window),
+            ArgVal::U32(nk_stride as u32),
+        ],
+    );
+    launch(
+        &ctx,
+        &stream,
+        ctx.infer.attn_decode_ring_chunk_f32,
+        [n_heads as u32, m as u32, 1],
+        [32, 1, 1],
+        vec![
+            ArgVal::Ptr(d_q.as_ptr()),
+            ArgVal::Ptr(d_k.as_ptr()),
+            ArgVal::Ptr(d_v.as_ptr()),
+            ArgVal::Ptr(d_bias.as_ptr()),
+            ArgVal::Ptr(d_sink.as_ptr()),
+            ArgVal::Ptr(d_out.as_ptr()),
+            ArgVal::U32(pos0),
+            ArgVal::U32(n_heads as u32),
+            ArgVal::U32(kv_heads as u32),
+            ArgVal::U32(head_dim as u32),
+            ArgVal::U32(window),
+            ArgVal::U32(capacity as u32),
+            ArgVal::U32(nk_stride as u32),
+            ArgVal::U32(m as u32),
+        ],
+    );
+    stream.synchronize().unwrap();
+    let mut got_bias = vec![0f32; want_bias.len()];
+    d_bias.copy_to_host(to_bytes_mut(&mut got_bias)).unwrap();
+    for (i, (a, b)) in want_bias.iter().zip(&got_bias).enumerate() {
+        assert!((a - b).abs() <= 1e-5, "rel_bias_chunk at {i}: {a} vs {b}");
+    }
+    let mut got_attn = vec![0f32; want_attn.len()];
+    d_out.copy_to_host(to_bytes_mut(&mut got_attn)).unwrap();
+    for (i, (a, b)) in want_attn.iter().zip(&got_attn).enumerate() {
+        assert!(
+            (a - b).abs() <= 1e-5 * a.abs().max(1.0),
+            "attn chunk at {i}: {a} vs {b}"
+        );
+    }
+}
+
+/// `channels` for the two convolution cases: the KV width either way, so the dynamic variant
+/// exercises the per-head taps.
+fn kvdim_or(kv_dim: usize, _dyn: bool) -> usize {
+    kv_dim
+}
