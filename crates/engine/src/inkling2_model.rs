@@ -873,6 +873,12 @@ struct Gpu {
     /// Fork/join between the two streams.
     ev_fork: scoria_hip_rt::HipEvent,
     ev_join: scoria_hip_rt::HipEvent,
+    /// Which sequence `stream` currently points at. The two handles are swapped by the
+    /// sequence selector (landing with batch-2's host loop), so every launch site keeps using
+    /// `self.stream`.
+    #[allow(dead_code)]
+    cur_stream: usize,
+    seq_cur: SeqCursor,
     layers: Vec<GpuLayer>,
     experts: Vec<Option<GpuExperts>>,
     head: Option<GpuHead>,
@@ -929,10 +935,10 @@ struct Gpu {
     chunk_stage: scoria_hip_rt::PinnedBuf,
     /// Block snapshots currently in `blocks_dev` (mirrored on the host, which needs only
     /// the count to decide when a visit opens a new one).
-    n_blocks: usize,
+    n_blocks: [usize; 2],
     /// Snapshots in `prev_blocks`, i.e. the previous pass's block count minus the pre-loop
     /// ones and the first of its own.
-    n_prev_blocks: usize,
+    n_prev_blocks: [usize; 2],
     /// Split-T attention partials: `(m, l)` and the accumulated value per split and head.
     part_ml: PerSeq,
     part_acc: PerSeq,
@@ -996,6 +1002,9 @@ impl SeqCursor {
     #[allow(dead_code)]
     fn select(&self, seq: usize) {
         self.0.set(seq);
+    }
+    fn get(&self) -> usize {
+        self.0.get()
     }
 }
 
@@ -1366,7 +1375,7 @@ impl Gpu {
         // The message vectors for all four gates: either uploaded from the host or computed
         // here from the previous pass's card state.
         if msg_on_card {
-            let n_prev = self.n_prev_blocks;
+            let n_prev = self.n_prev_blocks[seq];
             self.messages_launch(layer, n_prev, n_embd, eps)?;
         } else if let Some(msg) = msg {
             let mut flat = Vec::with_capacity(4 * n_embd);
@@ -1385,7 +1394,7 @@ impl Gpu {
                 let h = self.h_dev.as_ptr();
                 let s = self.streams_dev.as_ptr();
                 let blocks = self.blocks_dev.as_ptr();
-                self.block_attn_launch(q, 3, blocks, self.n_blocks, h, s, n_embd, eps)?;
+                self.block_attn_launch(q, 3, blocks, self.n_blocks[seq], h, s, n_embd, eps)?;
             }
             None => {
                 // Layer 0 has no residual query: every stream *is* the hidden state.
@@ -1422,11 +1431,11 @@ impl Gpu {
             let out_ptr = self.out_buf.as_ptr();
             if boundary {
                 let bytes = n_embd * 4;
-                let dst = self.n_blocks * bytes;
+                let dst = self.n_blocks[seq] * bytes;
                 self.blocks_dev
                     .copy_from_device_async(dst, &self.h_dev, 0, bytes, &self.stream)
                     .ok()?;
-                self.n_blocks += 1;
+                self.n_blocks[seq] += 1;
                 out_ptr
             } else {
                 let mut dst = out_ptr;
@@ -1454,7 +1463,7 @@ impl Gpu {
             }
         };
         if !skip_stage("tail") {
-            let n_blocks = self.n_blocks;
+            let n_blocks = self.n_blocks[seq];
             let blocks = self.blocks_dev.as_ptr();
             self.block_attn_launch(
                 ffn_q?,
@@ -2535,6 +2544,8 @@ impl Gpu {
             stream2,
             ev_fork,
             ev_join,
+            cur_stream: 0,
+            seq_cur: seq_cur.clone(),
             layers: out,
             wave_size,
             h_dev: PerSeq {
@@ -2591,8 +2602,8 @@ impl Gpu {
             chunk_out: DeviceBuf::alloc(CHUNK_MAX * max_in * 4).expect("VRAM chunk output"),
             chunk_stage: scoria_hip_rt::PinnedBuf::alloc(2 * CHUNK_MAX * max_in * 4)
                 .expect("pinned chunk upload buffer"),
-            n_blocks: 0,
-            n_prev_blocks: 0,
+            n_blocks: [0, 0],
+            n_prev_blocks: [0, 0],
             stage: scoria_hip_rt::PinnedBuf::alloc(STAGE_BYTES * STAGE_SLOTS)
                 .expect("pinned upload ring"),
             stage_slot: 0,
@@ -5286,7 +5297,7 @@ impl Model {
                 unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4) };
             g.stage_upload(dst, bytes)?;
         }
-        g.n_blocks = blocks.len();
+        g.n_blocks[g.seq_cur.get()] = blocks.len();
         Some(())
     }
 
@@ -5299,7 +5310,7 @@ impl Model {
         let mut h = vec![0f32; n_embd];
         let dst = unsafe { std::slice::from_raw_parts_mut(h.as_mut_ptr() as *mut u8, n_embd * 4) };
         g.h_dev.copy_to_host(dst).ok()?;
-        let nb = g.n_blocks;
+        let nb = g.n_blocks[g.seq_cur.get()];
         let mut blocks = vec![0f32; nb * n_embd];
         if nb > 0 {
             let dst = unsafe {
@@ -5401,7 +5412,7 @@ impl Model {
             g.pre_hidden
                 .copy_from_device_async(0, &g.h_dev, 0, bytes, &g.stream)
                 .ok()?;
-            let nb = g.n_blocks;
+            let nb = g.n_blocks[g.seq_cur.get()];
             if nb > 0 {
                 g.pre_blocks
                     .copy_from_device_async(0, &g.blocks_dev, 0, nb * bytes, &g.stream)
@@ -5429,7 +5440,7 @@ impl Model {
                 g.prev_hidden
                     .copy_from_device_async(0, &g.h_dev, 0, bytes, &g.stream)
                     .ok()?;
-                let nb = g.n_blocks;
+                let nb = g.n_blocks[g.seq_cur.get()];
                 let skip = num_pre + 1;
                 let count = nb.saturating_sub(skip);
                 if count > 0 {
@@ -5443,13 +5454,13 @@ impl Model {
                         )
                         .ok()?;
                 }
-                g.n_prev_blocks = count;
+                g.n_prev_blocks[g.seq_cur.get()] = count;
                 count
             };
             if std::env::var_os("SCORIA_PASS_DEBUG").is_some() {
                 let g = self.gpu.as_ref()?;
                 eprintln!(
-                    "[pass] pass {pass}: num_pre {num_pre} n_prev_blocks {n_prev} n_blocks {}",
+                    "[pass] pass {pass}: num_pre {num_pre} n_prev_blocks {n_prev} n_blocks {:?}",
                     g.n_blocks
                 );
             }
@@ -5465,7 +5476,7 @@ impl Model {
                         .copy_from_device_async(0, &g.pre_blocks, 0, num_pre * bytes, &g.stream)
                         .ok()?;
                 }
-                g.n_blocks = num_pre;
+                g.n_blocks[g.seq_cur.get()] = num_pre;
             }
             for layer in start..end {
                 if done >= budget {

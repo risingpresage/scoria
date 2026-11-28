@@ -1600,3 +1600,32 @@ buffer those steps touch is already paired.
 
 That restructure touches only `forward_normed_device` and three counters; it is where I would
 start with a fresh budget, and it cannot be shown correct in the calls remaining here.
+
+## 2026-11-28 — batch-2 step 3 (part): the counters are per sequence, behaviour identical
+
+`pos`'s device counterpart and the block bookkeeping are now per sequence: `n_blocks: [usize; 2]`
+and `n_prev_blocks: [usize; 2]` on the device side, indexed by the `seq` already threaded through
+`visit_chain`, and `gpu_upload_state`/`gpu_download_state` write and read the slot the buffer
+cursor is on. Every entry point still passes 0, so the behaviour is unchanged:
+
+```
+18 visits 4.292e-05   48 visits 3.862e-05   gpu-vs-host 3.9e-05, argmax agrees
+token 21.80 ms   check.sh ALL PASSED, 0 warnings
+```
+
+The stream selector is written but not yet installed: `cur_stream` and the swap-based
+`select_seq` are staged (`#[allow(dead_code)]`) because the method could not be inserted cleanly
+in the calls remaining here — the insertion anchor `fn moe_gemv_launch(` occurs twice (the method
+and the closure that wraps it), and the anchored edits failed twice in a row. Rather than leave a
+half-applied method, the call site was removed and the tree left building and green.
+
+Remaining for batch-2, in order:
+1. insert `fn select_seq(&mut self, seq)` in `impl Gpu` (unambiguous anchor: immediately after
+   `fn stage_upload(`), swapping `stream`/`stream2` when `cur_stream` differs and setting the
+   `SeqCursor`;
+2. per-sequence `pos` on `Model` (`pos_seq: [usize; 2]`) and `device_visit` reading it;
+3. `forward_pair(tokens: [u32; 2])`: the same pass/visit structure as `forward_normed_device`,
+   but each visit runs `select_seq(0); device_visit(..0)` then `select_seq(1); device_visit(..1)`
+   and then `ev_join.record(&stream2); stream.wait_event(&ev_join)`, with the pass-boundary
+   pre/prev copies and the message launches done once per sequence and the head run per sequence;
+4. per-sequence parity at 1/6/18/48, then the A/B token time.
