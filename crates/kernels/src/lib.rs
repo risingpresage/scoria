@@ -87,6 +87,11 @@ pub mod infer_names {
     pub const INKLING2_MOE_BUCKET_U32: &str = "inkling2_moe_bucket_u32";
     pub const INKLING2_MOE_REDUCE_F32: &str = "inkling2_moe_reduce_f32";
     pub const INKLING2_MSG_GATE_F32: &str = "inkling2_msg_gate_f32";
+    pub const INKLING2_Q_PREP_F32: &str = "inkling2_q_prep_f32";
+    pub const INKLING2_CONV4_DYN_F32: &str = "inkling2_conv4_dyn_f32";
+    pub const INKLING2_REL_BIAS_F32: &str = "inkling2_rel_bias_f32";
+    pub const INKLING2_ATTN_DECODE_RING_F32: &str = "inkling2_attn_decode_ring_f32";
+    pub const INKLING2_MUL_SIGMOID_F32: &str = "inkling2_mul_sigmoid_f32";
     pub const MOE_GATE_UP_NVFP4: &str = "moe_gate_up_nvfp4";
     pub const MOE_DOWN_NVFP4: &str = "moe_down_nvfp4";
     pub const GATED_DELTA_NET_STEP_F32: &str = "gated_delta_net_step_f32";
@@ -216,6 +221,11 @@ mod tests {
             "inkling2_moe_bucket_u32",
             "inkling2_moe_reduce_f32",
             "inkling2_msg_gate_f32",
+            "inkling2_q_prep_f32",
+            "inkling2_conv4_dyn_f32",
+            "inkling2_rel_bias_f32",
+            "inkling2_attn_decode_ring_f32",
+            "inkling2_mul_sigmoid_f32",
             "moe_gate_up_nvfp4",
             "moe_down_nvfp4",
             "linear_q4_k",
@@ -373,6 +383,11 @@ mod tests {
             ("moe_down_nvfp4", 96u32),
             ("inkling2_router_topk_f32", 48u32),
             ("inkling2_msg_gate_f32", 40u32),
+            ("inkling2_q_prep_f32", 32u32),
+            ("inkling2_conv4_dyn_f32", 32u32),
+            ("inkling2_rel_bias_f32", 32u32),
+            ("inkling2_attn_decode_ring_f32", 48u32),
+            ("inkling2_mul_sigmoid_f32", 16u32),
         ] {
             let (_, vgpr, _, _) = infer_1201
                 .iter()

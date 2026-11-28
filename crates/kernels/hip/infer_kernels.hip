@@ -4981,3 +4981,188 @@ extern "C" __global__ void inkling2_msg_gate_f32(const float* __restrict__ down,
         out[i] = (1.0f - tanhf(fz)) * hidden[i] + tanhf(gz) * message[i];
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Device attention half for `inkling2_loop`: everything between the projections and `W_o`,
+// so a visit keeps q/k/v, the KV ring and the convolutions on the card instead of copying
+// them to the host and running 24 heads of scalar dot products there.
+// ---------------------------------------------------------------------------------------
+
+// `scaled_l2_clip(x * scale, threshold) * tau`: the per-head Q preparation, fused. One wave
+// per head, four elements per lane, matching `inkling2_attn::scaled_l2_clip` then the
+// log-scale multiply.
+extern "C" __global__ void inkling2_q_prep_f32(float* __restrict__ q,
+                                               const float* __restrict__ scale,
+                                               unsigned n_heads,
+                                               unsigned head_dim,
+                                               float threshold,
+                                               float tau) {
+    unsigned h = blockIdx.x;
+    if (h >= n_heads) return;
+    unsigned lane = threadIdx.x;
+    float* vec = q + (size_t)h * head_dim;
+    const float* sc = scale ? scale + (size_t)h * head_dim : nullptr;
+    float local[4];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+        float v = (d < head_dim) ? vec[d] : 0.0f;
+        if (d < head_dim && sc != nullptr) v *= sc[d];
+        local[e] = v;
+        ss += v * v;
+    }
+    float norm = sqrtf(scoria_wave_sum(ss));
+    float factor = fminf(threshold / (norm + 1e-6f), 1.0f) * tau;
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+        if (d < head_dim) vec[d] = local[e] * factor;
+    }
+}
+
+// The **dynamic** 4-tap causal convolution: static taps plus per-KV-head taps projected from
+// the same input, scaled by `1/sqrt(2*kernel+1)` = 1/3. Mirrors
+// `inkling2_attn::short_conv1d_4tap_dynamic`, including the tap order (tap 0 multiplies the
+// oldest input).
+extern "C" __global__ void inkling2_conv4_dyn_f32(float* __restrict__ x,
+                                                 const float* __restrict__ static_w,
+                                                 const float* __restrict__ dyn,
+                                                 float* __restrict__ cache,
+                                                 unsigned channels,
+                                                 unsigned head_dim) {
+    unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    float current = x[c];
+    float lag1 = cache[c];
+    float lag2 = cache[channels + c];
+    float lag3 = cache[2u * channels + c];
+    const float* s = static_w + (size_t)c * 4u;
+    const float* d = dyn + (size_t)(c / head_dim) * 4u;
+    float acc = (s[0] + d[0]) * lag3 + (s[1] + d[1]) * lag2 + (s[2] + d[2]) * lag1 +
+                (s[3] + d[3]) * current;
+    cache[2u * channels + c] = lag2;
+    cache[channels + c] = lag1;
+    cache[c] = current;
+    x[c] = (acc + current) * 0.3333333333333333f;
+}
+
+// Relative-position bias for one query position against the `n_k` visible keys starting at
+// absolute key index `first`:
+//   bias[h][i] = rel_states[h] . bank[.., dist] with dist = pos - (first + i),
+// and zero outside `[0, rel_extent)`. This is `inkling2_attn::relative_bias` transcribed:
+// the bank is the GGUF tensor as stored, so entry (r, distance) is `distance * d_rel + r`.
+extern "C" __global__ void inkling2_rel_bias_f32(const float* __restrict__ rel_states,
+                                                 const float* __restrict__ proj,
+                                                 float* __restrict__ bias,
+                                                 unsigned n_heads,
+                                                 unsigned d_rel,
+                                                 unsigned rel_extent,
+                                                 unsigned pos,
+                                                 unsigned first,
+                                                 unsigned n_k) {
+    unsigned h = blockIdx.x;
+    if (h >= n_heads) return;
+    const float* rs = rel_states + (size_t)h * d_rel;
+    float* row = bias + (size_t)h * n_k;
+    for (unsigned i = threadIdx.x; i < n_k; i += blockDim.x) {
+        unsigned t = first + i;
+        if (t > pos) {
+            row[i] = 0.0f;
+            continue;
+        }
+        unsigned dist = pos - t;
+        if (dist >= rel_extent) {
+            row[i] = 0.0f;
+            continue;
+        }
+        const float* bank = proj + (size_t)dist * d_rel;
+        float acc = 0.0f;
+        for (unsigned r = 0; r < d_rel; ++r) acc += rs[r] * bank[r];
+        row[i] = acc;
+    }
+}
+
+// Decode attention over a **ring** KV cache: `slot = capacity ? t % capacity : t`, so a
+// windowed visit stores only its window and a full-history visit keeps everything. The
+// visible set is `[first, pos]` intersected with `pos - t < window`, and the bias row is
+// indexed by the offset within that set, exactly like `decode_head_in_cache`.
+extern "C" __global__ void inkling2_attn_decode_ring_f32(const float* __restrict__ q,
+                                                         const float* __restrict__ k_cache,
+                                                         const float* __restrict__ v_cache,
+                                                         const float* __restrict__ bias,
+                                                         const float* __restrict__ sink,
+                                                         float* __restrict__ out,
+                                                         unsigned pos,
+                                                         unsigned n_heads,
+                                                         unsigned n_kv_heads,
+                                                         unsigned head_dim,
+                                                         unsigned window,
+                                                         unsigned capacity,
+                                                         unsigned first,
+                                                         unsigned n_k) {
+    unsigned q_head = blockIdx.x;
+    if (q_head >= n_heads) return;
+    unsigned lane = threadIdx.x;
+    if (lane >= SCORIA_WAVE_SIZE) return;
+
+    unsigned kv_group = n_heads / n_kv_heads;
+    unsigned kv_head = q_head / kv_group;
+    float scale = rsqrtf((float)head_dim);
+
+    float q_r[4];
+    float acc[4];
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+        q_r[e] = (d < head_dim) ? q[(size_t)q_head * head_dim + d] : 0.0f;
+        acc[e] = 0.0f;
+    }
+
+    float sink_v = sink[q_head];
+    float m_i = sink_v;
+    float l_i = 1.0f;
+    const float* bias_row = bias + (size_t)q_head * n_k;
+
+    for (unsigned t = first; t <= pos; ++t) {
+        if (window != 0u && (pos - t) >= window) continue;
+        unsigned slot = capacity ? (t % capacity) : t;
+        unsigned bi = t - first;
+        if (bi >= n_k) break;
+        const float* k_ptr = k_cache + ((size_t)slot * n_kv_heads + kv_head) * head_dim;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+            if (d < head_dim) dot += q_r[e] * k_ptr[d];
+        }
+        float score = scoria_wave_sum(dot) * scale + bias_row[bi];
+        float m_new = fmaxf(m_i, score);
+        float alpha = expf(m_i - m_new);
+        float beta = expf(score - m_new);
+        l_i = l_i * alpha + beta;
+        const float* v_ptr = v_cache + ((size_t)slot * n_kv_heads + kv_head) * head_dim;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+            if (d < head_dim) acc[e] = acc[e] * alpha + beta * v_ptr[d];
+        }
+        m_i = m_new;
+    }
+
+    float inv_l = (l_i > 0.0f) ? 1.0f / l_i : 0.0f;
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
+        if (d < head_dim) out[(size_t)q_head * head_dim + d] = acc[e] * inv_l;
+    }
+}
+
+// `attn[i] *= sigmoid(gate[i])`, the output gate, in place.
+extern "C" __global__ void inkling2_mul_sigmoid_f32(float* __restrict__ attn,
+                                                    const float* __restrict__ gate,
+                                                    unsigned n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    attn[i] *= 1.0f / (1.0f + expf(-gate[i]));
+}

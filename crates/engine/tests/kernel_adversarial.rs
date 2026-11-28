@@ -3533,3 +3533,258 @@ fn adversarial_moe_indirect_nvfp4_matches_cpu() {
         "indirect MoE parity: worst |diff| {worst} against magnitude {mag}"
     );
 }
+
+/// The device attention half against the CPU references in `inkling2_attn`, which are the
+/// documented transcription of the reference implementation. Four kernels, one test: the
+/// Q preparation (`scaled_l2_clip` + log-scale), the dynamic 4-tap convolution, the
+/// relative-position bias, and ring decode attention including the sink and the window.
+#[test]
+fn adversarial_inkling2_device_attention_half() {
+    use scoria_engine::inkling2_attn::{
+        decode_head_in_cache, l2_clip, relative_bias, scaled_l2_clip, short_conv1d_4tap_dynamic,
+    };
+    let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
+    let stream = HipStream::new().expect("HipStream::new");
+    let eps = 1e-6f32;
+
+    // 1. Q preparation: scale, L2 clip, log-scale multiply.
+    for &(n_heads, head_dim) in &[(4usize, 128usize), (24, 128)] {
+        let q0: Vec<f32> = (0..n_heads * head_dim)
+            .map(|i| (((i * 17 + 3) % 101) as f32 - 50.0) * 0.02)
+            .collect();
+        let scale: Vec<f32> = (0..n_heads * head_dim)
+            .map(|i| 0.5 + ((i * 7) % 13) as f32 * 0.1)
+            .collect();
+        let (clip, tau) = (22.0f32, 1.375f32);
+        let mut want = q0.clone();
+        for h in 0..n_heads {
+            scaled_l2_clip(
+                &mut want[h * head_dim..(h + 1) * head_dim],
+                &scale[h * head_dim..(h + 1) * head_dim],
+                clip,
+            );
+        }
+        for v in want.iter_mut() {
+            *v *= tau;
+        }
+        let mut d_q = DeviceBuf::alloc(q0.len() * 4).unwrap();
+        let mut d_s = DeviceBuf::alloc(scale.len() * 4).unwrap();
+        d_q.copy_from_host(to_bytes(&q0)).unwrap();
+        d_s.copy_from_host(to_bytes(&scale)).unwrap();
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.inkling2_q_prep_f32,
+            [n_heads as u32, 1, 1],
+            [32, 1, 1],
+            vec![
+                ArgVal::Ptr(d_q.as_ptr()),
+                ArgVal::Ptr(d_s.as_ptr()),
+                ArgVal::U32(n_heads as u32),
+                ArgVal::U32(head_dim as u32),
+                ArgVal::F32(clip),
+                ArgVal::F32(tau),
+            ],
+        );
+        stream.synchronize().unwrap();
+        let mut got = vec![0f32; q0.len()];
+        d_q.copy_to_host(to_bytes_mut(&mut got)).unwrap();
+        for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+            assert!((a - b).abs() <= 1e-5, "q_prep at {i}: {a} vs {b}");
+        }
+    }
+
+    // 2. Dynamic 4-tap convolution, including the cache update and the 1/3 scale.
+    for &(channels, head_dim) in &[(1024usize, 128usize), (512, 128)] {
+        let x0: Vec<f32> = (0..channels)
+            .map(|i| (((i * 13 + 5) % 37) as f32 - 18.0) * 0.03)
+            .collect();
+        let sw: Vec<f32> = (0..channels * 4)
+            .map(|i| (((i * 7 + 1) % 19) as f32 - 9.0) * 0.01)
+            .collect();
+        let kv_heads = channels / head_dim;
+        let dyn_w: Vec<f32> = (0..kv_heads * 4)
+            .map(|i| (((i * 11 + 2) % 23) as f32 - 11.0) * 0.02)
+            .collect();
+        let cache0: Vec<f32> = (0..3 * channels)
+            .map(|i| (((i * 5 + 3) % 17) as f32 - 8.0) * 0.04)
+            .collect();
+        let mut want = x0.clone();
+        let mut want_cache = cache0.clone();
+        short_conv1d_4tap_dynamic(&mut want, &sw, &dyn_w, &mut want_cache, channels, head_dim);
+
+        let mut d_x = DeviceBuf::alloc(channels * 4).unwrap();
+        let mut d_sw = DeviceBuf::alloc(sw.len() * 4).unwrap();
+        let mut d_dyn = DeviceBuf::alloc(dyn_w.len() * 4).unwrap();
+        let mut d_cache = DeviceBuf::alloc(cache0.len() * 4).unwrap();
+        d_x.copy_from_host(to_bytes(&x0)).unwrap();
+        d_sw.copy_from_host(to_bytes(&sw)).unwrap();
+        d_dyn.copy_from_host(to_bytes(&dyn_w)).unwrap();
+        d_cache.copy_from_host(to_bytes(&cache0)).unwrap();
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.inkling2_conv4_dyn_f32,
+            [(channels as u32).div_ceil(256), 1, 1],
+            [256, 1, 1],
+            vec![
+                ArgVal::Ptr(d_x.as_ptr()),
+                ArgVal::Ptr(d_sw.as_ptr()),
+                ArgVal::Ptr(d_dyn.as_ptr()),
+                ArgVal::Ptr(d_cache.as_ptr()),
+                ArgVal::U32(channels as u32),
+                ArgVal::U32(head_dim as u32),
+            ],
+        );
+        stream.synchronize().unwrap();
+        let mut got = vec![0f32; channels];
+        let mut got_cache = vec![0f32; cache0.len()];
+        d_x.copy_to_host(to_bytes_mut(&mut got)).unwrap();
+        d_cache.copy_to_host(to_bytes_mut(&mut got_cache)).unwrap();
+        for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+            assert!((a - b).abs() <= 1e-5, "conv4_dyn x at {i}: {a} vs {b}");
+        }
+        for (i, (a, b)) in want_cache.iter().zip(&got_cache).enumerate() {
+            assert_eq!(a, b, "conv4_dyn cache at {i}");
+        }
+    }
+
+    // 3 + 4. Relative bias and ring decode attention, against the host pair.
+    for &(n_heads, n_kv_heads, head_dim, pos, visible, capacity) in &[
+        (4usize, 2usize, 128usize, 10usize, 11usize, 0usize),
+        (4, 2, 128, 40, 16, 16),
+        (24, 8, 128, 7, 8, 0),
+    ] {
+        let d_rel = 16usize;
+        let rel_extent = 1024usize;
+        let first = pos + 1 - visible;
+        let kv_dim = n_kv_heads * head_dim;
+        let slots_total = if capacity == 0 { pos + 1 } else { capacity };
+
+        // KV ring contents keyed by absolute position.
+        let mut k_cache = vec![0f32; slots_total * kv_dim];
+        let mut v_cache = vec![0f32; slots_total * kv_dim];
+        for t in 0..=pos {
+            let slot = if capacity == 0 { t } else { t % capacity };
+            for i in 0..kv_dim {
+                k_cache[slot * kv_dim + i] = (((t * 31 + i * 7 + 3) % 53) as f32 - 26.0) * 0.02;
+                v_cache[slot * kv_dim + i] = (((t * 17 + i * 11 + 5) % 41) as f32 - 20.0) * 0.03;
+            }
+        }
+        let rel: Vec<f32> = (0..n_heads * d_rel)
+            .map(|i| (((i * 29 + 7) % 43) as f32 - 21.0) * 0.02)
+            .collect();
+        let proj: Vec<f32> = (0..rel_extent * d_rel)
+            .map(|i| (((i * 13 + 9) % 31) as f32 - 15.0) * 0.01)
+            .collect();
+        let sink: Vec<f32> = (0..n_heads).map(|i| (i as f32 - 2.0) * 0.3).collect();
+        let q: Vec<f32> = (0..n_heads * head_dim)
+            .map(|i| (((i * 19 + 3) % 37) as f32 - 18.0) * 0.02)
+            .collect();
+
+        // Host reference: bias via `relative_bias`, attention via `decode_head_in_cache`.
+        let pos_k: Vec<usize> = (first..=pos).collect();
+        let mut want_bias = vec![0f32; n_heads * visible];
+        relative_bias(
+            &rel,
+            n_heads,
+            d_rel,
+            &proj,
+            rel_extent,
+            pos,
+            &pos_k,
+            &mut want_bias,
+        );
+        let slots: Vec<usize> = pos_k
+            .iter()
+            .map(|&t| if capacity == 0 { t } else { t % capacity })
+            .collect();
+        let mut want = vec![0f32; n_heads * head_dim];
+        for h in 0..n_heads {
+            let kvh = h / (n_heads / n_kv_heads);
+            let out = decode_head_in_cache(
+                &q[h * head_dim..(h + 1) * head_dim],
+                &k_cache,
+                &v_cache,
+                &slots,
+                n_kv_heads,
+                kvh,
+                &want_bias[h * visible..(h + 1) * visible],
+                sink[h],
+            );
+            want[h * head_dim..(h + 1) * head_dim].copy_from_slice(&out);
+        }
+
+        let mut d_rel_v = DeviceBuf::alloc(rel.len() * 4).unwrap();
+        let mut d_proj = DeviceBuf::alloc(proj.len() * 4).unwrap();
+        let d_bias = DeviceBuf::alloc(n_heads * visible * 4).unwrap();
+        let mut d_k = DeviceBuf::alloc(k_cache.len() * 4).unwrap();
+        let mut d_v = DeviceBuf::alloc(v_cache.len() * 4).unwrap();
+        let mut d_q = DeviceBuf::alloc(q.len() * 4).unwrap();
+        let mut d_sink = DeviceBuf::alloc(sink.len() * 4).unwrap();
+        let d_out = DeviceBuf::alloc(want.len() * 4).unwrap();
+        d_rel_v.copy_from_host(to_bytes(&rel)).unwrap();
+        d_proj.copy_from_host(to_bytes(&proj)).unwrap();
+        d_k.copy_from_host(to_bytes(&k_cache)).unwrap();
+        d_v.copy_from_host(to_bytes(&v_cache)).unwrap();
+        d_q.copy_from_host(to_bytes(&q)).unwrap();
+        d_sink.copy_from_host(to_bytes(&sink)).unwrap();
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.inkling2_rel_bias_f32,
+            [n_heads as u32, 1, 1],
+            [256, 1, 1],
+            vec![
+                ArgVal::Ptr(d_rel_v.as_ptr()),
+                ArgVal::Ptr(d_proj.as_ptr()),
+                ArgVal::Ptr(d_bias.as_ptr()),
+                ArgVal::U32(n_heads as u32),
+                ArgVal::U32(d_rel as u32),
+                ArgVal::U32(rel_extent as u32),
+                ArgVal::U32(pos as u32),
+                ArgVal::U32(first as u32),
+                ArgVal::U32(visible as u32),
+            ],
+        );
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.inkling2_attn_decode_ring_f32,
+            [n_heads as u32, 1, 1],
+            [32, 1, 1],
+            vec![
+                ArgVal::Ptr(d_q.as_ptr()),
+                ArgVal::Ptr(d_k.as_ptr()),
+                ArgVal::Ptr(d_v.as_ptr()),
+                ArgVal::Ptr(d_bias.as_ptr()),
+                ArgVal::Ptr(d_sink.as_ptr()),
+                ArgVal::Ptr(d_out.as_ptr()),
+                ArgVal::U32(pos as u32),
+                ArgVal::U32(n_heads as u32),
+                ArgVal::U32(n_kv_heads as u32),
+                ArgVal::U32(head_dim as u32),
+                ArgVal::U32(0),
+                ArgVal::U32(capacity as u32),
+                ArgVal::U32(first as u32),
+                ArgVal::U32(visible as u32),
+            ],
+        );
+        stream.synchronize().unwrap();
+        let mut got_bias = vec![0f32; n_heads * visible];
+        d_bias.copy_to_host(to_bytes_mut(&mut got_bias)).unwrap();
+        for (i, (a, b)) in want_bias.iter().zip(&got_bias).enumerate() {
+            assert!((a - b).abs() <= 1e-5, "rel_bias at {i}: {a} vs {b}");
+        }
+        let mut got = vec![0f32; want.len()];
+        d_out.copy_to_host(to_bytes_mut(&mut got)).unwrap();
+        for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-5 * a.abs().max(1.0),
+                "decode_ring at {i} (pos={pos}, cap={capacity}): {a} vs {b}"
+            );
+        }
+        let _ = l2_clip;
+        let _ = eps;
+    }
+}
