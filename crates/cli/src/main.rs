@@ -1068,6 +1068,28 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("load: {:.1}s", load.as_secs_f64());
 
+    if let Some(tok2) = arg_val(rest, "--pair").and_then(|v| v.parse::<u32>().ok()) {
+        let tokens2 = [tokens[0], tok2];
+        match model.forward_pair(tokens2) {
+            Some([a, b]) => {
+                let la = model.logits_of(&a);
+                let lb = model.logits_of(&b);
+                let ta = Model::top_k(&la, 1)[0];
+                let tb = Model::top_k(&lb, 1)[0];
+                println!(
+                    "pair seq0 tok {}: argmax {} ({:+.6})",
+                    tokens2[0], ta.0, ta.1
+                );
+                println!(
+                    "pair seq1 tok {}: argmax {} ({:+.6})",
+                    tokens2[1], tb.0, tb.1
+                );
+            }
+            None => println!("pair: device chain unavailable"),
+        }
+        return Ok(());
+    }
+
     model.set_logits_last_only(logits_last_only);
     let started = std::time::Instant::now();
     let mut last = Vec::new();

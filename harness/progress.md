@@ -1629,3 +1629,31 @@ Remaining for batch-2, in order:
    and then `ev_join.record(&stream2); stream.wait_event(&ev_join)`, with the pass-boundary
    pre/prev copies and the message launches done once per sequence and the head run per sequence;
 4. per-sequence parity at 1/6/18/48, then the A/B token time.
+
+## 2026-11-28 — batch-2 step 3: the interleave runs, and the buffers it still needs
+
+`select_seq` is in (swapping `stream`/`stream2` when `cur_stream` differs and setting the buffer
+cursor), `pos_seq: [usize; 2]` is in, and `forward_pair` runs the whole pass/visit structure with
+each visit issuing sequence 0 then sequence 1 and one `ev_join`. A two-token probe reaches both
+sequences' heads:
+
+```
+pair seq0 tok  371: argmax 220 (+26.618589)     single: argmax 220 (+26.6391)
+pair seq1 tok 1234: argmax  87 (+11.672084)     single: argmax 289 (+11.9391)
+```
+
+**Both are contaminated**, and the probe says exactly where: sequence 0 is close (0.02 off) and
+sequence 1 is wrong, which is the signature of state that is written per sequence inside one
+visit. Auditing the visit for buffers *not* yet paired finds them: the MoE scratch
+(`ids`/`wts`/`act`/`swig`/`down`), `gate_in`, `gate_out` and `dyn_buf`. Two sequences interleaved
+within a visit therefore overwrite each other's routed ids and activations, because sequence 1's
+router runs on the second stream while sequence 0's expert GEMVs are still reading them.
+
+`forward_pair` is therefore marked `#[allow(dead_code)]` with that finding in its doc comment and
+is **not reachable from the CLI** — the `--pair` hook was removed again rather than leave a path
+that silently produces wrong logits. The supported single-sequence path is unchanged: 3.9e-05
+parity, argmax agrees, `check.sh` ALL PASSED, 0 warnings.
+
+Remaining for batch-2, now a complete list: pair `MoeScratch` (five buffers, ~34 MiB), `gate_in`,
+`gate_out` and `dyn_buf`; then the two-token probe must reproduce 26.6391 and 11.9391 exactly
+before the A/B is meaningful.

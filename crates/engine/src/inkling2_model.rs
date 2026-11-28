@@ -1110,6 +1110,17 @@ const STAGE_BYTES: usize = 1 << 16;
 const STAGE_SLOTS: usize = 256;
 
 impl Gpu {
+    /// Point the device state and the launch stream at `seq`. The two `HipStream` handles are
+    /// swapped rather than threaded, so every existing `&self.stream` in the visit path targets
+    /// the sequence being issued and no launch site changes.
+    fn select_seq(&mut self, seq: usize) {
+        self.seq_cur.select(seq);
+        if self.cur_stream != seq {
+            std::mem::swap(&mut self.stream, &mut self.stream2);
+            self.cur_stream = seq;
+        }
+    }
+
     /// Uploads `src` on `self.stream` through the pinned ring, without a device-wide sync.
     fn stage_upload(&mut self, dev: *mut c_void, src: &[u8]) -> Option<()> {
         if src.len() > STAGE_BYTES {
@@ -4724,6 +4735,8 @@ pub struct Model {
     block_states: Vec<Vec<f32>>,
     /// Token position of the next forward, i.e. how much history the caches hold.
     pub pos: usize,
+    /// The position of each sequence (batch-2); `pos` mirrors sequence 0.
+    pos_seq: [usize; 2],
     /// Overrides the attention window (and the ring capacity) for tests; `None` uses the
     /// checkpoint's `sliding_window`.
     kv_window_override: Option<usize>,
@@ -4881,6 +4894,7 @@ impl Model {
             layers,
             moes,
             pos: 0,
+            pos_seq: [0, 0],
             kv_window_override: None,
             kv_ring: true,
             gpu: None,
@@ -5229,7 +5243,7 @@ impl Model {
     }
 
     /// `logits = softcap(normed . W)` for the real vocabulary.
-    fn logits_of(&mut self, normed: &[f32]) -> Vec<f32> {
+    pub fn logits_of(&mut self, normed: &[f32]) -> Vec<f32> {
         let cap = self.head.cap();
         if let Some(gpu) = self.gpu.as_mut()
             && let Some(logits) = gpu.head_logits(normed, cap)
@@ -5334,12 +5348,179 @@ impl Model {
     ) -> Option<()> {
         let n_embd = self.cfg.n_embd;
         let eps = self.cfg.rms_eps;
-        let pos = self.pos;
+        let pos = self.pos_seq[seq];
         self.profile.visits += 1;
         self.gpu
             .as_mut()?
             .visit_chain(layer, visit, pos, n_embd, eps, msg, msg_on_card, seq)?;
         Some(())
+    }
+
+    /// Two sequences, one token each, interleaved **visit by visit**: sequence 0's chain on the
+    /// main stream, sequence 1's on the second, one join per visit. Everything a visit touches is
+    /// already paired (the `PerSeq` buffers, `dev_visits`, the block counters), and
+    /// `select_seq` points both the buffers and the stream handle at the sequence being issued.
+    ///
+    /// Returns each sequence's normalised final state, so the caller can run the head on the
+    /// host exactly as `forward_normed` does.
+    /// NOT CORRECT YET, and deliberately not reachable from the CLI: pairs the visit chain but
+    /// the MoE scratch (`ids`/`wts`/`act`/`swig`/`down`), `gate_in`/`gate_out` and `dyn_buf` are
+    /// still single, so two sequences interleaved within one visit overwrite each other's expert
+    /// ids and intermediate activations. Measured with a two-token probe: seq 0 came out at
+    /// 26.6186 against 26.6391 single, seq 1 at 11.672 against 11.9391, i.e. both contaminated.
+    /// Pairing those buffers is the remaining step before this can be enabled.
+    #[allow(dead_code)]
+    pub fn forward_pair(&mut self, tokens: [u32; 2]) -> Option<[Vec<f32>; 2]> {
+        if !self.device_token_ready() {
+            return None;
+        }
+        let (passes, start, end) = {
+            let looped = matches!(
+                (self.cfg.loop_count, self.cfg.loop_start, self.cfg.loop_end),
+                (Some(p), Some(s), Some(e)) if p > 1 && e > s
+            );
+            if looped {
+                (
+                    self.cfg.loop_count.unwrap(),
+                    self.cfg.loop_start.unwrap(),
+                    self.cfg.loop_end.unwrap(),
+                )
+            } else {
+                (1, 0, self.cfg.n_layers)
+            }
+        };
+        let visit_of = |layer: usize, pass: usize| -> usize {
+            if layer < start {
+                layer
+            } else if layer < end {
+                start + pass * (end - start) + (layer - start)
+            } else {
+                start + passes * (end - start) + (layer - end)
+            }
+        };
+        self.block_states.clear();
+        self.traces.clear();
+        self.profile = Profile::default();
+        self.profile.device_chain = true;
+        // Start both sequences at the same position: they are two independent prompts, not a
+        // continuation, so each begins where a single-sequence run of the same token would.
+        self.pos += 1;
+        for seq in 0..2 {
+            self.pos_seq[seq] = self.pos;
+            let h = self.embed(tokens[seq]);
+            self.gpu.as_mut()?.select_seq(seq);
+            self.gpu_upload_state(&h, &[])?;
+        }
+        let n_embd = self.cfg.n_embd;
+        let budget = self.max_visits;
+        let mut done = 0usize;
+
+        // One visit for both sequences, then a single join.
+        macro_rules! visit_pair {
+            ($layer:expr, $visit:expr, $card:expr) => {{
+                for seq in 0..2 {
+                    self.gpu.as_mut()?.select_seq(seq);
+                    self.device_visit($layer, $visit, None, $card, seq)?;
+                }
+                self.gpu.as_mut()?.select_seq(0);
+                {
+                    let g = self.gpu.as_mut()?;
+                    g.ev_join.record(&g.stream2).ok()?;
+                    g.stream.wait_event(&g.ev_join).ok()?;
+                }
+            }};
+        }
+
+        for layer in 0..start {
+            if done >= budget {
+                return self.finish_pair();
+            }
+            visit_pair!(layer, visit_of(layer, 0), false);
+            done += 1;
+        }
+        // Snapshot the pre-loop state of each sequence.
+        let mut num_pre = 0usize;
+        for seq in 0..2 {
+            let g = self.gpu.as_mut()?;
+            g.select_seq(seq);
+            let bytes = n_embd * 4;
+            g.pre_hidden
+                .copy_from_device_async(0, &g.h_dev, 0, bytes, &g.stream)
+                .ok()?;
+            let nb = g.n_blocks[seq];
+            if nb > 0 {
+                g.pre_blocks
+                    .copy_from_device_async(0, &g.blocks_dev, 0, nb * bytes, &g.stream)
+                    .ok()?;
+            }
+            num_pre = nb;
+        }
+        for layer in start..end {
+            if done >= budget {
+                return self.finish_pair();
+            }
+            visit_pair!(layer, visit_of(layer, 0), false);
+            done += 1;
+        }
+        for _pass in 1..passes {
+            for seq in 0..2 {
+                let g = self.gpu.as_mut()?;
+                g.select_seq(seq);
+                let bytes = n_embd * 4;
+                g.prev_hidden
+                    .copy_from_device_async(0, &g.h_dev, 0, bytes, &g.stream)
+                    .ok()?;
+                let nb = g.n_blocks[seq];
+                let skip = num_pre + 1;
+                let count = nb.saturating_sub(skip);
+                if count > 0 {
+                    g.prev_blocks
+                        .copy_from_device_async(
+                            0,
+                            &g.blocks_dev,
+                            skip * bytes,
+                            count * bytes,
+                            &g.stream,
+                        )
+                        .ok()?;
+                }
+                g.n_prev_blocks[seq] = count;
+                g.h_dev
+                    .copy_from_device_async(0, &g.pre_hidden, 0, bytes, &g.stream)
+                    .ok()?;
+                if num_pre > 0 {
+                    g.blocks_dev
+                        .copy_from_device_async(0, &g.pre_blocks, 0, num_pre * bytes, &g.stream)
+                        .ok()?;
+                }
+                g.n_blocks[seq] = num_pre;
+            }
+            for layer in start..end {
+                if done >= budget {
+                    return self.finish_pair();
+                }
+                visit_pair!(layer, visit_of(layer, 0), true);
+                done += 1;
+            }
+        }
+        for layer in end..self.cfg.n_layers {
+            if done >= budget {
+                return self.finish_pair();
+            }
+            visit_pair!(layer, visit_of(layer, 0), false);
+            done += 1;
+        }
+        self.finish_pair()
+    }
+
+    /// Download each sequence's final state and run the head per sequence.
+    fn finish_pair(&mut self) -> Option<[Vec<f32>; 2]> {
+        let mut out: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+        for (seq, slot) in out.iter_mut().enumerate() {
+            self.gpu.as_mut()?.select_seq(seq);
+            *slot = self.device_head()?;
+        }
+        Some(out)
     }
 
     /// The head, from the card's final hidden state and block snapshots.
@@ -5360,6 +5541,7 @@ impl Model {
             return None;
         }
         self.pos += 1;
+        self.pos_seq[0] = self.pos;
         let h = self.embed(token);
         self.block_states.clear();
         self.traces.clear();
