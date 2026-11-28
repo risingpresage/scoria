@@ -782,6 +782,7 @@ struct DevAttnTables {
     sliding: bool,
     log_alpha: f32,
     log_floor: usize,
+    ffn_norm: DeviceBuf,
 }
 
 /// One visit's KV ring and convolution histories, resident.
@@ -1259,6 +1260,7 @@ impl Gpu {
                     sliding: lw.sliding,
                     log_alpha: log_alpha_of,
                     log_floor,
+                    ffn_norm: upload(&lw.ffn_norm)?,
                 })
             };
             let Some(t) = make() else { continue };
@@ -1957,6 +1959,103 @@ impl Gpu {
         Some(out)
     }
 
+    /// The ffn message gate, its MoE input norm and the experts, as one launch sequence with
+    /// **one** synchronisation: the gate writes `gate_out`, the norm rewrites it in place, and
+    /// the indirect MoE reads it from there. The two round trips the separate calls paid (one
+    /// for the gate's download, one for the MoE) were 24 x ~0.15 ms per token.
+    fn moe_tail_device(
+        &mut self,
+        layer: usize,
+        ffn_in: &[f32],
+        msg: Option<&[f32]>,
+        n_embd: usize,
+        eps: f32,
+    ) -> Option<Vec<f32>> {
+        let ffn_norm = self.dev_attn.get(layer)?.as_ref()?.ffn_norm.as_ptr();
+        let mut x_dev = self.gate_out.as_ptr();
+        if let Some(msg) = msg {
+            let mut flat = Vec::with_capacity(2 * n_embd);
+            flat.extend_from_slice(ffn_in);
+            flat.extend_from_slice(msg);
+            let bytes =
+                unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4) };
+            self.gate_in.copy_from_host(bytes).ok()?;
+            let g = self.gates.get(layer)?.as_ref()?.get(3)?;
+            let mut down_p = g.down.as_ptr();
+            let mut forget_p = g.forget.as_ptr();
+            let mut gain_p = g.gain.as_ptr();
+            let mut hidden_p = self.gate_in.as_ptr();
+            let mut message_p =
+                unsafe { (self.gate_in.as_ptr() as *mut u8).add(n_embd * 4) as *mut c_void };
+            let mut out_p = self.gate_out.as_ptr();
+            let mut n_embd_u = n_embd as u32;
+            let mut rank_u = g.rank as u32;
+            let mut eps_f = eps;
+            let mut one_u = 1u32;
+            let mut args: [*mut c_void; 10] = [
+                &mut down_p as *mut *mut c_void as *mut c_void,
+                &mut forget_p as *mut *mut c_void as *mut c_void,
+                &mut gain_p as *mut *mut c_void as *mut c_void,
+                &mut hidden_p as *mut *mut c_void as *mut c_void,
+                &mut message_p as *mut *mut c_void as *mut c_void,
+                &mut out_p as *mut *mut c_void as *mut c_void,
+                &mut n_embd_u as *mut u32 as *mut c_void,
+                &mut rank_u as *mut u32 as *mut c_void,
+                &mut eps_f as *mut f32 as *mut c_void,
+                &mut one_u as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.inkling2_msg_gate_f32,
+                        [1, 1, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        } else {
+            let bytes =
+                unsafe { std::slice::from_raw_parts(ffn_in.as_ptr() as *const u8, n_embd * 4) };
+            self.gate_out.copy_from_host(bytes).ok()?;
+            x_dev = self.gate_out.as_ptr();
+        }
+        // MoE input norm, in place.
+        {
+            let mut x_in = self.gate_out.as_ptr();
+            let mut w = ffn_norm;
+            let mut x_out = self.gate_out.as_ptr();
+            let mut n_tokens = 1u32;
+            let mut n_embd_u = n_embd as u32;
+            let mut eps_f = eps;
+            let mut args: [*mut c_void; 6] = [
+                &mut x_in as *mut *mut c_void as *mut c_void,
+                &mut w as *mut *mut c_void as *mut c_void,
+                &mut x_out as *mut *mut c_void as *mut c_void,
+                &mut n_tokens as *mut u32 as *mut c_void,
+                &mut n_embd_u as *mut u32 as *mut c_void,
+                &mut eps_f as *mut f32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.rmsnorm_f32,
+                        [1, 1, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+        self.run_moe_indirect_at(layer, &[], Some(x_dev), 1, n_embd)
+    }
+
     /// The whole MoE for `m` positions on the card: route, bucket the assignments by
     /// expert, one fused gate_up + softcapped SwiGLU launch, one fused down launch, and the
     /// slot-ordered weighted reduce. Four launches and one synchronisation at any chunk size.
@@ -1967,6 +2066,20 @@ impl Gpu {
         &mut self,
         layer: usize,
         x_flat: &[f32],
+        m: usize,
+        n_embd: usize,
+    ) -> Option<Vec<f32>> {
+        self.run_moe_indirect_at(layer, x_flat, None, m, n_embd)
+    }
+
+    /// The same, reading its input from a device buffer instead of uploading it: the fused
+    /// gate+RMSNorm writes the MoE input straight into `gate_out`, which is what lets the ffn
+    /// gate, the norm and the experts share one synchronisation.
+    fn run_moe_indirect_at(
+        &mut self,
+        layer: usize,
+        x_flat: &[f32],
+        x_dev: Option<*mut c_void>,
         m: usize,
         n_embd: usize,
     ) -> Option<Vec<f32>> {
@@ -2014,9 +2127,11 @@ impl Gpu {
         );
         let out_len = m * n_embd;
 
-        let bytes =
-            unsafe { std::slice::from_raw_parts(x_flat.as_ptr() as *const u8, m * n_embd * 4) };
-        self.moe.as_mut()?.x.copy_from_host(bytes).ok()?;
+        if x_dev.is_none() {
+            let bytes =
+                unsafe { std::slice::from_raw_parts(x_flat.as_ptr() as *const u8, m * n_embd * 4) };
+            self.moe.as_mut()?.x.copy_from_host(bytes).ok()?;
+        }
         self.moe.as_mut()?.count.zero_async(&self.stream).ok()?;
 
         let mt = m.min(8) as u32;
@@ -2030,7 +2145,7 @@ impl Gpu {
         let mut aof_p = aof;
         let mut act_p = act;
         let mut down_p = down;
-        let mut xp = xbuf;
+        let mut xp = x_dev.unwrap_or(xbuf);
         let mut out_p = out;
         let mut router_w_p = router_w;
         let mut router_b_p = router_bias;
@@ -4070,17 +4185,31 @@ impl Model {
         let mut blocks = std::mem::take(&mut self.block_states);
         let (residual, ffn_in) = self.attention_half(layer, h, &mut blocks, msg, visit);
         self.block_states = blocks;
-        let moe_in = self.moe_input(layer, ffn_in, msg);
         let t_moe = std::time::Instant::now();
-        let moe_out = Self::moe_forward_parts(
-            &mut self.gpu,
-            &self.moes[layer],
-            &self.file,
-            layer,
-            n_embd,
-            &moe_in,
-            &mut self.profile,
-        );
+        // One round trip for the ffn gate, the MoE input norm and the experts when they are
+        // all resident; the host gate + norm stay as the fallback.
+        let fused = {
+            let eps = self.cfg.rms_eps;
+            let msg3 = msg.map(|m| m[3].as_slice());
+            self.gpu
+                .as_mut()
+                .and_then(|g| g.moe_tail_device(layer, &ffn_in, msg3, n_embd, eps))
+        };
+        let moe_out = match fused {
+            Some(o) => o,
+            None => {
+                let moe_in = self.moe_input(layer, ffn_in, msg);
+                Self::moe_forward_parts(
+                    &mut self.gpu,
+                    &self.moes[layer],
+                    &self.file,
+                    layer,
+                    n_embd,
+                    &moe_in,
+                    &mut self.profile,
+                )
+            }
+        };
         let moe_time = t_moe.elapsed().as_secs_f64();
         self.profile.moe += moe_time;
         let out = self.ffn_half(layer, &residual, &moe_out, visit);
