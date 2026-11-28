@@ -463,6 +463,30 @@ impl Moe {
         (self.gate_cap, self.up_cap)
     }
 
+    /// Everything the device router needs: the gate matrix, the noaux-tc bias, the routed
+    /// scale and which scoring mode to use. The router is 128 x 2304 of f32, which is 1.18 MB
+    /// per layer and would otherwise be a 295 K-MAC serial matvec per visit on the host.
+    pub fn router_parts(&self) -> (&[f32], &[f32], f32, usize, usize, bool) {
+        (
+            &self.w_gate_inp,
+            &self.e_score_bias,
+            self.routed_scale,
+            self.n_experts,
+            self.top_k,
+            matches!(self.score, RouterScore::Softmax),
+        )
+    }
+
+    /// Per-expert outer scales for the two expert matrices, as the device kernels need them.
+    pub fn outer_parts(&self) -> (&[f32], &[f32]) {
+        (&self.gate_up.outer, &self.down.outer)
+    }
+
+    /// The GGML encoding of each expert matrix, so the caller can pick a matching kernel.
+    pub fn formats(&self) -> (scoria_gguf::GgmlType, scoria_gguf::GgmlType) {
+        (self.gate_up.info.ggml_type, self.down.info.ggml_type)
+    }
+
     pub fn ff(&self) -> usize {
         self.ff
     }

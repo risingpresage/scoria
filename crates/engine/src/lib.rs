@@ -5,6 +5,7 @@ pub mod inkling2_layer;
 pub mod inkling2_model;
 pub mod inkling2_moe;
 pub mod qwen2;
+pub mod strata;
 
 use scoria_gguf::QuantCodec;
 use scoria_hip_rt::{
@@ -55,22 +56,39 @@ define_infer_kernels! {
         linear_q5_0 => infer_names::LINEAR_Q5_0,
         linear_q8_0 => infer_names::LINEAR_Q8_0,
         linear_q4_k => infer_names::LINEAR_Q4_K,
+        linear_q5_k => infer_names::LINEAR_Q5_K,
         linear_q6_k => infer_names::LINEAR_Q6_K,
+        linear_bf16 => infer_names::LINEAR_BF16,
         linear_nvfp4 => infer_names::LINEAR_NVFP4,
         linear_iq4nl => infer_names::LINEAR_IQ4NL,
+        linear_iq2_xs => infer_names::LINEAR_IQ2XS,
+        linear_iq2_s => infer_names::LINEAR_IQ2S,
         linear_iq3_xxs => infer_names::LINEAR_IQ3XXS,
+        linear_iq3_s => infer_names::LINEAR_IQ3S,
+        linear_q3_k => infer_names::LINEAR_Q3_K,
         rope_neox_f32 => infer_names::ROPE_NEOX_F32,
         kv_cache_append_f32 => infer_names::KV_CACHE_APPEND_F32,
         kv_cache_append_f16 => infer_names::KV_CACHE_APPEND_F16,
+        kv_cache_append_fp8 => infer_names::KV_CACHE_APPEND_FP8,
         qk_norm_rope_kv_f32 => infer_names::QK_NORM_ROPE_KV_F32,
         qk_norm_rope_kv_f16 => infer_names::QK_NORM_ROPE_KV_F16,
+        qk_norm_rope_kv_fp8 => infer_names::QK_NORM_ROPE_KV_FP8,
         inkling2_attn_decode_f32 => infer_names::INKLING2_ATTN_DECODE_F32,
         inkling2_conv4_f32 => infer_names::INKLING2_CONV4_F32,
         inkling2_head_clip_f32 => infer_names::INKLING2_HEAD_CLIP_F32,
         inkling2_head_rmsnorm_f32 => infer_names::INKLING2_HEAD_RMSNORM_F32,
         inkling2_sigmoid_f32 => infer_names::INKLING2_SIGMOID_F32,
+        inkling2_softcap_f32 => infer_names::INKLING2_SOFTCAP_F32,
+        inkling2_router_topk_f32 => infer_names::INKLING2_ROUTER_TOPK_F32,
+        inkling2_moe_bucket_u32 => infer_names::INKLING2_MOE_BUCKET_U32,
+        inkling2_moe_reduce_f32 => infer_names::INKLING2_MOE_REDUCE_F32,
+        inkling2_msg_gate_f32 => infer_names::INKLING2_MSG_GATE_F32,
+        moe_gate_up_nvfp4 => infer_names::MOE_GATE_UP_NVFP4,
+        moe_down_nvfp4 => infer_names::MOE_DOWN_NVFP4,
+        gated_delta_net_step_f32 => infer_names::GATED_DELTA_NET_STEP_F32,
         gqa_attn_f32 => infer_names::GQA_ATTN_F32,
         gqa_attn_f16 => infer_names::GQA_ATTN_F16,
+        gqa_attn_fp8 => infer_names::GQA_ATTN_FP8,
         silu_mul_f32 => infer_names::SILU_MUL_F32,
         add_inplace_f32 => infer_names::ADD_INPLACE_F32,
         add_rmsnorm_f32 => infer_names::ADD_RMSNORM_F32,
@@ -90,15 +108,18 @@ define_infer_kernels! {
         gemv_q6_k_f32 => infer_names::GEMV_Q6_K_F32,
     }
     rdna4_optional {
+        wmma_probe_fp8 => infer_names::WMMA_PROBE_FP8,
         gemm_wmma_f16 => infer_names::GEMM_WMMA_F16,
         gemm_wmma_q5_0 => infer_names::GEMM_WMMA_Q5_0,
         gemm_wmma_q8_0 => infer_names::GEMM_WMMA_Q8_0,
         gemm_wmma_q4_k => infer_names::GEMM_WMMA_Q4_K,
+        gemm_wmma_q4_k_fp8 => infer_names::GEMM_WMMA_Q4_K_FP8,
         gemm_wmma_q6_k => infer_names::GEMM_WMMA_Q6_K,
         gemm_wmma_narrow_f16 => infer_names::GEMM_WMMA_NARROW_F16,
         gemm_wmma_narrow_q5_0 => infer_names::GEMM_WMMA_NARROW_Q5_0,
         gemm_wmma_narrow_q8_0 => infer_names::GEMM_WMMA_NARROW_Q8_0,
         gemm_wmma_narrow_q4_k => infer_names::GEMM_WMMA_NARROW_Q4_K,
+        gemm_wmma_narrow_q4_k_fp8 => infer_names::GEMM_WMMA_NARROW_Q4_K_FP8,
         gemm_wmma_narrow_q6_k => infer_names::GEMM_WMMA_NARROW_Q6_K,
     }
 }

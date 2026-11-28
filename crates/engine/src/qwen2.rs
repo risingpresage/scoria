@@ -155,13 +155,31 @@ impl LinearKernel for ReferenceLinearKernel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvDtype {
+    F32,
+    F16,
+    Fp8,
+}
+
+pub struct KvSlotPtrs {
+    pub k: *mut c_void,
+    pub v: *mut c_void,
+    pub k_scale: *mut c_void,
+    pub v_scale: *mut c_void,
+}
+
 pub struct KvCache {
     slots: HashMap<KvSlotKey, (DeviceBuf, DeviceBuf)>,
+    scales: HashMap<KvSlotKey, (DeviceBuf, DeviceBuf)>,
     pub max_seq: usize,
     pub kv_dim: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
     /// Cached keys and values are stored as FP16 when true (half the VRAM and half
     /// the long-context read traffic; activations stay FP32).
     pub f16: bool,
+    pub dtype: KvDtype,
 }
 
 impl KvCache {
@@ -170,30 +188,77 @@ impl KvCache {
     }
 
     pub fn new_with(n_layers: usize, max_seq: usize, kv_dim: usize, f16: bool) -> HipResult<Self> {
+        let dtype = if f16 { KvDtype::F16 } else { KvDtype::F32 };
+        Self::new_with_dtype(n_layers, max_seq, 1, kv_dim, dtype)
+    }
+
+    pub fn new_with_dtype(
+        n_layers: usize,
+        max_seq: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        dtype: KvDtype,
+    ) -> HipResult<Self> {
+        let kv_dim = n_kv_heads * head_dim;
         let mut slots = HashMap::with_capacity(n_layers);
-        let elem = if f16 { 2 } else { std::mem::size_of::<f32>() };
+        let mut scales = if dtype == KvDtype::Fp8 {
+            HashMap::with_capacity(n_layers)
+        } else {
+            HashMap::new()
+        };
+        let elem = match dtype {
+            KvDtype::F32 => std::mem::size_of::<f32>(),
+            KvDtype::F16 => 2,
+            KvDtype::Fp8 => 1,
+        };
         let bytes = max_seq * kv_dim * elem;
+        let scale_bytes = max_seq * n_kv_heads * std::mem::size_of::<f32>();
         for layer_id in 0..n_layers {
             let k_buf = DeviceBuf::alloc(bytes)?;
             let v_buf = DeviceBuf::alloc(bytes)?;
-            slots.insert(
-                KvSlotKey {
-                    layer_id,
-                    loop_pass: 0,
-                },
-                (k_buf, v_buf),
-            );
+            let key = KvSlotKey {
+                layer_id,
+                loop_pass: 0,
+            };
+            slots.insert(key, (k_buf, v_buf));
+            if dtype == KvDtype::Fp8 {
+                let ks = DeviceBuf::alloc(scale_bytes)?;
+                let vs = DeviceBuf::alloc(scale_bytes)?;
+                scales.insert(key, (ks, vs));
+            }
         }
         Ok(Self {
             slots,
+            scales,
             max_seq,
             kv_dim,
-            f16,
+            n_kv_heads,
+            head_dim,
+            f16: dtype == KvDtype::F16,
+            dtype,
         })
     }
 
     pub fn get_mut(&mut self, key: KvSlotKey) -> Option<(&mut DeviceBuf, &mut DeviceBuf)> {
         self.slots.get_mut(&key).map(|(k, v)| (k, v))
+    }
+
+    pub fn get_scales_mut(&mut self, key: KvSlotKey) -> Option<(&mut DeviceBuf, &mut DeviceBuf)> {
+        self.scales.get_mut(&key).map(|(k, v)| (k, v))
+    }
+
+    pub fn slot_ptrs(&mut self, key: KvSlotKey) -> Option<KvSlotPtrs> {
+        let (k, v) = self.slots.get_mut(&key)?;
+        let (k_scale, v_scale) = match self.scales.get_mut(&key) {
+            Some((ks, vs)) => (ks.as_ptr(), vs.as_ptr()),
+            None => (ptr::null_mut(), ptr::null_mut()),
+        };
+        Some(KvSlotPtrs {
+            k: k.as_ptr(),
+            v: v.as_ptr(),
+            k_scale,
+            v_scale,
+        })
     }
 }
 
@@ -299,6 +364,7 @@ pub struct Qwen2Model {
     pub config: ModelConfig,
     /// KV cache element type actually in use (FP16 only when head_dim is 128 or 64).
     pub kv_f16: bool,
+    pub kv_dtype: KvDtype,
     pub graph: ExecutionGraph,
     pub store: VramTensorStore,
     pub kv_cache: KvCache,
@@ -343,6 +409,12 @@ pub struct ModelOpts {
     pub kv_f16: bool,
 }
 
+fn kv_fp8_env_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SCORIA_KV_FP8").is_ok_and(|v| v != "0"));
+    *ENABLED
+}
+
 impl Qwen2Model {
     pub fn load(
         ctx: &EngineContext,
@@ -353,10 +425,26 @@ impl Qwen2Model {
     }
 
     pub fn load_with(
-        _ctx: &EngineContext,
+        ctx: &EngineContext,
         gguf: &GgufFile,
         max_seq: usize,
         opts: ModelOpts,
+    ) -> Result<Self, ModelLoadError> {
+        let dtype = if kv_fp8_env_enabled() {
+            KvDtype::Fp8
+        } else if opts.kv_f16 {
+            KvDtype::F16
+        } else {
+            KvDtype::F32
+        };
+        Self::load_with_kv_dtype(ctx, gguf, max_seq, dtype)
+    }
+
+    pub fn load_with_kv_dtype(
+        _ctx: &EngineContext,
+        gguf: &GgufFile,
+        max_seq: usize,
+        requested_kv: KvDtype,
     ) -> Result<Self, ModelLoadError> {
         let config = ModelConfig::from_gguf(gguf)?;
         if config.architecture != "qwen2" && config.architecture != "qwen3" {
@@ -440,16 +528,27 @@ impl Qwen2Model {
         let graph = ExecutionGraph {
             stages: vec![Stage::Dense(layer_specs)],
         };
-        let kv_dim = config.n_kv_heads * config.head_dim;
-        // `gqa_attn_f16` implements head_dim 128 and 64; anything else keeps FP32.
-        let kv_f16 = opts.kv_f16 && matches!(config.head_dim, 128 | 64);
-        let kv_cache = KvCache::new_with(config.n_layers, max_seq, kv_dim, kv_f16)?;
+        // `gqa_attn_f16` / `gqa_attn_fp8` support head_dim <= 256 (fast Wave32 at 128 and 64).
+        let kv_dtype = match requested_kv {
+            KvDtype::Fp8 if config.head_dim > 0 && config.head_dim <= 256 => KvDtype::Fp8,
+            KvDtype::F16 if matches!(config.head_dim, 128 | 64) => KvDtype::F16,
+            _ => KvDtype::F32,
+        };
+        let kv_f16 = kv_dtype == KvDtype::F16;
+        let kv_cache = KvCache::new_with_dtype(
+            config.n_layers,
+            max_seq,
+            config.n_kv_heads,
+            config.head_dim,
+            kv_dtype,
+        )?;
         let scratch = ScratchBuffers::alloc(&config, 256)?;
         let stream = HipStream::new()?;
 
         Ok(Self {
             config,
             kv_f16,
+            kv_dtype,
             graph,
             store,
             kv_cache,
@@ -642,9 +741,9 @@ impl Qwen2Model {
                     }
                 }
 
-                let (k_cache, v_cache) = self
+                let kv = self
                     .kv_cache
-                    .get_mut(step.kv_key)
+                    .slot_ptrs(step.kv_key)
                     .expect("missing KV slot for layer");
                 if tap.is_none() {
                     let qn_ptr = lw
@@ -663,8 +762,10 @@ impl Qwen2Model {
                         self.scratch.v.as_ptr(),
                         qn_ptr,
                         kn_ptr,
-                        k_cache.as_ptr(),
-                        v_cache.as_ptr(),
+                        kv.k,
+                        kv.v,
+                        kv.k_scale,
+                        kv.v_scale,
                         self.scratch.pos.as_ptr(),
                         m,
                         self.config.n_heads,
@@ -672,7 +773,7 @@ impl Qwen2Model {
                         self.config.head_dim,
                         self.config.rope_freq_base,
                         self.config.rms_eps,
-                        self.kv_f16,
+                        self.kv_dtype,
                     )?;
                 } else {
                     if let (Some(qn), Some(kn)) = (lw.attn_q_norm, lw.attn_k_norm) {
@@ -730,12 +831,15 @@ impl Qwen2Model {
                         &self.stream,
                         self.scratch.k.as_ptr(),
                         self.scratch.v.as_ptr(),
-                        k_cache.as_ptr(),
-                        v_cache.as_ptr(),
+                        kv.k,
+                        kv.v,
+                        kv.k_scale,
+                        kv.v_scale,
                         self.scratch.pos.as_ptr(),
                         m,
-                        kv_dim,
-                        self.kv_f16,
+                        self.config.n_kv_heads,
+                        self.config.head_dim,
+                        self.kv_dtype,
                     )?;
                 }
 
@@ -743,15 +847,17 @@ impl Qwen2Model {
                     ctx,
                     &self.stream,
                     self.scratch.q.as_ptr(),
-                    k_cache.as_ptr(),
-                    v_cache.as_ptr(),
+                    kv.k,
+                    kv.v,
+                    kv.k_scale,
+                    kv.v_scale,
                     self.scratch.attn_out.as_ptr(),
                     self.scratch.pos.as_ptr(),
                     m,
                     self.config.n_heads,
                     self.config.n_kv_heads,
                     self.config.head_dim,
-                    self.kv_f16,
+                    self.kv_dtype,
                 )?;
 
                 let wo = self.store.get(lw.attn_output);
@@ -831,6 +937,22 @@ impl Qwen2Model {
                         w_gate.buf.as_ptr(),
                         w_up.buf.as_ptr(),
                         self.scratch.x_q8_1.as_ptr(),
+                        self.scratch.gate.as_ptr(),
+                        self.config.n_ff,
+                        self.config.n_embd,
+                    )?;
+                } else if m == 1
+                    && fuse_gate_up_enabled()
+                    && w_gate.ggml_type == GgmlType::Q4K
+                    && w_up.ggml_type == GgmlType::Q4K
+                    && self.config.n_embd.is_multiple_of(256)
+                {
+                    launch_gemv_q4_k_gate_up_silu(
+                        ctx,
+                        &self.stream,
+                        w_gate.buf.as_ptr(),
+                        w_up.buf.as_ptr(),
+                        self.scratch.normed.as_ptr(),
                         self.scratch.gate.as_ptr(),
                         self.config.n_ff,
                         self.config.n_embd,
@@ -1309,7 +1431,7 @@ impl Qwen2Model {
                 }
             }
 
-            let (k_cache, v_cache) = self.kv_cache.get_mut(step.kv_key).unwrap();
+            let kv = self.kv_cache.slot_ptrs(step.kv_key).unwrap();
             let qn_ptr = lw
                 .attn_q_norm
                 .map(|i| self.store.get(i).buf.as_ptr())
@@ -1328,8 +1450,10 @@ impl Qwen2Model {
                     self.scratch.v.as_ptr(),
                     qn_ptr,
                     kn_ptr,
-                    k_cache.as_ptr(),
-                    v_cache.as_ptr(),
+                    kv.k,
+                    kv.v,
+                    kv.k_scale,
+                    kv.v_scale,
                     self.scratch.pos.as_ptr(),
                     1,
                     self.config.n_heads,
@@ -1337,7 +1461,7 @@ impl Qwen2Model {
                     self.config.head_dim,
                     self.config.rope_freq_base,
                     self.config.rms_eps,
-                    self.kv_f16,
+                    self.kv_dtype,
                 )
             );
 
@@ -1347,15 +1471,17 @@ impl Qwen2Model {
                     ctx,
                     &self.stream,
                     self.scratch.q.as_ptr(),
-                    k_cache.as_ptr(),
-                    v_cache.as_ptr(),
+                    kv.k,
+                    kv.v,
+                    kv.k_scale,
+                    kv.v_scale,
                     self.scratch.attn_out.as_ptr(),
                     self.scratch.pos.as_ptr(),
                     1,
                     self.config.n_heads,
                     self.config.n_kv_heads,
                     self.config.head_dim,
-                    self.kv_f16,
+                    self.kv_dtype,
                 )
             );
 
@@ -1440,6 +1566,24 @@ impl Qwen2Model {
                         w_gate.buf.as_ptr(),
                         w_up.buf.as_ptr(),
                         self.scratch.x_q8_1.as_ptr(),
+                        self.scratch.gate.as_ptr(),
+                        self.config.n_ff,
+                        self.config.n_embd,
+                    )
+                );
+            } else if fuse_gate_up_enabled()
+                && w_gate.ggml_type == GgmlType::Q4K
+                && w_up.ggml_type == GgmlType::Q4K
+                && self.config.n_embd.is_multiple_of(256)
+            {
+                timed!(
+                    gemv_other_ms,
+                    launch_gemv_q4_k_gate_up_silu(
+                        ctx,
+                        &self.stream,
+                        w_gate.buf.as_ptr(),
+                        w_up.buf.as_ptr(),
+                        self.scratch.normed.as_ptr(),
                         self.scratch.gate.as_ptr(),
                         self.config.n_ff,
                         self.config.n_embd,
@@ -1726,11 +1870,18 @@ fn q8_decode_enabled() -> bool {
 }
 
 /// `SCORIA_PREFILL_FP32=1` forces prefill onto the scalar FP32 GEMM path, bypassing
-/// the FP16 WMMA tile. Used to attribute parity deltas to FP16 prefill rounding.
+/// the WMMA tile. Used to attribute parity deltas to WMMA prefill rounding.
 fn prefill_fp32_forced() -> bool {
     static FORCED: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("SCORIA_PREFILL_FP32").is_ok_and(|v| v != "0"));
     *FORCED
+}
+
+/// `SCORIA_PREFILL_FP8=1` enables Double-K OCP E4M3 FP8 WMMA prefill for Q4_K weights on RDNA 4.
+fn prefill_fp8_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SCORIA_PREFILL_FP8").is_ok_and(|v| v != "0"));
+    *ENABLED
 }
 
 /// `SCORIA_Q4K_ROWS=2|4|8` forces the Q4_K GEMV rows per workgroup; unset keeps the
@@ -1823,12 +1974,20 @@ fn launch_linear(
         // was measured too: it halves weight re-reads at m=128 but is exactly as fast,
         // which pins prefill on LDS fill throughput rather than weight traffic.
         let wide_blocks = (n as u32).div_ceil(128) as u64 * (m as u32).div_ceil(64) as u64;
+        let use_fp8_q4k =
+            prefill_fp8_enabled() && weight.ggml_type == GgmlType::Q4K && k.is_multiple_of(64);
         let (wmma_handle, tile_n, tile_m) = if wide_blocks >= 128 {
             let h = match weight.ggml_type {
                 GgmlType::F16 => ctx.infer.gemm_wmma_f16,
                 GgmlType::Q5_0 => ctx.infer.gemm_wmma_q5_0,
                 GgmlType::Q8_0 => ctx.infer.gemm_wmma_q8_0,
-                GgmlType::Q4K => ctx.infer.gemm_wmma_q4_k,
+                GgmlType::Q4K => {
+                    if use_fp8_q4k {
+                        ctx.infer.gemm_wmma_q4_k_fp8
+                    } else {
+                        ctx.infer.gemm_wmma_q4_k
+                    }
+                }
                 GgmlType::Q6K => ctx.infer.gemm_wmma_q6_k,
                 _ => None,
             };
@@ -1838,7 +1997,13 @@ fn launch_linear(
                 GgmlType::F16 => ctx.infer.gemm_wmma_narrow_f16,
                 GgmlType::Q5_0 => ctx.infer.gemm_wmma_narrow_q5_0,
                 GgmlType::Q8_0 => ctx.infer.gemm_wmma_narrow_q8_0,
-                GgmlType::Q4K => ctx.infer.gemm_wmma_narrow_q4_k,
+                GgmlType::Q4K => {
+                    if use_fp8_q4k {
+                        ctx.infer.gemm_wmma_narrow_q4_k_fp8
+                    } else {
+                        ctx.infer.gemm_wmma_narrow_q4_k
+                    }
+                }
                 GgmlType::Q6K => ctx.infer.gemm_wmma_narrow_q6_k,
                 _ => None,
             };
@@ -1889,7 +2054,13 @@ fn launch_linear(
     )
 }
 
-#[allow(dead_code)]
+/// `SCORIA_FUSE_GATE_UP=0` disables the fused Q4_K gate+up+SiLU decode kernel.
+fn fuse_gate_up_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SCORIA_FUSE_GATE_UP").as_deref() != Ok("0"));
+    *ENABLED
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch_gemv_q4_k_gate_up_silu(
     ctx: &EngineContext,
@@ -1901,12 +2072,13 @@ fn launch_gemv_q4_k_gate_up_silu(
     n: usize,
     k: usize,
 ) -> HipResult<()> {
+    let waves_per_wg = 128u32 / ctx.wave_size;
     hip_launch!(
         ctx,
         stream,
         ctx.infer.gemv_q4_k_gate_up_silu_f32,
-        [n as u32, 1, 1],
-        [ctx.wave_size, 1, 1];
+        [(n as u32).div_ceil(waves_per_wg), 1, 1],
+        [128, 1, 1];
         w_gate_ptr,
         w_up_ptr,
         x_ptr,
@@ -2002,6 +2174,8 @@ fn launch_qk_norm_rope_kv(
     k_w_ptr: *mut c_void,
     k_cache_ptr: *mut c_void,
     v_cache_ptr: *mut c_void,
+    k_scale_ptr: *mut c_void,
+    v_scale_ptr: *mut c_void,
     pos_ptr: *mut c_void,
     n_tokens: usize,
     n_heads: usize,
@@ -2009,12 +2183,37 @@ fn launch_qk_norm_rope_kv(
     head_dim: usize,
     freq_base: f32,
     eps: f32,
-    f16: bool,
+    kv_dtype: KvDtype,
 ) -> HipResult<()> {
-    let handle = if f16 {
-        ctx.infer.qk_norm_rope_kv_f16
-    } else {
-        ctx.infer.qk_norm_rope_kv_f32
+    if kv_dtype == KvDtype::Fp8 {
+        return hip_launch!(
+            ctx,
+            stream,
+            ctx.infer.qk_norm_rope_kv_fp8,
+            [n_tokens as u32, (n_heads + n_kv_heads) as u32, 1],
+            [ctx.wave_size, 1, 1];
+            q_ptr,
+            k_in_ptr,
+            v_in_ptr,
+            q_w_ptr,
+            k_w_ptr,
+            k_cache_ptr,
+            v_cache_ptr,
+            k_scale_ptr,
+            v_scale_ptr,
+            pos_ptr,
+            n_tokens as u32,
+            n_heads as u32,
+            n_kv_heads as u32,
+            head_dim as u32,
+            freq_base,
+            eps
+        );
+    }
+    let handle = match kv_dtype {
+        KvDtype::F16 => ctx.infer.qk_norm_rope_kv_f16,
+        KvDtype::F32 => ctx.infer.qk_norm_rope_kv_f32,
+        KvDtype::Fp8 => unreachable!(),
     };
     hip_launch!(
         ctx,
@@ -2110,16 +2309,39 @@ fn launch_kv_append(
     v_in: *mut c_void,
     k_cache: *mut c_void,
     v_cache: *mut c_void,
+    k_scale: *mut c_void,
+    v_scale: *mut c_void,
     pos_ptr: *mut c_void,
     m: usize,
-    kv_dim: usize,
-    f16: bool,
+    n_kv_heads: usize,
+    head_dim: usize,
+    kv_dtype: KvDtype,
 ) -> HipResult<()> {
+    if kv_dtype == KvDtype::Fp8 {
+        return hip_launch!(
+            ctx,
+            stream,
+            ctx.infer.kv_cache_append_fp8,
+            [m as u32, n_kv_heads as u32, 1],
+            [ctx.wave_size, 1, 1];
+            k_in,
+            v_in,
+            k_cache,
+            v_cache,
+            k_scale,
+            v_scale,
+            pos_ptr,
+            m as u32,
+            n_kv_heads as u32,
+            head_dim as u32
+        );
+    }
+    let kv_dim = n_kv_heads * head_dim;
     let total = (m * kv_dim) as u32;
-    let handle = if f16 {
-        ctx.infer.kv_cache_append_f16
-    } else {
-        ctx.infer.kv_cache_append_f32
+    let handle = match kv_dtype {
+        KvDtype::F16 => ctx.infer.kv_cache_append_f16,
+        KvDtype::F32 => ctx.infer.kv_cache_append_f32,
+        KvDtype::Fp8 => unreachable!(),
     };
     hip_launch!(
         ctx,
@@ -2144,18 +2366,40 @@ fn launch_gqa_attn(
     q_ptr: *mut c_void,
     k_cache: *mut c_void,
     v_cache: *mut c_void,
+    k_scale: *mut c_void,
+    v_scale: *mut c_void,
     out_ptr: *mut c_void,
     pos_ptr: *mut c_void,
     m: usize,
     n_heads: usize,
     n_kv_heads: usize,
     head_dim: usize,
-    f16: bool,
+    kv_dtype: KvDtype,
 ) -> HipResult<()> {
-    let handle = if f16 {
-        ctx.infer.gqa_attn_f16
-    } else {
-        ctx.infer.gqa_attn_f32
+    if kv_dtype == KvDtype::Fp8 {
+        return hip_launch!(
+            ctx,
+            stream,
+            ctx.infer.gqa_attn_fp8,
+            [n_heads as u32, m as u32, 1],
+            [128, 1, 1];
+            q_ptr,
+            k_cache,
+            v_cache,
+            k_scale,
+            v_scale,
+            out_ptr,
+            pos_ptr,
+            m as u32,
+            n_heads as u32,
+            n_kv_heads as u32,
+            head_dim as u32
+        );
+    }
+    let handle = match kv_dtype {
+        KvDtype::F16 => ctx.infer.gqa_attn_f16,
+        KvDtype::F32 => ctx.infer.gqa_attn_f32,
+        KvDtype::Fp8 => unreachable!(),
     };
     hip_launch!(
         ctx,

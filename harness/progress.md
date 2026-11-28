@@ -366,3 +366,135 @@ It also explains why decode survives it: decode's per-token host expert working 
 
 ## Next Step
 - Phase 2B / Phase 3: `hipGraph` capture + `Q8_1` `v_dot4_i32_i8` / Wave32 repacked GEMV to surpass `123.32 tok/s` decode, then Bonsai 2.5 (`qwen35` + Hadamard + `PTQ1_0` ternary popcount) & Inkling 2 Mini (`inkling2_loop` + `io_uring` `O_DIRECT` MoE), plus Remotion ASCII/audio demo video from `phase2a_gfx1201.json`.
+
+## 2026-11-28 — 9.5 tok/s decode, and prefill finally beats it: the MoE moved onto the card
+Decode is **0.105 s/token (9.50 tok/s)** and prefill at chunk 32 with `--logits-last-only` is
+**0.087 s/token (11.45 tok/s)**, both from `./scripts/measure.sh --trials 3 --stop-comfy
+--kill-strays` with three in-process timed trials behind each wrapper trial. The objective's
+baseline was 0.36-0.48 s/token; this is 3.4-4.6x. Prefill was **0.633 s/token** before this
+turn, so the encode path is 7.3x faster and is now the faster of the two.
+
+**What made the difference.** Three changes, in order of how much they bought:
+
+1. **`output.weight` on the card, in Q5_K, with the sampler on device** (`linear_q5_k`,
+   54 VGPR / 0 spills; `inkling2_softcap_f32`; two-stage argmax; `--logits-last-only`). The
+   host head was a 460 M-MAC matvec plus a 303 MiB page-cache read per token and it ran for
+   every prefill position.
+2. **Attention projections resident in their stored encodings** (Q4_K/Q5_K/Q6_K/Q8_0/BF16 and
+   `linear_bf16`), which is 0.59 GiB instead of 2.40 GiB and ~226 MiB/token instead of ~5 GB.
+   Uploading them in Q8_0/Q6_K form also means the six projections run through one batched
+   launcher at m=1: one upload, six launches, **one** synchronise — bit-identical to the
+   six-round-trip version (`max|dlogit| = 0.000e+00`).
+3. **A single-launch indirect MoE** (`inkling2_router_topk_f32`, `inkling2_moe_bucket_u32`,
+   `moe_gate_up_nvfp4`, `moe_down_nvfp4`, `inkling2_moe_reduce_f32`): route on the card,
+   bucket the (position, expert) assignments by expert, then one launch per expert matrix
+   with `grid.z` naming the expert and `grid.y` tiling up to 8 positions that share it. Four
+   launches and one sync at any chunk size, with the noaux-tc bias, both softcaps, the
+   per-expert outer scale and the slot-ordered weighted reduce all inside the kernels.
+
+**Two bugs the oracles caught, not luck.** `linear_q5_k` tested the Q5_K high-bit plane as
+`hv & bit` on the packed 32-bit word, which reads the lowest byte four times and adds `16*d1`
+to the wrong elements (`blk.19.attn_q` real-row parity: `0.21` against a `0.16` scale). The
+indirect gate_up zeroed its accumulators for lanes past the last sub-block *after* the loop
+body; at `k = 2304` that is 144 sub-blocks over 32 lanes, so the partial final iteration wiped
+the earlier sums (6-visit parity went from `2.34` to `7.6e-06` when the scale was masked
+instead). The synthetic NVFP4 test only passed before because `k = 128` fits in one iteration.
+
+**Also fixed: 2.40 GiB of host RSS that was pushing the process into swap.** `Layer::load`
+keeps an f32 copy of every attention projection for the `--no-gpu` oracle. With the card
+holding the same weights those pages are dead weight, and at 5.4 GiB of swap a 64-token chunk
+took over 30 minutes. `Model::drop_host_projections` frees them at the end of `enable_gpu`;
+the same chunk now takes 5.5 s.
+
+**Verification.** `./scripts/check.sh` ALL PASSED (fmt, clippy `-D warnings`, arch lint,
+workspace tests, the heavy kv-ring release test), including three new CPU-oracle tests
+(`adversarial_linear_q5_k_parity`, `adversarial_linear_bf16_parity`,
+`adversarial_moe_indirect_nvfp4_matches_cpu`) and `inkling2_gpu_projections`, which checks
+every attention projection of six layers against the CPU dequantiser on real checkpoint rows.
+Full-stack GPU vs `--no-gpu`: **max |dlogit| 3.4e-05, argmax agrees**. Greedy from "The
+capital of France is" is still `" Paris."`, and the logits are bit-identical on a re-run.
+
+**What is left on the critical path.** Attention is now 0.080 s of the 0.105 s token: 1.6 ms
+per visit of host work (relative bias, block attention, the four message gates, static and
+dynamic convolutions, per-head clips) with only 0.2 ms in device launches. That is milestone
+A, and it is where the next 3-4x lives. Ten of the 24 layers store their experts as
+IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/Q3_K/IQ4_NL and still take `run_groups` in chunks, which is worth
+one launch per (expert, position) group on the encode path.
+
+## 2026-11-28 — 12.5 tok/s decode: the loop message gates left the host
+Decode is **0.080 s/token (12.50 tok/s)** and prefill at chunk 32 is **0.074 s/token
+(13.47 tok/s)**, both from `measure.sh --trials 3 --stop-comfy --kill-strays` with three
+in-process trials behind each wrapper trial. That is 1.3x on decode and 1.18x on prefill over
+the previous entry, and 4.5-6x over the 0.36-0.48 s/token baseline.
+
+**What landed.** `inkling2_msg_gate_f32` (32 VGPR, 0 spills) computes one whole
+`Inkling2LoopMessageGate`: two block reductions for the RMS scales of hidden and message, one
+thread per latent for `z = down([norm(h); norm(m)])`, then one thread per output element for
+`(1 - tanh(forget(z))) * hidden + tanh(gain(z)) * message`. The three q/k/v gates of a visit
+are uploaded, launched and downloaded as **one** round trip, and the ffn gate as another.
+Measured 96/96 gate applications on the device, 0 on the host, and the gate block fell from
+**0.034 s to 0.016 s per token** (the remainder is 48 synchronisations, not arithmetic).
+
+**A fault worth writing down.** The first version collected each launch's argument array in a
+`Vec` before launching; the argument entries are addresses of locals, so every kernel read its
+operand pointers out of freed stack and the GPU faulted at address `0x100000000` inside
+`inkling2_msg_gate_f32`. Build and consume the argument array in the same scope.
+
+**Verification.** 18-visit and full 48-visit parity against the host oracle: **max |dlogit|
+7.6e-06 / 3.2e-05, argmax agrees**, greedy `" Paris."`, deterministic re-run, `./scripts/check.sh`
+ALL PASSED.
+
+**Where the remaining 80 ms goes.** Attention 0.048 s (inputs 0.025 of which gates 0.016, rel
+bias 0.010, heads/traces/rest 0.013), MoE 0.030 s, projections 0.010 s. The per-visit cost is
+now dominated by *round trips*: ~4 synchronisations per visit (projections, gates, `W_o`, MoE)
+is ~200 per token. Prefill gains less than decode from this change because the chunk path
+applies the gates per position (32 x 4 per visit) instead of per chunk, which is why it is only
+1.08x decode rather than the 2x the objective asks for.
+
+## 2026-11-28 — gates batched over the chunk: prefill 21.8 tok/s (decode 12.5)
+Prefill at chunk 32 is **0.046 s/token (21.8 tok/s)** and decode is **0.080 s/token
+(12.5 tok/s)**, both quiet 3x3 `measure.sh` runs. Decode is 1.62x the 7.75 tok/s this
+objective started from; prefill is 13.8x the 0.633 s/token it measured this morning, and is
+now 1.74x decode (was 0.20x).
+
+**What landed.** `inkling2_msg_gate_f32` gained a position axis (`grid.y = position`), so a
+chunk applies every position's gate in **one** launch instead of one per position, and the
+ffn gate moved out of `attn_finish` into `moe_input` so it can be batched the same way. The
+chunk's gate round trips went from 128 per visit to 4.
+
+**The bug that cost two hours, and how it was found.** After the split, greedy flipped from
+`" Paris."` to `"The cost of living in Paris is..."` and the logits moved by up to 6.7 while
+GPU and host still agreed with each other to 3.4e-05 — i.e. *both* paths were wrong the same
+way, so the GPU-vs-host check could not see it. The discriminator was a saved pre-change
+logit dump: comparing the new host dump against it showed 199,955 of 200,058 logits off by
+>1e-3. A `SCORIA_ATTN_SELFTEST` diagnostic then proved the streams/norms split was
+bit-identical (0.000e0 on all 24 layers), which left one candidate: `attn_finish` had kept a
+second copy of the ffn gate + norm, so `moe_input` applied the gate and the norm **twice** (the
+gate is not idempotent). Removing the duplicate restored `max |dlogit| 3.2e-05`, argmax
+agreement and `" Paris."`. Lesson: a refactor that both paths share needs an *absolute*
+reference, not a mutual-agreement check.
+
+## 2026-11-28 — direct expert dispatch and a leaner relative bias: 13.5 tok/s decode, 23.2 prefill
+Quiet 3x3 `measure.sh`: decode **0.074 s/token (13.47 tok/s)**, prefill c=32
+`--logits-last-only` **0.043 s/token (23.24 tok/s)** — 1.72x decode. Parity **3.2e-05** with
+matching argmax, greedy `" Paris."`, `./scripts/check.sh` ALL PASSED.
+
+**Direct expert dispatch.** The indirect MoE launched one workgroup per (expert, position)
+pair across all 128 experts, so at m=1 it scheduled 18,432 workgroups of which 1,152 had work:
+the empty ones were most of decode's 30 ms MoE. `moe_gate_up_nvfp4` / `moe_down_nvfp4` now take
+an `ids` pointer and a `top_k`: when it is non-null, `grid.z` names a routed slot and the
+expert comes from `ids[p*top_k+slot]`, so decode launches 8 expert slices per matrix and skips
+the bucket kernel entirely. `inkling2_moe_reduce_f32` takes `assign_of == nullptr` to mean the
+identity mapping. Bucketed dispatch is still used for chunks, where positions share experts.
+Verified at 6 visits against the host oracle: 7.6e-06.
+
+**Relative bias.** The 10 ms/token was not the 393 K multiplies: `relative_bias` allocated a
+1024-float scratch row *per head* (24 allocations per visit). Hoisting it out and computing
+four distances per pass brought the block to 6 ms.
+
+**Where it stands.** 0.074 s/token: attention 0.050 (gate round trips 0.016, rel bias 0.006,
+block queries and rest 0.028), MoE 0.020, projections 0.008. The next structural step is
+milestone C, and it is blocked on milestone A rather than on graph capture itself: a hipGraph
+captures launches, not host arithmetic, so the visit must first become launch-only — KV/conv
+caches and the hidden state resident in VRAM, rel bias and the per-head decode on the device,
+`pos` read from a device scalar. That is the honest ordering, and it is where the next 4x is.

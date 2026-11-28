@@ -32,6 +32,7 @@ pub mod names {
     pub const SOAK_TOUCH: &str = "soak_touch";
     pub const STREAM_BW_DEFAULT: &str = "stream_bw_default";
     pub const STREAM_BW_NT: &str = "stream_bw_nt";
+    pub const STREAM_BW_LU: &str = "stream_bw_lu";
     pub const L3_PROBE_HT: &str = "l3_probe_ht";
     pub const WMMA_BENCH_F16: &str = "wmma_bench_f16";
     pub const WMMA_BENCH_FP8: &str = "wmma_bench_fp8";
@@ -59,22 +60,39 @@ pub mod infer_names {
     pub const LINEAR_Q5_0: &str = "linear_q5_0";
     pub const LINEAR_Q8_0: &str = "linear_q8_0";
     pub const LINEAR_Q4_K: &str = "linear_q4_k";
+    pub const LINEAR_Q5_K: &str = "linear_q5_k";
     pub const LINEAR_Q6_K: &str = "linear_q6_k";
+    pub const LINEAR_BF16: &str = "linear_bf16";
     pub const LINEAR_NVFP4: &str = "linear_nvfp4";
     pub const LINEAR_IQ4NL: &str = "linear_iq4nl";
+    pub const LINEAR_IQ2XS: &str = "linear_iq2_xs";
+    pub const LINEAR_IQ2S: &str = "linear_iq2_s";
     pub const LINEAR_IQ3XXS: &str = "linear_iq3_xxs";
+    pub const LINEAR_IQ3S: &str = "linear_iq3_s";
+    pub const LINEAR_Q3_K: &str = "linear_q3_k";
     pub const ROPE_NEOX_F32: &str = "rope_neox_f32";
     pub const KV_CACHE_APPEND_F32: &str = "kv_cache_append_f32";
     pub const KV_CACHE_APPEND_F16: &str = "kv_cache_append_f16";
+    pub const KV_CACHE_APPEND_FP8: &str = "kv_cache_append_fp8";
     pub const QK_NORM_ROPE_KV_F32: &str = "qk_norm_rope_kv_f32";
     pub const QK_NORM_ROPE_KV_F16: &str = "qk_norm_rope_kv_f16";
+    pub const QK_NORM_ROPE_KV_FP8: &str = "qk_norm_rope_kv_fp8";
     pub const INKLING2_ATTN_DECODE_F32: &str = "inkling2_attn_decode_f32";
     pub const INKLING2_CONV4_F32: &str = "inkling2_conv4_f32";
     pub const INKLING2_HEAD_CLIP_F32: &str = "inkling2_head_clip_f32";
     pub const INKLING2_HEAD_RMSNORM_F32: &str = "inkling2_head_rmsnorm_f32";
     pub const INKLING2_SIGMOID_F32: &str = "inkling2_sigmoid_f32";
+    pub const INKLING2_SOFTCAP_F32: &str = "inkling2_softcap_f32";
+    pub const INKLING2_ROUTER_TOPK_F32: &str = "inkling2_router_topk_f32";
+    pub const INKLING2_MOE_BUCKET_U32: &str = "inkling2_moe_bucket_u32";
+    pub const INKLING2_MOE_REDUCE_F32: &str = "inkling2_moe_reduce_f32";
+    pub const INKLING2_MSG_GATE_F32: &str = "inkling2_msg_gate_f32";
+    pub const MOE_GATE_UP_NVFP4: &str = "moe_gate_up_nvfp4";
+    pub const MOE_DOWN_NVFP4: &str = "moe_down_nvfp4";
+    pub const GATED_DELTA_NET_STEP_F32: &str = "gated_delta_net_step_f32";
     pub const GQA_ATTN_F32: &str = "gqa_attn_f32";
     pub const GQA_ATTN_F16: &str = "gqa_attn_f16";
+    pub const GQA_ATTN_FP8: &str = "gqa_attn_fp8";
     pub const SILU_MUL_F32: &str = "silu_mul_f32";
     pub const ADD_INPLACE_F32: &str = "add_inplace_f32";
     pub const ADD_RMSNORM_F32: &str = "add_rmsnorm_f32";
@@ -94,15 +112,18 @@ pub mod infer_names {
     pub const GEMV_Q6_K_F32: &str = "gemv_q6_k_f32";
     /// Not a kernel yet: the NVFP4 expert path uses `linear_nvfp4`.
     pub const WMMA_PROBE_F16: &str = "wmma_probe_f16";
+    pub const WMMA_PROBE_FP8: &str = "wmma_probe_fp8";
     pub const GEMM_WMMA_F16: &str = "gemm_wmma_f16";
     pub const GEMM_WMMA_Q5_0: &str = "gemm_wmma_q5_0";
     pub const GEMM_WMMA_Q8_0: &str = "gemm_wmma_q8_0";
     pub const GEMM_WMMA_Q4_K: &str = "gemm_wmma_q4_k";
+    pub const GEMM_WMMA_Q4_K_FP8: &str = "gemm_wmma_q4_k_fp8";
     pub const GEMM_WMMA_Q6_K: &str = "gemm_wmma_q6_k";
     pub const GEMM_WMMA_NARROW_F16: &str = "gemm_wmma_narrow_f16";
     pub const GEMM_WMMA_NARROW_Q5_0: &str = "gemm_wmma_narrow_q5_0";
     pub const GEMM_WMMA_NARROW_Q8_0: &str = "gemm_wmma_narrow_q8_0";
     pub const GEMM_WMMA_NARROW_Q4_K: &str = "gemm_wmma_narrow_q4_k";
+    pub const GEMM_WMMA_NARROW_Q4_K_FP8: &str = "gemm_wmma_narrow_q4_k_fp8";
     pub const GEMM_WMMA_NARROW_Q6_K: &str = "gemm_wmma_narrow_q6_k";
 }
 
@@ -149,6 +170,7 @@ mod tests {
             "v_permlane16_var_b32",
             "th:TH_LOAD_NT",
             "th:TH_LOAD_HT",
+            "th:TH_LOAD_LU",
             "s_wait_loadcnt",
             "v_bcnt_u32_b32",
         ];
@@ -188,17 +210,40 @@ mod tests {
             "embed_lookup_q6_k",
             "decode_advance_u32",
             "linear_q5_0",
+            "linear_q5_k",
+            "linear_bf16",
+            "inkling2_router_topk_f32",
+            "inkling2_moe_bucket_u32",
+            "inkling2_moe_reduce_f32",
+            "inkling2_msg_gate_f32",
+            "moe_gate_up_nvfp4",
+            "moe_down_nvfp4",
             "linear_q4_k",
             "linear_q6_k",
+            "linear_iq2_xs",
+            "linear_iq2_s",
+            "linear_iq3_s",
+            "linear_q3_k",
             "gemv_q4_k_r4_f32",
             "gemv_q4_k_r8_f32",
             "gemv_q4_k_q8_1_f32",
             "v_dot4_i32_iu8",
             "gqa_attn_f32",
             "gqa_attn_f16",
+            "gqa_attn_fp8",
+            "qk_norm_rope_kv_fp8",
+            "kv_cache_append_fp8",
+            "gated_delta_net_step_f32",
             "gemm_wmma_q4_k",
+            "gemm_wmma_q4_k_fp8",
             "gemm_wmma_narrow_q4_k",
+            "gemm_wmma_narrow_q4_k_fp8",
             "v_wmma_f32_16x16x16_f16",
+            "v_wmma_f32_16x16x16_fp8_fp8",
+            "v_cvt_pk_fp8_f32",
+            "v_cvt_pk_f32_fp8",
+            "v_add_f32_dpp",
+            "v_permlanex16_b32",
         ] {
             assert!(asm.contains(sym), "missing symbol `{sym}` in gfx1201 asm");
         }
@@ -226,11 +271,117 @@ mod tests {
             "linear_q5_0",
             "linear_q4_k",
             "linear_q6_k",
+            "linear_iq2_xs",
+            "linear_iq2_s",
+            "linear_iq3_s",
+            "linear_q3_k",
             "gemv_q4_k_r4_f32",
             "gqa_attn_f32",
             "gqa_attn_f16",
+            "gqa_attn_fp8",
+            "qk_norm_rope_kv_fp8",
+            "kv_cache_append_fp8",
+            "gated_delta_net_step_f32",
         ] {
             assert!(asm.contains(sym), "missing symbol `{sym}` in gfx942 asm");
+        }
+    }
+
+    #[test]
+    fn verify_zero_spills_and_vgpr_budgets() {
+        let read_notes = |hsaco: &[u8], tag: &str| -> Vec<(String, u32, u32, u32)> {
+            let tmp = std::env::temp_dir().join(format!(
+                "scoria_notes_{}_{}.hsaco",
+                tag,
+                std::process::id()
+            ));
+            fs::write(&tmp, hsaco).expect("write hsaco temp");
+            let output = Command::new("/opt/rocm/lib/llvm/bin/llvm-readelf")
+                .args(["--notes"])
+                .arg(&tmp)
+                .output()
+                .expect("run llvm-readelf");
+            let _ = fs::remove_file(&tmp);
+            assert!(
+                output.status.success(),
+                "llvm-readelf failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let txt = String::from_utf8_lossy(&output.stdout);
+            let mut rows = Vec::new();
+            for blk in txt.split("\n  - .").skip(1) {
+                let mut name = None;
+                let mut vgpr = 0u32;
+                let mut vsp = 0u32;
+                let mut ssp = 0u32;
+                for line in blk.lines() {
+                    let t = line.trim();
+                    if let Some(v) = t.strip_prefix(".name:") {
+                        name = Some(v.trim().to_string());
+                    } else if let Some(v) = t.strip_prefix(".vgpr_count:") {
+                        vgpr = v.trim().parse().unwrap_or(0);
+                    } else if let Some(v) = t.strip_prefix(".vgpr_spill_count:") {
+                        vsp = v.trim().parse().unwrap_or(0);
+                    } else if let Some(v) = t.strip_prefix(".sgpr_spill_count:") {
+                        ssp = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if let Some(n) = name {
+                    rows.push((n, vgpr, vsp, ssp));
+                }
+            }
+            assert!(!rows.is_empty(), "parsed zero kernel notes for {tag}");
+            rows
+        };
+
+        for (hsaco, tag) in [
+            (GATE_KERNELS_GFX1201_HSACO, "gate_gfx1201"),
+            (GATE_KERNELS_GFX942_HSACO, "gate_gfx942"),
+            (INFER_KERNELS_GFX1201_HSACO, "infer_gfx1201"),
+            (INFER_KERNELS_GFX942_HSACO, "infer_gfx942"),
+        ] {
+            for (name, vgpr, vsp, ssp) in read_notes(hsaco, tag) {
+                assert_eq!(
+                    vsp, 0,
+                    "{tag}::{name} spilled {vsp} VGPRs (vgpr_count={vgpr})"
+                );
+                assert_eq!(
+                    ssp, 0,
+                    "{tag}::{name} spilled {ssp} SGPRs (vgpr_count={vgpr})"
+                );
+            }
+        }
+
+        let infer_1201 = read_notes(INFER_KERNELS_GFX1201_HSACO, "infer_gfx1201_budget");
+        for &(sym, max_vgpr) in &[
+            ("gemv_q6_k_f32", 48u32),
+            ("gemv_q4_k_q8_1_f32", 72u32),
+            ("gemm_wmma_q4_k", 128u32),
+            // LDS (29,184 B) caps gfx1201 at 4 WGs/WGP (8 waves/SIMD32), where 1536
+            // VGPRs/SIMD32 allows up to 192 VGPRs/wave at full occupancy with 0 spills.
+            ("gemm_wmma_q4_k_fp8", 176u32),
+            ("gemm_wmma_narrow_q4_k_fp8", 96u32),
+            ("gqa_attn_fp8", 64u32),
+            ("gated_delta_net_step_f32", 48u32),
+            ("gemv_q4_k_r4_f32", 96u32),
+            ("gemv_q4_k_gate_up_silu_f32", 96u32),
+            ("linear_nvfp4", 96u32),
+            ("linear_iq4nl", 72u32),
+            ("linear_q5_k", 96u32),
+            ("linear_bf16", 48u32),
+            ("moe_gate_up_nvfp4", 128u32),
+            ("moe_down_nvfp4", 96u32),
+            ("inkling2_router_topk_f32", 48u32),
+            ("inkling2_msg_gate_f32", 40u32),
+        ] {
+            let (_, vgpr, _, _) = infer_1201
+                .iter()
+                .find(|(n, _, _, _)| n == sym)
+                .unwrap_or_else(|| panic!("missing {sym} in infer_gfx1201 notes"));
+            assert!(
+                *vgpr <= max_vgpr,
+                "{sym} VGPR count regressed: {vgpr} > budget {max_vgpr}"
+            );
         }
     }
 }

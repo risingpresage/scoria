@@ -14,7 +14,7 @@ use scoria_gguf::{BpeTokenizer, GgufFile, ModelConfig};
 
 fn usage() -> ! {
     eprintln!(
-        "Usage:\n  scoria gate [--quick]\n  scoria inspect <model.gguf>\n  scoria tokenize <model.gguf> <prompt> [--no-bos]\n  scoria run <model.gguf> (--prompt <text> | --tokens <csv>) [--max-tokens <N>] [--max-seq <N>] [--no-bos] [--ignore-eos] [--warmup <N>] [--kv-f16] [--dump-logits <path>] [--tap-layer <L>] [--profile]\n  scoria graph-soak <model.gguf> [--replays <N>] [--tokens <csv>]\n  scoria plan <model.gguf> [--vram-mib <N>] [--ctx <N>]\n  scoria strata <model.gguf> [--top-k <N>] [--tokens <N>] [--qd <N>]\n  scoria arch-check <model.gguf> [--dequant-smoke]\n  scoria layer0 <model.gguf> [--tokens <csv>] [--moe] [--router-softmax]\n  scoria logits <model.gguf> [--length <N>] [--tokens <csv>] [--top <N>] [--prompt <text>] [--perp <text>] [--generate <N>] [--threads <N>] [--no-gpu] [--max-visits <N>]"
+        "Usage:\n  scoria gate [--quick]\n  scoria inspect <model.gguf>\n  scoria tokenize <model.gguf> <prompt> [--no-bos]\n  scoria run <model.gguf> (--prompt <text> | --tokens <csv>) [--max-tokens <N>] [--max-seq <N>] [--no-bos] [--ignore-eos] [--warmup <N>] [--kv-f16] [--dump-logits <path>] [--tap-layer <L>] [--profile]\n  scoria graph-soak <model.gguf> [--replays <N>] [--tokens <csv>]\n  scoria plan <model.gguf> [--vram-mib <N>] [--ctx <N>]\n  scoria strata <model.gguf> [--top-k <N>] [--tokens <N>] [--qd <N>]\n  scoria arch-check <model.gguf> [--dequant-smoke]\n  scoria layer0 <model.gguf> [--tokens <csv>] [--moe] [--router-softmax]\n  scoria logits <model.gguf> [--length <N>] [--tokens <csv>] [--top <N>] [--prompt <text>] [--perp <text>] [--generate <N>] [--threads <N>] [--no-gpu] [--max-visits <N>] [--logits-last-only] [--dump-logits <path>] [--trials <N>] [--no-expert-residency] [--skip-parity-check]"
     );
     process::exit(2);
 }
@@ -827,6 +827,15 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| v.parse::<usize>().unwrap_or(0))
         .unwrap_or(0);
     let bench = rest.iter().any(|a| a == "--bench-dequant");
+    let logits_last_only = rest.iter().any(|a| a == "--logits-last-only");
+    // Repeating the timed section inside one process is the only way to time the engine
+    // rather than the disk: loading 12.7 GiB through compressed btrfs costs minutes and
+    // varies with whatever else is resident, while a server loads once and serves many.
+    let trials = arg_val(rest, "--trials")
+        .map(|v| v.parse::<usize>().unwrap_or(1))
+        .unwrap_or(1)
+        .max(1);
+    let dump_logits = arg_val(rest, "--dump-logits").map(PathBuf::from);
 
     let tokens = match length {
         Some(n) if n > 0 => (0..n).map(|i| 300 + ((i * 37) % 4000) as u32).collect(),
@@ -851,49 +860,58 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| v.parse::<usize>().unwrap_or(0))
         .unwrap_or(0);
     if prefill_chunk > 0 {
-        let mut model = Model::open_with_router(path, router)?;
+        // Reuse the model opened above. Opening a second one doubled peak RSS (12.7 GiB of
+        // mmap plus 2.4 GiB of f32 projections each) and pushed the process into swap before
+        // the first line of output.
         model.max_visits = max_visits;
-        // Measured on this machine: expert residency is 2.5x faster for decode and 20-50x
-        // slower for the chunked prefill (the host-side expert reads for the layers without a
-        // device codec appear to lose the page cache to the VRAM allocation). Prefill keeps
-        // its experts on the host.
-        // Measured: residency is 2.5x faster for decode and 20-50x slower for the chunked
-        // prefill. `--hot-experts` keeps residency on and pre-faults the bytes the card does
-        // not hold, to test whether page-cache eviction was the whole problem.
-        let hot = rest.iter().any(|a| a == "--hot-experts");
-        if !hot {
+        // Residency stays on for prefill now that the MoE is one indirect launch per expert
+        // matrix rather than one launch per (expert, position) group. Measured: 0.633 s/token
+        // on the host expert path, 0.086 s/token resident. `--no-expert-residency` keeps the
+        // host comparison available.
+        if rest.iter().any(|a| a == "--no-expert-residency") {
             model.set_expert_residency(false);
         }
         if threads > 0 {
             model.set_threads(threads);
         }
+        model.set_logits_last_only(logits_last_only);
         if !rest.iter().any(|a| a == "--no-gpu") {
             match model.enable_gpu() {
-                Ok(resident) => println!(
-                    "projections: GPU (linear_f32), {:.2} GiB resident",
-                    resident as f64 / (1u64 << 30) as f64
-                ),
+                Ok(resident) => {
+                    let (layers_resident, layers, head) = model.gpu_residency_report();
+                    println!(
+                        "gpu: {:.2} GiB resident (quantised projections; experts {layers_resident}/{layers}; head {head})",
+                        resident as f64 / (1u64 << 30) as f64
+                    );
+                }
                 Err(e) => println!("projections: host ({e})"),
             }
         }
-        if hot {
-            // After `enable_gpu`, so only the tensors the card does not hold are copied.
-            let bytes = model.prefetch_host_experts();
+        let mut all = Vec::new();
+        let mut prefill_trials = Vec::new();
+        for trial in 0..trials {
+            model.reset();
+            let started = std::time::Instant::now();
+            all = model.prefill(&tokens, prefill_chunk);
+            let elapsed = started.elapsed().as_secs_f64();
+            let per = elapsed / tokens.len() as f64;
             println!(
-                "hot experts: {:.2} GiB pre-faulted in host memory",
-                bytes as f64 / (1u64 << 30) as f64
+                "prefill: {} tokens in chunks of {prefill_chunk}: {:.2}s total, {:.3}s/token, {:.2} tok/s (trial {})",
+                tokens.len(),
+                elapsed,
+                per,
+                1.0 / per,
+                trial + 1
             );
+            prefill_trials.push(per);
         }
-        let started = std::time::Instant::now();
-        let all = model.prefill(&tokens, prefill_chunk);
-        let elapsed = started.elapsed().as_secs_f64();
-        let per = elapsed / tokens.len() as f64;
+        prefill_trials.sort_by(|a, b| a.total_cmp(b));
+        let median = prefill_trials[prefill_trials.len() / 2];
         println!(
-            "prefill: {} tokens in chunks of {prefill_chunk}: {:.2}s total, {:.3}s/token, {:.2} tok/s",
-            tokens.len(),
-            elapsed,
-            per,
-            1.0 / per
+            "prefill median over {} trials: {:.3}s/token, {:.2} tok/s",
+            prefill_trials.len(),
+            median,
+            1.0 / median
         );
         let p = model.profile;
         let visits = p.visits.max(1) as f64;
@@ -946,9 +964,11 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 .collect();
             println!("  per position: {}", per_position.join(" "));
         }
-        if tokens.len() > 1 {
+        if tokens.len() > 1 && all.first().is_some_and(|l| !l.is_empty()) {
             // Perplexity from the same logits, so a batched path can be compared with the
-            // single-position one on the objective's own number.
+            // single-position one on the objective's own number. `--logits-last-only` leaves
+            // every earlier position empty by design, so scoring is skipped rather than
+            // divided by zero.
             let mut nll = 0f64;
             let mut hits = 0usize;
             let mut scored = 0usize;
@@ -1011,12 +1031,18 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let want_gpu = !rest.iter().any(|a| a == "--no-gpu");
+    if rest.iter().any(|a| a == "--no-expert-residency") {
+        model.set_expert_residency(false);
+    }
     if want_gpu {
         match model.enable_gpu() {
-            Ok(resident) => println!(
-                "projections: GPU (linear_f32), {:.2} GiB resident",
-                resident as f64 / (1u64 << 30) as f64
-            ),
+            Ok(resident) => {
+                let (layers_resident, layers, head) = model.gpu_residency_report();
+                println!(
+                    "gpu: {:.2} GiB resident (quantised projections; experts {layers_resident}/{layers}; head {head})",
+                    resident as f64 / (1u64 << 30) as f64
+                );
+            }
             Err(e) => println!("projections: host ({e})"),
         }
     } else {
@@ -1025,6 +1051,11 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if route_stats > 0 {
         report_routing(&mut model, route_stats);
         return Ok(());
+    }
+    if std::env::var_os("SCORIA_ATTN_SELFTEST").is_some() {
+        for (layer, worst) in model.attn_selftest(tokens[0]).iter().enumerate() {
+            println!("attn selftest layer {layer:>2}: max |split - inline| = {worst:.3e}");
+        }
     }
     let load = started.elapsed();
     println!(
@@ -1035,6 +1066,7 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("load: {:.1}s", load.as_secs_f64());
 
+    model.set_logits_last_only(logits_last_only);
     let started = std::time::Instant::now();
     let mut last = Vec::new();
     for (step, &tok) in tokens.iter().enumerate() {
@@ -1091,15 +1123,31 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let per_token = tokens.len() as f64;
     if p.visits > 0 {
         println!(
-            "  last token: attention {:.2}s (gpu {:.2}s) moe {:.2}s (gpu experts {:.2}s) over {} visits (moe {:.0}%)",
+            "  last token: attention {:.2}s (gpu {:.2}s) moe {:.2}s (gpu experts {:.2}s) over {} visits (moe {:.0}%)\n  of attention: inputs {:.3}s (block {:.3}s, gates {:.3}s), rel bias {:.3}s, heads {:.3}s, traces {:.3}s, rest {:.3}s",
             p.attention,
             p.gpu_proj,
             p.moe,
             p.gpu_experts,
             p.visits,
-            100.0 * p.moe / (p.attention + p.moe)
+            100.0 * p.moe / (p.attention + p.moe),
+            p.attn_in,
+            p.block_attn,
+            p.msg_gate,
+            p.rel_bias,
+            p.attn_heads,
+            p.traces,
+            (p.attention - p.gpu_proj - p.attn_in - p.rel_bias - p.attn_heads - p.traces).max(0.0)
+        );
+        println!(
+            "  gates: {} on device, {} on host",
+            p.gate_calls_dev, p.gate_calls_host
         );
         let _ = per_token;
+    }
+
+    if perp.is_some() && logits_last_only {
+        // Scoring needs every position's logits; the flag exists to skip exactly those.
+        return Err("--logits-last-only cannot be combined with --perp".into());
     }
 
     if let Some(text) = perp {
@@ -1164,21 +1212,63 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if generate > 0 {
-        let started = std::time::Instant::now();
-        let mut produced = Vec::new();
-        let mut next = Model::top_k(&last, 1)[0].0 as u32;
-        for _ in 0..generate {
-            produced.push(next);
-            let logits = model.forward(next);
-            next = Model::top_k(&logits, 1)[0].0 as u32;
+        // With the unembedding resident the sampler is the two-stage device argmax: the
+        // 800 KB logit vector never crosses PCIe, which is the whole point of the head.
+        let device_argmax = model.gpu_head_active();
+        let mut decoded = String::new();
+        let mut decode_trials = Vec::new();
+        for trial in 0..trials {
+            model.reset();
+            // Untimed warm-up for every trial, not just the first: the ring caches and the
+            // block snapshots are rebuilt by `reset`, and a trial that skipped this would
+            // measure a different (shorter) token stream.
+            let mut next = 0u32;
+            for &t in tokens.iter() {
+                let logits = model.forward(t);
+                next = Model::top_k(&logits, 1)[0].0 as u32;
+            }
+            let started = std::time::Instant::now();
+            let mut produced = Vec::new();
+            for _ in 0..generate {
+                produced.push(next);
+                next = if device_argmax {
+                    model.forward_argmax(next)
+                } else {
+                    Model::top_k(&model.forward(next), 1)[0].0 as u32
+                };
+            }
+            let per = started.elapsed().as_secs_f64() / generate as f64;
+            println!(
+                "decode: {per:.3}s/token ({:.2} tok/s, trial {})",
+                1.0 / per,
+                trial + 1
+            );
+            decode_trials.push(per);
+            decoded = tok
+                .as_ref()
+                .map(|t| t.decode(&produced))
+                .unwrap_or_else(|| format!("{produced:?}"));
         }
-        let decoded = tok
-            .as_ref()
-            .map(|t| t.decode(&produced))
-            .unwrap_or_else(|| format!("{produced:?}"));
-        let per = started.elapsed().as_secs_f64() / generate as f64;
-        println!("decode: {:.2}s/token", per);
+        decode_trials.sort_by(|a, b| a.total_cmp(b));
+        let median = decode_trials[decode_trials.len() / 2];
+        println!(
+            "decode median over {} trials: {:.3}s/token, {:.2} tok/s",
+            decode_trials.len(),
+            median,
+            1.0 / median
+        );
         println!("--- generated ---\n{decoded}\n-----------------");
+    }
+
+    if let Some(path) = &dump_logits {
+        // Raw f32 LE of the final position's logits: the GPU-vs-host parity check needs the
+        // whole vector, not the printed top-k.
+        let mut bytes = Vec::with_capacity(last.len() * 4);
+        for v in &last {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        fs::write(path, bytes)?;
+        println!("dumped {} logits to {}", last.len(), path.display());
     }
 
     // Determinism is not optional: a second run of the same token sequence must reproduce
@@ -1232,8 +1322,9 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // The host path is the oracle for the GPU path: same weights, same arithmetic, only the
-    // reduction order differs.
-    if want_gpu {
+    // reduction order differs. It costs a second 12.7 GiB model and a host MoE pass, so a
+    // timing run turns it off explicitly rather than silently.
+    if want_gpu && !rest.iter().any(|a| a == "--skip-parity-check") {
         let mut host = Model::open_with_router(path, router)?;
         host.max_visits = max_visits;
         if threads > 0 {

@@ -68,9 +68,11 @@ fn main() {
     let gate_src = manifest_dir.join("hip/gate_kernels.hip");
     let infer_src = manifest_dir.join("hip/infer_kernels.hip");
     let compat_hdr = manifest_dir.join("hip/arch_compat.h");
+    let iq_hdr = manifest_dir.join("hip/iq_tables.h");
     println!("cargo:rerun-if-changed={}", gate_src.display());
     println!("cargo:rerun-if-changed={}", infer_src.display());
     println!("cargo:rerun-if-changed={}", compat_hdr.display());
+    println!("cargo:rerun-if-changed={}", iq_hdr.display());
     println!("cargo:rerun-if-env-changed=SCORIA_ROCM_CLANG");
     println!("cargo:rerun-if-env-changed=SCORIA_ROCM_PATH");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");

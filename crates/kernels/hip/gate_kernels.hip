@@ -67,6 +67,38 @@ extern "C" __global__ void stream_bw_nt(const uint4* __restrict__ in,
     }
 }
 
+extern "C" __global__ void stream_bw_lu(const uint4* __restrict__ in,
+                                        uint4* __restrict__ out,
+                                        unsigned n_vec4) {
+    unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned stride = gridDim.x * blockDim.x;
+    uint4 acc = make_uint4(0, 0, 0, 0);
+    unsigned i = tid;
+    unsigned stride4 = stride * 4u;
+    for (; i + stride * 3u < n_vec4; i += stride4) {
+        uint4 v0 = scoria_load_lu_b128(in + i);
+        uint4 v1 = scoria_load_lu_b128(in + i + stride);
+        uint4 v2 = scoria_load_lu_b128(in + i + stride * 2u);
+        uint4 v3 = scoria_load_lu_b128(in + i + stride * 3u);
+        scoria_wait_loads();
+        acc.x ^= v0.x ^ v1.x ^ v2.x ^ v3.x;
+        acc.y ^= v0.y ^ v1.y ^ v2.y ^ v3.y;
+        acc.z ^= v0.z ^ v1.z ^ v2.z ^ v3.z;
+        acc.w ^= v0.w ^ v1.w ^ v2.w ^ v3.w;
+    }
+    for (; i < n_vec4; i += stride) {
+        uint4 v = scoria_load_lu_b128(in + i);
+        scoria_wait_loads();
+        acc.x ^= v.x;
+        acc.y ^= v.y;
+        acc.z ^= v.z;
+        acc.w ^= v.w;
+    }
+    if ((threadIdx.x & (SCORIA_WAVE_SIZE - 1)) == 0) {
+        out[tid / SCORIA_WAVE_SIZE] = acc;
+    }
+}
+
 extern "C" __global__ void l3_probe_ht(const uint4* __restrict__ hot_buf,
                                         unsigned hot_n_vec4,
                                         uint4* __restrict__ out,

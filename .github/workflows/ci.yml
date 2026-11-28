@@ -1,0 +1,28 @@
+# Fast non-GPU CI checks: Rust formatting, architecture/ISA lints, and GGUF/HIP-RT unit tests.
+# Full ROCm `.hip` compilation (`scoria-kernels`), hardware parity (`parity_oracle.py`),
+# and `scoria graph-soak` run on RX 9070 XT hardware via `./scripts/check.sh`.
+name: ci
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run architecture and ISA lints
+        run: ./scripts/lint-arch.sh
+      - name: Run clippy on host and GGUF crates
+        run: cargo clippy -p scoria-gguf -p scoria-hip-rt --all-targets -- -D warnings
+      - name: Run GGUF unit tests
+        run: cargo test -p scoria-gguf
