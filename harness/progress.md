@@ -793,3 +793,23 @@ the splits in place the visit still spends 0.015 s of the token in gate round tr
 in the MoE, over ~1.2 ms per visit of launches, copies and synchronisations. That confirms the
 earlier diagnostic — decode is bounded by the per-visit launch sequence, not by any kernel's
 latency — and that a captured graph is the only remaining lever for it.
+
+## 2026-11-28 — the device-gate fast path: implemented, measured, reverted
+The next step was to stop the gate results crossing PCIe: `attn_inputs` would hand
+`attn_finish_device` the **raw pre-gate streams** and let the device apply the three message
+gates and the input norms before the projections. Implemented, it did what it promised on the
+profile — the gate line fell from 0.015 s to 0.000 s and `attn_inputs` from 0.017 s to 0.002 s —
+and decode moved 17.16 → 17.46 tok/s.
+
+It was **wrong at depth**: 1 and 6 visits matched the host to 3.8e-06 / 7.6e-06, but 48 visits
+were off by **4.99** in the logits (argmax still agreed, which is exactly how this kind of bug
+survives a coarse check), and the greedy continuation changed. I found and fixed one real cause
+on the way — the dynamic-tap projections were reading the *raw* K/V input from `self.x` instead
+of the normalised one now sitting in `gate_out` — and that fixed 6 visits, not 48, so at least
+one more interaction in the loop passes is still wrong.
+
+With +0.002 s/token on the table and a depth-dependent parity break I could not localise inside
+the remaining budget, it was **reverted**. Decode is back at 0.058-0.061 s/token with
+max|dlogit| 3.3e-05 at 48 visits. The lesson is the same one the double-gate bug taught: a
+change that only shows up in the loop passes needs the 48-visit check *before* the timing, not
+after.
