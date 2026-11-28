@@ -5038,6 +5038,7 @@ fn adversarial_inkling2_swiglu_capped_matches_the_host_activation() {
             vec![
                 ArgVal::Ptr(gu_buf.as_ptr()),
                 ArgVal::Ptr(sc_buf.as_ptr()),
+                ArgVal::Ptr(std::ptr::null_mut()),
                 ArgVal::Ptr(out_buf.as_ptr()),
                 ArgVal::U32(ff as u32),
                 ArgVal::U32(n_slots as u32),
@@ -5063,6 +5064,179 @@ fn adversarial_inkling2_swiglu_capped_matches_the_host_activation() {
                     "swiglu (ff={ff}, slots={n_slots}) at [{s},{i}]: {want} vs {got}"
                 );
             }
+        }
+    }
+}
+
+/// `moe_expert_gemv_indirect` against the `linear_*` kernel for each codec it decodes: same
+/// weights, same input, the same arithmetic — the only difference is that the weight pointer
+/// is chosen inside the kernel from `ids[grid.y]`.
+///
+/// The weights are 32 distinct expert slabs of pseudo-random bytes, and the routed ids are a
+/// permutation that does not start at zero, so a wrong slab, a wrong row stride or a wrong
+/// block size changes the numbers. `x_stride = 0` (gate/up: every slot reads one vector) and
+/// `x_stride = k` (down: one input per slot) are both covered, as is the `apply_outer` scale.
+#[test]
+fn adversarial_moe_expert_gemv_indirect_matches_the_linear_kernels() {
+    let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
+    let stream = HipStream::new().expect("HipStream::new");
+
+    for &(codec, handle, indirect, block_bytes, per) in &[
+        (
+            1u32,
+            ctx.infer.linear_iq4nl,
+            ctx.infer.moe_gemv_iq4nl,
+            18usize,
+            32usize,
+        ),
+        (
+            2,
+            ctx.infer.linear_iq2_xs,
+            ctx.infer.moe_gemv_iq2_xs,
+            74,
+            256,
+        ),
+        (3, ctx.infer.linear_iq2_s, ctx.infer.moe_gemv_iq2_s, 82, 256),
+        (
+            4,
+            ctx.infer.linear_iq3_xxs,
+            ctx.infer.moe_gemv_iq3_xxs,
+            98,
+            256,
+        ),
+        (
+            5,
+            ctx.infer.linear_iq3_s,
+            ctx.infer.moe_gemv_iq3_s,
+            110,
+            256,
+        ),
+        (6, ctx.infer.linear_q3_k, ctx.infer.moe_gemv_q3_k, 110, 256),
+        (7, ctx.infer.linear_nvfp4, ctx.infer.moe_gemv_nvfp4, 36, 64),
+    ] {
+        let n = 5usize; // rows per expert
+        let k = 2 * per; // two blocks wide, so a wrong block size shows
+        let nb = k / per;
+        let slab = n * nb * block_bytes;
+        let experts = 4usize;
+        // Distinct, non-zero bytes per expert slab (a zero scale would hide a wrong slab).
+        let mut w = vec![0u8; experts * slab];
+        for (i, byte) in w.iter_mut().enumerate() {
+            *byte = (((i * 31 + 7) % 251) as u8).max(3);
+        }
+        // Give every block a benign scale: random `f16`/`e4m3` bits decode to NaN often
+        // enough that both kernels would agree on NaN and the test would prove nothing.
+        let set_f16 = |w: &mut [u8], at: usize, bits: u16| {
+            w[at] = bits as u8;
+            w[at + 1] = (bits >> 8) as u8;
+        };
+        for e in 0..experts {
+            for row in 0..n {
+                for b in 0..nb {
+                    let blk = e * slab + row * nb * block_bytes + b * block_bytes;
+                    match codec {
+                        // Q3_K keeps its `d` at the end of the 110-byte block.
+                        6 => set_f16(&mut w, blk + 108, 0x2400),
+                        // NVFP4 has four e4m3 sub-block scales (0x38 = 1.0, not NaN).
+                        7 => {
+                            for s in 0..4 {
+                                w[blk + s] = 0x38;
+                            }
+                        }
+                        _ => set_f16(&mut w, blk, 0x2400),
+                    }
+                }
+            }
+        }
+        let x: Vec<f32> = (0..experts * k)
+            .map(|i| (((i * 13 + 5) % 37) as f32 - 18.0) * 0.017)
+            .collect();
+        let outer: Vec<f32> = (0..experts).map(|e| 0.5 + e as f32 * 0.31).collect();
+        let ids: Vec<u32> = vec![2, 0, 3, 1];
+        let top_k = ids.len();
+
+        let mut w_buf = DeviceBuf::alloc(w.len()).unwrap();
+        let mut x_buf = DeviceBuf::alloc(x.len() * 4).unwrap();
+        let mut outer_buf = DeviceBuf::alloc(outer.len() * 4).unwrap();
+        let mut ids_buf = DeviceBuf::alloc(ids.len() * 4).unwrap();
+        w_buf.copy_from_host(&w).unwrap();
+        x_buf.copy_from_host(to_bytes(&x)).unwrap();
+        outer_buf.copy_from_host(to_bytes(&outer)).unwrap();
+        let id_bytes: Vec<u8> = ids.iter().flat_map(|i| i.to_le_bytes()).collect();
+        ids_buf.copy_from_host(&id_bytes).unwrap();
+
+        for &(apply_outer, x_stride) in &[(0u32, 0usize), (1, k), (1, 0)] {
+            let mut got = vec![f32::NAN; top_k * n];
+            let mut got_buf = DeviceBuf::alloc(top_k * n * 4).unwrap();
+            got_buf.copy_from_host(to_bytes(&got)).unwrap();
+            launch(
+                &ctx,
+                &stream,
+                indirect,
+                [(n as u32).div_ceil(256), top_k as u32, 1],
+                [256, 1, 1],
+                vec![
+                    ArgVal::Ptr(w_buf.as_ptr()),
+                    ArgVal::Ptr(ids_buf.as_ptr()),
+                    ArgVal::Ptr(x_buf.as_ptr()),
+                    ArgVal::Ptr(got_buf.as_ptr()),
+                    ArgVal::Ptr(outer_buf.as_ptr()),
+                    ArgVal::U32(slab as u32),
+                    ArgVal::U32(n as u32),
+                    ArgVal::U32(k as u32),
+                    ArgVal::U32(top_k as u32),
+                    ArgVal::U32(apply_outer),
+                    ArgVal::U32(x_stride as u32),
+                ],
+            );
+            stream.synchronize().unwrap();
+            got_buf.copy_to_host(to_bytes_mut(&mut got)).unwrap();
+
+            for (slot, &expert) in ids.iter().enumerate() {
+                // The reference: the per-format `linear_*` kernel at m=1 on this expert slab.
+                let mut want = vec![f32::NAN; n];
+                let want_buf = DeviceBuf::alloc(n * 4).unwrap();
+                let xoff = if x_stride == 0 { 0 } else { slot * k };
+                launch(
+                    &ctx,
+                    &stream,
+                    handle,
+                    [(n as u32).div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    vec![
+                        ArgVal::Ptr(unsafe {
+                            (w_buf.as_ptr() as *mut u8).add(expert as usize * slab) as *mut c_void
+                        }),
+                        ArgVal::Ptr(unsafe {
+                            (x_buf.as_ptr() as *mut u8).add(xoff * 4) as *mut c_void
+                        }),
+                        ArgVal::Ptr(std::ptr::null_mut()),
+                        ArgVal::Ptr(want_buf.as_ptr()),
+                        ArgVal::U32(1),
+                        ArgVal::U32(n as u32),
+                        ArgVal::U32(k as u32),
+                    ],
+                );
+                stream.synchronize().unwrap();
+                let mut wv = vec![0f32; n];
+                want_buf.copy_to_host(to_bytes_mut(&mut wv)).unwrap();
+                want.copy_from_slice(&wv);
+                for row in 0..n {
+                    let scale = if apply_outer == 1 {
+                        outer[expert as usize]
+                    } else {
+                        1.0
+                    };
+                    let expect = want[row] * scale;
+                    let actual = got[slot * n + row];
+                    assert!(
+                        (expect - actual).abs() <= 1e-4 * expect.abs().max(1.0),
+                        "indirect (codec {codec}, apply_outer {apply_outer}, x_stride {x_stride}) \
+                         slot {slot} row {row}: {expect} vs {actual}"
+                    );
+                }
+            }
+            let _ = (&mut w, &mut got);
         }
     }
 }

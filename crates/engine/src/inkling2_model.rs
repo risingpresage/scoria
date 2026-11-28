@@ -822,19 +822,6 @@ struct DevVisit {
     capacity: usize,
 }
 
-/// What a device visit produced. The MoE falls back to the host for the layers whose experts
-/// are not resident in an encoding the indirect kernels decode (this checkpoint stores eight
-/// of its 24 layers as IQ2/IQ3/Q3K/IQ4NL), so the visit hands those two vectors over instead
-/// of the whole token falling back.
-enum ChainOutcome {
-    Done,
-    /// The layer's experts are not NVFP4, so the host routes (one 128x2304 matvec) and the
-    /// per-expert `linear_*` GEMVs run on the card. Only the routed input comes down.
-    HostRoute {
-        moe_in: Vec<f32>,
-    },
-}
-
 /// Where the MoE result must go when the visit is staying on the card: the fused
 /// reduce + `ffn_post_conv` + residual epilogue writes the next visit's hidden state, so the
 /// host never sees the MoE output.
@@ -962,6 +949,20 @@ fn gemv_kernel(ctx: &EngineContext, ty: GgmlType) -> Option<(scoria_hip_rt::Kern
         GgmlType::Q8_0 => (ctx.infer.gemv_q8_0_f32, rows_per_wg),
         GgmlType::Q4K => (ctx.infer.gemv_q4_k_r4_f32, 4),
         GgmlType::Q6K => (ctx.infer.gemv_q6_k_f32, 2),
+        _ => return None,
+    })
+}
+
+/// The codec ids `moe_expert_gemv_indirect` decodes, for the formats with no fused MoE kernel.
+fn expert_codec(ty: GgmlType) -> Option<u32> {
+    Some(match ty {
+        GgmlType::IQ4NL => 1,
+        GgmlType::IQ2XS => 2,
+        GgmlType::IQ2S => 3,
+        GgmlType::IQ3XXS => 4,
+        GgmlType::IQ3S => 5,
+        GgmlType::Q3K => 6,
+        GgmlType::NVFP4 => 7,
         _ => return None,
     })
 }
@@ -1182,6 +1183,34 @@ impl Gpu {
     /// prepare chain, the relative-position bias, ring attention, the output gate, `W_o`, the
     /// attention post-convolution, the block boundary plus the `ffn_res_query` block attention,
     /// and the MoE with the fused reduce + `ffn_post_conv` + residual epilogue.
+    /// The per-codec indirect expert GEMV.
+    fn moe_gemv_handle(&self, codec: u32) -> Option<scoria_hip_rt::KernelHandle> {
+        Some(match codec {
+            1 => self.ctx.infer.moe_gemv_iq4nl,
+            2 => self.ctx.infer.moe_gemv_iq2_xs,
+            3 => self.ctx.infer.moe_gemv_iq2_s,
+            4 => self.ctx.infer.moe_gemv_iq3_xxs,
+            5 => self.ctx.infer.moe_gemv_iq3_s,
+            6 => self.ctx.infer.moe_gemv_q3_k,
+            7 => self.ctx.infer.moe_gemv_nvfp4,
+            _ => return None,
+        })
+    }
+
+    /// Whether this layer's experts can run through the generic indirect GEMV (the six
+    /// codecs with no fused kernel), reading the routed ids on the card.
+    fn moe_generic_ready(&self, layer: usize) -> bool {
+        self.experts.get(layer).is_some_and(|e| {
+            e.as_ref().is_some_and(|e| {
+                let gu = e.gate_up.as_ref();
+                let dn = e.down.as_ref();
+                gu.is_some_and(|t| expert_codec(t.format).is_some())
+                    && dn.is_some_and(|t| expert_codec(t.format).is_some())
+                    && e.router.is_some()
+            })
+        })
+    }
+
     /// Whether this layer's experts can run through the indirect NVFP4 kernels.
     fn moe_indirect_ready(&self, layer: usize) -> bool {
         self.experts.get(layer).is_some_and(|e| {
@@ -1204,7 +1233,7 @@ impl Gpu {
         n_embd: usize,
         eps: f32,
         msg: Option<&[Vec<f32>]>,
-    ) -> Option<ChainOutcome> {
+    ) -> Option<()> {
         let (attn_q, ffn_q, boundary, ffn_post_conv) = {
             let t = self.dev_attn.get(layer)?.as_ref()?;
             (
@@ -1355,17 +1384,24 @@ impl Gpu {
                     .ok()?;
             }
         }
-        let force_host = std::env::var_os("SCORIA_CHAIN_HOSTMOE").is_some();
-        if force_host || !self.moe_indirect_ready(layer) {
-            // The gate and the input norm already ran on the card; only the routing has to
-            // happen on the host, so one vector comes down and the experts stay on the GPU.
-            self.stream.synchronize().ok()?;
-            let mut moe_in = vec![0f32; n_embd];
-            let bytes = n_embd * 4;
-            let dst =
-                unsafe { std::slice::from_raw_parts_mut(moe_in.as_mut_ptr() as *mut u8, bytes) };
-            self.gate_out.copy_to_host(dst).ok()?;
-            return Some(ChainOutcome::HostRoute { moe_in });
+        if !self.moe_indirect_ready(layer) {
+            // No fused NVFP4 kernel for this layer's experts: route on the card and run one
+            // indirect GEMV per routed expert, so there is no routing round trip either.
+            let ffn_conv = self.dev_visits.get(visit)?.as_ref()?.ffn_conv.as_ptr();
+            self.moe_generic_into(
+                layer,
+                x_dev,
+                resid,
+                ffn_post_conv,
+                ffn_conv,
+                self.h_dev.as_ptr(),
+                n_embd,
+                {
+                    let e = self.experts.get(layer)?.as_ref()?;
+                    e.gate_up.as_ref()?.rows / 2
+                },
+            )?;
+            return Some(());
         }
 
         let epilogue = MoeEpilogue {
@@ -1376,19 +1412,18 @@ impl Gpu {
             boundary: false,
         };
         self.run_moe_indirect_at(layer, &[], Some(x_dev), 1, n_embd, Some(epilogue))?;
-        Some(ChainOutcome::Done)
+        Some(())
     }
 
-    /// The MoE for a layer whose experts are stored in a codec the fused NVFP4 kernels do not
-    /// decode: one `linear_*` GEMV per routed expert (the host routed from the downloaded MoE
-    /// input), the softcapped SwiGLU, one `linear_*` per down projection, and the same fused
-    /// reduce + `ffn_post_conv` + residual epilogue that writes the next visit's `h`.
+    /// The MoE for a layer whose experts have no fused kernel, entirely on the card: the
+    /// router (`inkling2_router_topk_f32`), one indirect GEMV for gate/up with `grid.y`
+    /// selecting `ids[grid.y]`, the softcapped SwiGLU, one indirect GEMV for down, and the
+    /// fused reduce + `ffn_post_conv` + residual epilogue. No synchronisation, and no routing
+    /// round trip: the weight pointers are chosen by the kernel.
     #[allow(clippy::too_many_arguments)]
-    fn moe_linear_into(
+    fn moe_generic_into(
         &mut self,
         layer: usize,
-        ids: &[u32],
-        weights: &[f32],
         x_dev: *mut c_void,
         residual: *mut c_void,
         post_w: *mut c_void,
@@ -1400,18 +1435,22 @@ impl Gpu {
         let (
             gu_ptr,
             gu_slab,
-            gu_handle,
             gu_rows,
             gu_outer,
+            gu_codec,
             dn_ptr,
             dn_slab,
-            dn_handle,
             dn_rows,
             dn_outer,
-            gate_cap,
-            up_cap,
+            dn_codec,
+            router_w,
+            router_b,
+            scale,
             n_experts,
             top_k,
+            softmax,
+            gate_cap,
+            up_cap,
         ) = {
             let e = self.experts.get(layer)?.as_ref()?;
             let gu = e.gate_up.as_ref()?;
@@ -1420,103 +1459,150 @@ impl Gpu {
             (
                 gu.buf.as_ptr(),
                 gu.slab,
-                gu.handle,
                 gu.rows,
-                gu.outer.clone(),
+                gu.outer_dev.as_ptr(),
+                expert_codec(gu.format)?,
                 dn.buf.as_ptr(),
                 dn.slab,
-                dn.handle,
                 dn.rows,
-                dn.outer.clone(),
-                r.gate_cap,
-                r.up_cap,
+                dn.outer_dev.as_ptr(),
+                expert_codec(dn.format)?,
+                r.w.as_ptr(),
+                r.bias.as_ptr(),
+                r.scale,
                 r.n_experts,
                 r.top_k,
+                r.softmax,
+                r.gate_cap,
+                r.up_cap,
             )
         };
-        if ids.len() != top_k || weights.len() != top_k || gu_rows != 2 * ff || dn_rows != n_embd {
-            return None;
-        }
-        if ids
-            .iter()
-            .any(|&i| i as usize >= gu_outer.len() || i as usize >= dn_outer.len())
-        {
+        if gu_rows != 2 * ff || dn_rows != n_embd {
             return None;
         }
         self.ensure_moe_scratch(1, n_experts, top_k, ff, n_embd)?;
-        let (act, swig, down, ids_buf, wts_buf, scale_buf) = {
+        let (ids, wts, act, swig, down) = {
             let s = self.moe.as_ref()?;
             (
+                s.ids.as_ptr(),
+                s.wts.as_ptr(),
                 s.act.as_ptr(),
                 s.swig.as_ptr(),
                 s.down.as_ptr(),
-                s.ids.as_ptr(),
-                s.wts.as_ptr(),
-                s.awt.as_ptr(),
             )
         };
-
-        // The ids go up for the reduce kernel's indexing; the per-slot down scale is the route
-        // weight times the expert's outer scale, and the gate/up scale is applied before the
-        // nonlinearity by the SwiGLU kernel.
-        let mut id_bytes = Vec::with_capacity(top_k * 4);
-        let mut w_bytes = Vec::with_capacity(top_k * 4);
-        let mut sc_bytes = Vec::with_capacity(top_k * 4);
-        for (slot, &id) in ids.iter().enumerate() {
-            let e = id as usize;
-            id_bytes.extend_from_slice(&id.to_le_bytes());
-            w_bytes.extend_from_slice(&(weights[slot] * dn_outer[e]).to_le_bytes());
-            sc_bytes.extend_from_slice(&gu_outer[e].to_le_bytes());
-        }
-        self.stage_upload(ids_buf, &id_bytes)?;
-        self.stage_upload(wts_buf, &w_bytes)?;
-        self.stage_upload(scale_buf, &sc_bytes)?;
-
         let waves_per_wg = 256u32 / self.wave_size.max(1);
-        for (slot, &id) in ids.iter().enumerate() {
-            let e = id as usize;
-            let mut arg_w = unsafe { (gu_ptr as *mut u8).add(e * gu_slab) } as *mut c_void;
-            let mut arg_x = x_dev;
-            let mut arg_bias: *mut c_void = std::ptr::null_mut();
-            let mut arg_y = unsafe { (act as *mut u8).add(slot * 2 * ff * 4) as *mut c_void };
-            let mut one = 1u32;
-            let mut n = gu_rows as u32;
-            let mut k = n_embd as u32;
-            let mut args: [*mut c_void; 7] = [
-                &mut arg_w as *mut *mut c_void as *mut c_void,
-                &mut arg_x as *mut *mut c_void as *mut c_void,
-                &mut arg_bias as *mut *mut c_void as *mut c_void,
-                &mut arg_y as *mut *mut c_void as *mut c_void,
-                &mut one as *mut u32 as *mut c_void,
-                &mut n as *mut u32 as *mut c_void,
-                &mut k as *mut u32 as *mut c_void,
+
+        // The router, on the card.
+        {
+            let mut rw = router_w;
+            let mut rb = router_b;
+            let mut xp = x_dev;
+            let mut idp = ids;
+            let mut wp = wts;
+            let mut ne = n_experts as u32;
+            let mut embd = n_embd as u32;
+            let mut tk = top_k as u32;
+            let mut sc = scale;
+            let mut sm = u32::from(softmax);
+            let mut args: [*mut c_void; 10] = [
+                &mut rw as *mut *mut c_void as *mut c_void,
+                &mut rb as *mut *mut c_void as *mut c_void,
+                &mut xp as *mut *mut c_void as *mut c_void,
+                &mut idp as *mut *mut c_void as *mut c_void,
+                &mut wp as *mut *mut c_void as *mut c_void,
+                &mut ne as *mut u32 as *mut c_void,
+                &mut embd as *mut u32 as *mut c_void,
+                &mut tk as *mut u32 as *mut c_void,
+                &mut sc as *mut f32 as *mut c_void,
+                &mut sm as *mut u32 as *mut c_void,
             ];
             unsafe {
                 self.ctx
                     .infer_module
                     .launch_handle(
-                        gu_handle,
-                        [(gu_rows as u32).div_ceil(waves_per_wg), 1, 1],
-                        [256, 1, 1],
-                        0,
+                        self.ctx.infer.inkling2_router_topk_f32,
+                        [1, 1, 1],
+                        [n_experts as u32, 1, 1],
+                        (n_experts * 4) as u32,
                         &self.stream,
                         &mut args,
                     )
                     .ok()?;
             }
         }
+
+        // One indirect GEMV: `grid.y` picks the routed expert inside the kernel.
+        let gu_handle = self.moe_gemv_handle(gu_codec)?;
+        let dn_handle = self.moe_gemv_handle(dn_codec)?;
+        let gemv = |gpu: &mut Gpu,
+                    handle: scoria_hip_rt::KernelHandle,
+                    weight: *mut c_void,
+                    slab: usize,
+                    rows: usize,
+                    k: usize,
+                    inp: *mut c_void,
+                    outp: *mut c_void,
+                    outer: *mut c_void,
+                    apply_outer: u32,
+                    x_stride: usize|
+         -> Option<()> {
+            let mut w = weight;
+            let mut idp = ids;
+            let mut xp = inp;
+            let mut yp = outp;
+            let mut op = outer;
+            let mut slab_u = slab as u32;
+            let mut rows_u = rows as u32;
+            let mut k_u = k as u32;
+            let mut tk = top_k as u32;
+            let mut ao = apply_outer;
+            let mut xs = x_stride as u32;
+            let mut args: [*mut c_void; 11] = [
+                &mut w as *mut *mut c_void as *mut c_void,
+                &mut idp as *mut *mut c_void as *mut c_void,
+                &mut xp as *mut *mut c_void as *mut c_void,
+                &mut yp as *mut *mut c_void as *mut c_void,
+                &mut op as *mut *mut c_void as *mut c_void,
+                &mut slab_u as *mut u32 as *mut c_void,
+                &mut rows_u as *mut u32 as *mut c_void,
+                &mut k_u as *mut u32 as *mut c_void,
+                &mut tk as *mut u32 as *mut c_void,
+                &mut ao as *mut u32 as *mut c_void,
+                &mut xs as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                gpu.ctx
+                    .infer_module
+                    .launch_handle(
+                        handle,
+                        [(rows as u32).div_ceil(waves_per_wg), top_k as u32, 1],
+                        [256, 1, 1],
+                        0,
+                        &gpu.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+            Some(())
+        };
+        gemv(
+            self, gu_handle, gu_ptr, gu_slab, gu_rows, n_embd, x_dev, act, gu_outer, 0, 0,
+        )?;
         {
-            let mut gu = act;
-            let mut scale = scale_buf;
-            let mut out = swig;
+            let mut v = act;
+            let mut sc = gu_outer;
+            let mut idp = ids;
+            let mut o = swig;
             let mut ff_u = ff as u32;
             let mut n_slots = top_k as u32;
             let mut gc = gate_cap;
             let mut uc = up_cap;
-            let mut args: [*mut c_void; 7] = [
-                &mut gu as *mut *mut c_void as *mut c_void,
-                &mut scale as *mut *mut c_void as *mut c_void,
-                &mut out as *mut *mut c_void as *mut c_void,
+            let mut args: [*mut c_void; 8] = [
+                &mut v as *mut *mut c_void as *mut c_void,
+                &mut sc as *mut *mut c_void as *mut c_void,
+                &mut idp as *mut *mut c_void as *mut c_void,
+                &mut o as *mut *mut c_void as *mut c_void,
                 &mut ff_u as *mut u32 as *mut c_void,
                 &mut n_slots as *mut u32 as *mut c_void,
                 &mut gc as *mut f32 as *mut c_void,
@@ -1536,41 +1622,12 @@ impl Gpu {
                     .ok()?;
             }
         }
-        for (slot, &id) in ids.iter().enumerate() {
-            let e = id as usize;
-            let mut arg_w = unsafe { (dn_ptr as *mut u8).add(e * dn_slab) } as *mut c_void;
-            let mut arg_x = unsafe { (swig as *mut u8).add(slot * ff * 4) as *mut c_void };
-            let mut arg_bias: *mut c_void = std::ptr::null_mut();
-            let mut arg_y = unsafe { (down as *mut u8).add(slot * n_embd * 4) as *mut c_void };
-            let mut one = 1u32;
-            let mut n = dn_rows as u32;
-            let mut k = ff as u32;
-            let mut args: [*mut c_void; 7] = [
-                &mut arg_w as *mut *mut c_void as *mut c_void,
-                &mut arg_x as *mut *mut c_void as *mut c_void,
-                &mut arg_bias as *mut *mut c_void as *mut c_void,
-                &mut arg_y as *mut *mut c_void as *mut c_void,
-                &mut one as *mut u32 as *mut c_void,
-                &mut n as *mut u32 as *mut c_void,
-                &mut k as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        dn_handle,
-                        [(dn_rows as u32).div_ceil(waves_per_wg), 1, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
+        gemv(
+            self, dn_handle, dn_ptr, dn_slab, dn_rows, ff, swig, down, dn_outer, 1, ff,
+        )?;
         {
             let mut d = down;
-            let mut w = wts_buf;
+            let mut w = wts;
             let mut assign: *mut c_void = std::ptr::null_mut();
             let mut res = residual;
             let mut pw = post_w;
@@ -4335,6 +4392,9 @@ impl Model {
             if g.dev_visits[i].is_none() {
                 return false;
             }
+            if !g.moe_indirect_ready(v.layer) && !g.moe_generic_ready(v.layer) {
+                return false;
+            }
             if !t.sliding && kv_pos >= 2048 {
                 return false;
             }
@@ -4391,37 +4451,10 @@ impl Model {
         let eps = self.cfg.rms_eps;
         let pos = self.pos;
         self.profile.visits += 1;
-        let outcome = {
-            let g = self.gpu.as_mut()?;
-            g.visit_chain(layer, visit, pos, n_embd, eps, msg)?
-        };
-        match outcome {
-            ChainOutcome::Done => Some(()),
-            ChainOutcome::HostRoute { moe_in } => {
-                // Non-NVFP4 experts: the host routes (128 x 2304) and the per-expert GEMVs,
-                // the SwiGLU and the epilogue all stay on the card.
-                let route = self.moes[layer].route_pure(&moe_in);
-                let ids: Vec<u32> = route.indices.iter().map(|&i| i as u32).collect();
-                let weights: Vec<f32> = route.weights.clone();
-                let ff = self.moes[layer].ff();
-                let (post_w, post_cache, h_ptr, x_ptr, resid_ptr) = {
-                    let g = self.gpu.as_mut()?;
-                    let t = g.dev_attn.get(layer)?.as_ref()?;
-                    let dv = g.dev_visits.get(visit)?.as_ref()?;
-                    (
-                        t.ffn_post_conv.as_ptr(),
-                        dv.ffn_conv.as_ptr(),
-                        g.h_dev.as_ptr(),
-                        g.gate_out.as_ptr(),
-                        g.out_buf.as_ptr(),
-                    )
-                };
-                let g = self.gpu.as_mut()?;
-                g.moe_linear_into(
-                    layer, &ids, &weights, x_ptr, resid_ptr, post_w, post_cache, h_ptr, n_embd, ff,
-                )
-            }
-        }
+        self.gpu
+            .as_mut()?
+            .visit_chain(layer, visit, pos, n_embd, eps, msg)?;
+        Some(())
     }
 
     /// The head, from the card's final hidden state and block snapshots.

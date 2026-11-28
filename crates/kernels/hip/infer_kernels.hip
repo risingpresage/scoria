@@ -5471,6 +5471,7 @@ extern "C" __global__ void inkling2_conv4_kv_f32(float* __restrict__ x,
 // (`gu.outer[e]` scales both halves, then the caps).
 extern "C" __global__ void inkling2_swiglu_capped_f32(const float* __restrict__ gu,
                                                      const float* __restrict__ scale,
+                                                     const unsigned* __restrict__ ids,
                                                      float* __restrict__ out,
                                                      unsigned ff,
                                                      unsigned n_slots,
@@ -5481,9 +5482,351 @@ extern "C" __global__ void inkling2_swiglu_capped_f32(const float* __restrict__ 
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= ff) return;
     const float* v = gu + (size_t)s * 2u * ff;
-    float sc = scale ? scale[s] : 1.0f;
+    // With `ids` the scale is the routed expert's own outer scale (the device-routed path);
+    // without it the scale is per slot (the host-routed path and the test).
+    float sc = scale ? (ids ? scale[ids[s]] : scale[s]) : 1.0f;
     out[(size_t)s * ff + i] = scoria_swiglu(v[i] * sc, v[ff + i] * sc, gate_cap, up_cap);
 }
+
+// One GEMV row across the row's quantisation blocks, for the codecs with no fused MoE kernel.
+// Each arm is the loop body of the corresponding `linear_*` kernel, copied verbatim so the two
+// decode identically; `adversarial_moe_expert_gemv_indirect_matches_the_linear_kernels` holds
+// that equivalence. `CODEC` is a template parameter so a wrapper kernel contains exactly one
+// arm: as a runtime switch the union of seven decoders needed 152 VGPRs, over the 96-VGPR
+// decode budget.
+template <unsigned CODEC>
+__device__ __forceinline__ float scoria_dot_blocks(const unsigned char* w_row,
+                                                   const float* x_row,
+                                                   unsigned nb,
+                                                   unsigned lane) {
+    float acc = 0.0f;
+    // ---- codec 1: IQ4_NL, 18 B per 32
+    if (CODEC == 1u) {
+unsigned iq4nl_lut = __float_as_uint(scoria_iq4nl(lane & 15u));
+
+for (unsigned b0 = 0u; b0 < nb; b0 += SCORIA_WAVE_SIZE) {
+    bool active = (b0 + lane) < nb;
+    unsigned b = active ? (b0 + lane) : 0u;
+    const unsigned char* blk = w_row + (size_t)b * 18u;
+    float d = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk));
+    const unsigned char* qs = blk + 2;
+    const float* xp = x_row + (size_t)b * 32u;
+    float blk_sum = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        unsigned char byte = qs[j];
+        float w0 = __uint_as_float(scoria_lut16(iq4nl_lut, (unsigned)(byte & 0x0Fu)));
+        float w1 = __uint_as_float(scoria_lut16(iq4nl_lut, (unsigned)(byte >> 4)));
+        blk_sum += w0 * xp[j];
+        blk_sum += w1 * xp[j + 16];
+    }
+    if (active) {
+        acc += d * blk_sum;
+    }
+}
+    }
+    // ---- codec 2: IQ2_XS, 74 B per 256
+    if (CODEC == 2u) {
+
+for (unsigned b = lane; b < nb; b += SCORIA_WAVE_SIZE) {
+    const unsigned char* blk = w_row + (size_t)b * 74u;
+    float d = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk));
+    const unsigned char* scales = blk + 66u;
+    const float* xp = x_row + (size_t)b * 256u;
+    float blk_sum = 0.0f;
+    for (unsigned ib32 = 0u; ib32 < 8u; ++ib32) {
+        unsigned char sc_byte = scales[ib32];
+        float db0 = d * (0.5f + (float)(sc_byte & 0x0Fu)) * 0.25f;
+        float db1 = d * (0.5f + (float)(sc_byte >> 4)) * 0.25f;
+        for (unsigned l = 0u; l < 4u; ++l) {
+            unsigned short code = scoria_read_u16_unaligned(blk + 2u + 2u * (4u * ib32 + l));
+            unsigned long long grid = SCORIA_IQ2XS_GRID[code & 511u];
+            unsigned signs = (unsigned)SCORIA_KSIGNS_IQ2XS[code >> 9];
+            float scale = (l < 2u) ? db0 : db1;
+            const float* xg = xp + ib32 * 32u + l * 8u;
+            float g_sum = 0.0f;
+            #pragma unroll
+            for (unsigned j = 0u; j < 8u; ++j) {
+                float w = (float)((unsigned)((grid >> (j * 8u)) & 0xFFull));
+                g_sum += w * scoria_iq_sign(signs, j) * xg[j];
+            }
+            blk_sum += scale * g_sum;
+        }
+    }
+    acc += blk_sum;
+}
+    }
+    // ---- codec 3: IQ2_S, 82 B per 256
+    if (CODEC == 3u) {
+
+for (unsigned b = lane; b < nb; b += SCORIA_WAVE_SIZE) {
+    const unsigned char* blk = w_row + (size_t)b * 82u;
+    float d = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk));
+    const unsigned char* qs = blk + 2u;
+    const unsigned char* qh = blk + 66u;
+    const unsigned char* scales = blk + 74u;
+    const float* xp = x_row + (size_t)b * 256u;
+    float blk_sum = 0.0f;
+    for (unsigned ib32 = 0u; ib32 < 8u; ++ib32) {
+        unsigned char sc_byte = scales[ib32];
+        unsigned char qh_byte = qh[ib32];
+        float db0 = d * (0.5f + (float)(sc_byte & 0x0Fu)) * 0.25f;
+        float db1 = d * (0.5f + (float)(sc_byte >> 4)) * 0.25f;
+        for (unsigned l = 0u; l < 4u; ++l) {
+            unsigned hi = ((unsigned)(qh_byte >> (2u * l)) & 0x03u) << 8;
+            unsigned index = (unsigned)qs[4u * ib32 + l] | hi;
+            unsigned long long grid = SCORIA_IQ2S_GRID[index];
+            unsigned signs = (unsigned)qs[32u + 4u * ib32 + l];
+            float scale = (l < 2u) ? db0 : db1;
+            const float* xg = xp + ib32 * 32u + l * 8u;
+            float g_sum = 0.0f;
+            #pragma unroll
+            for (unsigned j = 0u; j < 8u; ++j) {
+                float w = (float)((unsigned)((grid >> (j * 8u)) & 0xFFull));
+                g_sum += w * scoria_iq_sign(signs, j) * xg[j];
+            }
+            blk_sum += scale * g_sum;
+        }
+    }
+    acc += blk_sum;
+}
+    }
+    // ---- codec 4: IQ3_XXS, 98 B per 256
+    if (CODEC == 4u) {
+
+for (unsigned b = lane; b < nb; b += SCORIA_WAVE_SIZE) {
+    const unsigned char* blk = w_row + (size_t)b * 98u;
+    float d = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk));
+    const unsigned char* qs = blk + 2;
+    const float* xp = x_row + (size_t)b * 256u;
+    float blk_sum = 0.0f;
+    for (unsigned ib32 = 0; ib32 < 8u; ++ib32) {
+        unsigned aux = (unsigned)qs[64 + 4 * ib32]
+                     | ((unsigned)qs[65 + 4 * ib32] << 8)
+                     | ((unsigned)qs[66 + 4 * ib32] << 16)
+                     | ((unsigned)qs[67 + 4 * ib32] << 24);
+        float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+        for (unsigned l = 0; l < 4u; ++l) {
+            unsigned signs = (unsigned)SCORIA_KSIGNS_IQ2XS[(aux >> (7u * l)) & 127u];
+            unsigned g1 = SCORIA_IQ3XXS_GRID[(unsigned)qs[8u * ib32 + 2u * l]];
+            unsigned g2 = SCORIA_IQ3XXS_GRID[(unsigned)qs[8u * ib32 + 2u * l + 1u]];
+            const float* xg = xp + ib32 * 32u + l * 8u;
+            float g_sum = 0.0f;
+            #pragma unroll
+            for (unsigned j = 0u; j < 4u; ++j) {
+                g_sum += (float)((g1 >> (j * 8u)) & 0xFFu) * scoria_iq_sign(signs, j) * xg[j];
+                g_sum += (float)((g2 >> (j * 8u)) & 0xFFu) * scoria_iq_sign(signs, j + 4u) * xg[j + 4u];
+            }
+            blk_sum += db * g_sum;
+        }
+    }
+    acc += blk_sum;
+}
+    }
+    // ---- codec 5: IQ3_S, 110 B per 256
+    if (CODEC == 5u) {
+
+for (unsigned b = lane; b < nb; b += SCORIA_WAVE_SIZE) {
+    const unsigned char* blk = w_row + (size_t)b * 110u;
+    float d = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk));
+    const unsigned char* qs = blk + 2u;
+    const unsigned char* qh = blk + 66u;
+    const unsigned char* signs = blk + 74u;
+    const unsigned char* scales = blk + 106u;
+    const float* xp = x_row + (size_t)b * 256u;
+    float blk_sum = 0.0f;
+    for (unsigned pair = 0u; pair < 4u; ++pair) {
+        unsigned char sc_byte = scales[pair];
+        float db0 = d * (1.0f + 2.0f * (float)(sc_byte & 0x0Fu));
+        float db1 = d * (1.0f + 2.0f * (float)(sc_byte >> 4));
+        for (unsigned half = 0u; half < 2u; ++half) {
+            float db = (half == 0u) ? db0 : db1;
+            unsigned qs_base = 16u * pair + 8u * half;
+            unsigned sign_base = 8u * pair + 4u * half;
+            unsigned char hi = qh[2u * pair + half];
+            const float* xh = xp + pair * 64u + half * 32u;
+            float half_sum = 0.0f;
+            for (unsigned l = 0u; l < 4u; ++l) {
+                unsigned bit1 = (hi >> (2u * l)) & 1u;
+                unsigned bit2 = (hi >> (2u * l + 1u)) & 1u;
+                unsigned i1 = (unsigned)qs[qs_base + 2u * l] | (bit1 << 8);
+                unsigned i2 = (unsigned)qs[qs_base + 2u * l + 1u] | (bit2 << 8);
+                unsigned g1 = SCORIA_IQ3S_GRID[i1];
+                unsigned g2 = SCORIA_IQ3S_GRID[i2];
+                unsigned sign = (unsigned)signs[sign_base + l];
+                const float* xg = xh + l * 8u;
+                #pragma unroll
+                for (unsigned j = 0u; j < 4u; ++j) {
+                    half_sum += (float)((g1 >> (j * 8u)) & 0xFFu) * scoria_iq_sign(sign, j) * xg[j];
+                    half_sum += (float)((g2 >> (j * 8u)) & 0xFFu) * scoria_iq_sign(sign, j + 4u) * xg[j + 4u];
+                }
+            }
+            blk_sum += db * half_sum;
+        }
+    }
+    acc += blk_sum;
+}
+    }
+    // ---- codec 6: Q3_K, 110 B per 256
+    if (CODEC == 6u) {
+
+for (unsigned b = lane; b < nb; b += SCORIA_WAVE_SIZE) {
+    const unsigned char* blk = w_row + (size_t)b * 110u;
+    const unsigned char* hmask = blk;
+    const unsigned char* qsrc = blk + 32u;
+    float d_all = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk + 108u));
+    const float* xp = x_row + (size_t)b * 256u;
+
+    unsigned a0 = scoria_read_u32_unaligned(blk + 96u);
+    unsigned a1 = scoria_read_u32_unaligned(blk + 100u);
+    unsigned tmp = scoria_read_u32_unaligned(blk + 104u);
+    const unsigned kmask1 = 0x03030303u;
+    const unsigned kmask2 = 0x0f0f0f0fu;
+    unsigned sc_words[4];
+    sc_words[0] = (a0 & kmask2) | ((tmp & kmask1) << 4);
+    sc_words[1] = (a1 & kmask2) | (((tmp >> 2) & kmask1) << 4);
+    sc_words[2] = ((a0 >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+    sc_words[3] = ((a1 >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+
+    float blk_sum = 0.0f;
+    unsigned is = 0u;
+    for (unsigned half = 0u; half < 2u; ++half) {
+        for (unsigned it = 0u; it < 4u; ++it) {
+            unsigned shift = it * 2u;
+            unsigned m_bit = 1u << it;
+
+            unsigned sc_raw0 = (sc_words[is >> 2] >> ((is & 3u) * 8u)) & 0xFFu;
+            float dl0 = d_all * ((float)(signed char)sc_raw0 - 32.0f);
+            ++is;
+            const float* xp0 = xp + half * 128u + it * 32u;
+            float s0 = 0.0f;
+            #pragma unroll
+            for (unsigned l = 0u; l < 16u; ++l) {
+                int qv = (int)((qsrc[half * 32u + l] >> shift) & 3u);
+                int sub = (hmask[l] & m_bit) ? 0 : 4;
+                s0 += (float)(qv - sub) * xp0[l];
+            }
+            blk_sum += dl0 * s0;
+
+            unsigned sc_raw1 = (sc_words[is >> 2] >> ((is & 3u) * 8u)) & 0xFFu;
+            float dl1 = d_all * ((float)(signed char)sc_raw1 - 32.0f);
+            ++is;
+            const float* xp1 = xp0 + 16u;
+            float s1 = 0.0f;
+            #pragma unroll
+            for (unsigned l = 0u; l < 16u; ++l) {
+                int qv = (int)((qsrc[half * 32u + 16u + l] >> shift) & 3u);
+                int sub = (hmask[16u + l] & m_bit) ? 0 : 4;
+                s1 += (float)(qv - sub) * xp1[l];
+            }
+            blk_sum += dl1 * s1;
+        }
+    }
+    acc += blk_sum;
+}
+    }
+    // ---- codec 7: NVFP4, 36 B per 64
+    if (CODEC == 7u) {
+unsigned e2m1_lut = __float_as_uint(scoria_e2m1(lane & 15u));
+
+for (unsigned b0 = 0u; b0 < nb; b0 += SCORIA_WAVE_SIZE) {
+    bool active = (b0 + lane) < nb;
+    unsigned b = active ? (b0 + lane) : 0u;
+    const unsigned char* blk = w_row + (size_t)b * 36u;
+    const float* xp = x_row + (size_t)b * 64u;
+    float blk_acc = 0.0f;
+    #pragma unroll 1
+    for (int s = 0; s < 4; ++s) {
+        float d = scoria_ue4m3((unsigned)blk[s]);
+        const unsigned char* qs = blk + 4 + s * 8;
+        float sub = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            unsigned char byte = qs[j];
+            float w0 = __uint_as_float(scoria_lut16(e2m1_lut, (unsigned)(byte & 0x0Fu)));
+            float w1 = __uint_as_float(scoria_lut16(e2m1_lut, (unsigned)(byte >> 4)));
+            sub += w0 * xp[s * 16 + j];
+            sub += w1 * xp[s * 16 + 8 + j];
+        }
+        blk_acc += d * sub;
+    }
+    if (active) {
+        acc += blk_acc;
+    }
+}
+    }
+    return acc;
+}
+
+// The body of every indirect-expert wrapper: `grid.y` selects the routed expert
+// (`ids[grid.y]`), so the weight pointer is decided on the card and a decode visit needs no
+// routing round trip. `apply_outer` folds the expert's per-matrix scale in; `x_stride` is `k`
+// when each slot has its own input (the down projection) and 0 when they share one (gate/up).
+template <unsigned CODEC>
+__device__ __forceinline__ void moe_expert_gemv_body(const unsigned char* __restrict__ weight,
+                                                     const unsigned* __restrict__ ids,
+                                                     const float* __restrict__ x,
+                                                     float* __restrict__ y,
+                                                     const float* __restrict__ outer,
+                                                     unsigned slab,
+                                                     unsigned rows,
+                                                     unsigned k,
+                                                     unsigned top_k,
+                                                     unsigned apply_outer,
+                                                     unsigned x_stride) {
+    unsigned slot = blockIdx.y;
+    if (slot >= top_k) return;
+    unsigned wave_id = threadIdx.x / SCORIA_WAVE_SIZE;
+    unsigned lane = threadIdx.x & (SCORIA_WAVE_SIZE - 1u);
+    unsigned waves_per_wg = blockDim.x / SCORIA_WAVE_SIZE;
+    unsigned row = blockIdx.x * waves_per_wg + wave_id;
+    if (row >= rows) return;
+    unsigned nb = (CODEC == 1u) ? (k / 32u) : (CODEC == 7u ? (k / 64u) : (k / 256u));
+    unsigned block_bytes;
+    switch (CODEC) {
+        case 1u: block_bytes = 18u; break;
+        case 2u: block_bytes = 74u; break;
+        case 3u: block_bytes = 82u; break;
+        case 4u: block_bytes = 98u; break;
+        case 7u: block_bytes = 36u; break;
+        default: block_bytes = 110u; break;
+    }
+    unsigned expert = ids[slot];
+    const unsigned char* w_row =
+        weight + (size_t)expert * slab + (size_t)row * nb * block_bytes;
+    const float* x_row = x + (size_t)slot * x_stride;
+    float acc = scoria_dot_blocks<CODEC>(w_row, x_row, nb, lane);
+    float sum = scoria_wave_sum(acc);
+    if (lane == 0u) {
+        float v = sum;
+        if (apply_outer != 0u) v *= outer[expert];
+        y[(size_t)slot * rows + row] = v;
+    }
+}
+
+#define SCORIA_MOE_GEMV_WRAPPER(NAME, CODEC)                                          \
+    extern "C" __global__ void NAME(const unsigned char* __restrict__ weight,          \
+                                    const unsigned* __restrict__ ids,                  \
+                                    const float* __restrict__ x,                       \
+                                    float* __restrict__ y,                             \
+                                    const float* __restrict__ outer,                   \
+                                    unsigned slab,                                     \
+                                    unsigned rows,                                     \
+                                    unsigned k,                                        \
+                                    unsigned top_k,                                    \
+                                    unsigned apply_outer,                              \
+                                    unsigned x_stride) {                               \
+        moe_expert_gemv_body<CODEC>(weight, ids, x, y, outer, slab, rows, k, top_k,    \
+                                    apply_outer, x_stride);                            \
+    }
+
+SCORIA_MOE_GEMV_WRAPPER(moe_gemv_iq4nl, 1u)
+SCORIA_MOE_GEMV_WRAPPER(moe_gemv_iq2_xs, 2u)
+SCORIA_MOE_GEMV_WRAPPER(moe_gemv_iq2_s, 3u)
+SCORIA_MOE_GEMV_WRAPPER(moe_gemv_iq3_xxs, 4u)
+SCORIA_MOE_GEMV_WRAPPER(moe_gemv_iq3_s, 5u)
+SCORIA_MOE_GEMV_WRAPPER(moe_gemv_q3_k, 6u)
+SCORIA_MOE_GEMV_WRAPPER(moe_gemv_nvfp4, 7u)
 
 // Post-convolution K clip and V RMSNorm, plus the append into this visit's KV ring, in one
 // launch: `grid.y` selects K (L2 clip) or V (RMSNorm). The append was two device-to-device

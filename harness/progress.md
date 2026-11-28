@@ -1111,3 +1111,40 @@ stalls are the routing round trip for the eight non-NVFP4 layers (one sync each)
 launch-count-bound cold rate of the small GEMVs. Both point at the same fix: an indirect expert
 GEMV that reads the routed ids on the device (one templated kernel over the six codecs), which
 removes the last 16--30 syncs and lets the whole token queue continuously.
+
+## 2026-11-28 — the last per-visit sync is gone: indirect expert GEMV, decode 32.3 → 38.0 tok/s
+
+The eight layers whose experts are IQ2/IQ3/Q3K/IQ4NL were the last thing forcing a host round
+trip: the host had to route, read the ids, and pick the weight pointers. Now the routing is the
+existing `inkling2_router_topk_f32` on the card and the expert GEMV is indirect — `grid.y`
+selects `ids[grid.y]`, so `w = base + ids[y] * slab` is decided inside the kernel:
+
+| piece | detail |
+|---|---|
+| `moe_gemv_iq4nl` / `_iq2_xs` / `_iq2_s` / `_iq3_xxs` / `_iq3_s` / `_q3_k` / `_nvfp4` | one instantiation per codec of a templated body; the arms are the `linear_*` loop bodies copied verbatim |
+| `apply_outer` | folds `outer[e]` in where the host used to (`1` for down, `0` for gate/up, whose scale the SwiGLU applies before the caps) |
+| `x_stride` | `k` when each slot has its own input (down reads the per-slot SwiGLU output), `0` when they share one (gate/up) |
+
+As a single runtime switch over seven decoders the kernel needed **152 VGPRs**, over the decode
+budget; templating it brings each instantiation to 55/98/97/91/72/128/46 VGPRs, 0 spills, which
+matches the pre-existing `linear_*` decoders for those formats (80/98/69/72/128).
+
+This checkpoint also *mixes* codecs within a layer — measured: layer 0 is `IQ2_XS` gate/up with
+`NVFP4` down — which is why NVFP4 is codec 7 here rather than staying only on the fused path.
+
+**Verified.** `adversarial_moe_expert_gemv_indirect_matches_the_linear_kernels` runs all seven
+codecs against their `linear_*` kernels over four distinct expert slabs with a permuted id list
+`[2,0,3,1]`, both `x_stride` forms and the outer scale. Parity at `--max-visits` 1/6/18/48:
+**4.29e-05 / 4.10e-05 / 4.10e-05 / 4.20e-05**, argmax agrees, greedy `" Paris."`,
+`./scripts/check.sh` ALL PASSED, ppl 33.174 unchanged.
+
+**Quiet 3x3:** decode **38.00 / 38.04 / 38.10 tok/s** (0.026 s/token), prefill(c=32) 54.17.
+Decode is 3.53 GB / 26.3 ms = **134 GB/s of 561 (24%)**.
+
+**The ratio is now the outstanding criterion**: prefill/decode is 1.43x. Decode has improved
+2.2x this session while prefill has not moved from 54, because `prefill()` still uses the chunk
+path (`attn_inputs` + `*_chunk` kernels + one sync per visit at m=32) and has none of the three
+changes that produced the decode gains. Applying them there — the same launch-only visit at
+m=32, the indirect expert GEMV with `m` in the grid, and the two-phase gate — is the next
+milestone, and it is also what the capture needs, since a graph of the decode alone would leave
+prefill on the old path.

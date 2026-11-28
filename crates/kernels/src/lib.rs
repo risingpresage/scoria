@@ -89,6 +89,13 @@ pub mod infer_names {
     pub const INKLING2_MOE_REDUCE_F32: &str = "inkling2_moe_reduce_f32";
     pub const INKLING2_PREP_F32: &str = "inkling2_prep_f32";
     pub const INKLING2_SWIGLU_CAPPED_F32: &str = "inkling2_swiglu_capped_f32";
+    pub const MOE_GEMV_IQ4NL: &str = "moe_gemv_iq4nl";
+    pub const MOE_GEMV_IQ2_XS: &str = "moe_gemv_iq2_xs";
+    pub const MOE_GEMV_IQ2_S: &str = "moe_gemv_iq2_s";
+    pub const MOE_GEMV_IQ3_XXS: &str = "moe_gemv_iq3_xxs";
+    pub const MOE_GEMV_IQ3_S: &str = "moe_gemv_iq3_s";
+    pub const MOE_GEMV_Q3_K: &str = "moe_gemv_q3_k";
+    pub const MOE_GEMV_NVFP4: &str = "moe_gemv_nvfp4";
     pub const INKLING2_CONV4_KV_F32: &str = "inkling2_conv4_kv_f32";
     pub const INKLING2_KV_FINALIZE_F32: &str = "inkling2_kv_finalize_f32";
     pub const INKLING2_MSG_GATE_F32: &str = "inkling2_msg_gate_f32";
@@ -245,6 +252,13 @@ mod tests {
             "inkling2_moe_reduce_f32",
             "inkling2_prep_f32",
             "inkling2_swiglu_capped_f32",
+            "moe_gemv_iq4nl",
+            "moe_gemv_iq2_xs",
+            "moe_gemv_iq2_s",
+            "moe_gemv_iq3_xxs",
+            "moe_gemv_iq3_s",
+            "moe_gemv_q3_k",
+            "moe_gemv_nvfp4",
             "inkling2_conv4_kv_f32",
             "inkling2_kv_finalize_f32",
             "inkling2_msg_gate_f32",
@@ -429,6 +443,18 @@ mod tests {
             ("inkling2_router_topk_f32", 48u32),
             ("inkling2_prep_f32", 40u32),
             ("inkling2_swiglu_capped_f32", 32u32),
+            // One codec per instantiation: as a runtime switch the union of all seven needed
+            // 152 VGPRs, so the arms are templates. These decode the same blocks as the
+            // pre-existing `linear_*` kernels for these formats (measured: iq2_xs 80,
+            // iq2_s 98, iq3_xxs 69, iq3_s 72, q3_k 128), which is why the ceiling follows
+            // the format rather than the 96-VGPR fused-GEMV budget; 0 spills is the invariant.
+            ("moe_gemv_iq4nl", 64u32),
+            ("moe_gemv_iq2_xs", 104u32),
+            ("moe_gemv_iq2_s", 104u32),
+            ("moe_gemv_iq3_xxs", 96u32),
+            ("moe_gemv_iq3_s", 80u32),
+            ("moe_gemv_q3_k", 128u32),
+            ("moe_gemv_nvfp4", 56u32),
             ("inkling2_conv4_kv_f32", 32u32),
             ("inkling2_kv_finalize_f32", 32u32),
             ("inkling2_msg_gate_f32", 40u32),
