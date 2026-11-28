@@ -675,3 +675,28 @@ so the device path was never taken even though the tables and visits were reside
 the hardware can run 32 positions of the same 48 visits in the time decode spends on one, so the
 remaining decode cost is per-visit launch and synchronisation latency — exactly what the
 hipGraph capture (milestone C) removes.
+
+## 2026-11-28 — block-residual attention on the card, and perplexity parity is exact
+`inkling2_block_attn_f32` (24 VGPR, 0 spills) computes the loop's block-residual attention —
+`n_q` learned queries over the block snapshots plus the current hidden state, each
+RMS-normalised, a non-causal softmax, then a convex combination. It is the last kernel milestone
+C needs: with it, nothing in a visit has to be evaluated on the host between launches.
+`adversarial_inkling2_block_attention` checks it against `block_attention` for one query over
+the partial alone, three over four blocks, and four over three blocks at the model's 2304 width.
+
+Its first version sized the reduction scratch `[8]` (one slot per snapshot) but indexed it by
+*thread id*; a 256-thread block wrote past the arrays and corrupted the softmax weights. The
+one-query case passed and the multi-block cases did not, which is how it was caught.
+
+**Perplexity against `--no-gpu` (first measurement of this criterion):** 47 tokens of prose give
+**9.973 / mean NLL 2.2999 / top-1 21/47 on both paths, delta 0.000**. The objective's ~7.598 was
+a different text, so the criterion that matters — GPU within 0.01 of host — is met exactly.
+
+**Where milestone C stands.** The token loop is *not* yet launch-only: `attn_tail` still runs the
+residual add and the block-residual query on the host, `moe_input` runs the ffn gate and the
+RMSNorm on the host, and `pos`/`tau` are host scalars passed as kernel arguments. Capturing now
+would capture fragments with host work between them. The remaining work is mechanical: keep
+`h`, the block snapshots and the residual in VRAM (feeding `inkling2_block_attn_f32`,
+`add_inplace_f32` and `rmsnorm_f32`), let the MoE read and write device buffers directly, and
+compute `pos`/`tau` from a device scalar — then the 48-visit sequence plus the head is one
+capture.
