@@ -5466,6 +5466,25 @@ extern "C" __global__ void inkling2_conv4_kv_f32(float* __restrict__ x,
     vec[c] = (acc + current) * scale;
 }
 
+// The softcapped SwiGLU of an expert batch, one slot per `grid.y`: `out = swiglu(gu * s)` with
+// the per-slot scale folded in before the nonlinearity, which is what the host applies
+// (`gu.outer[e]` scales both halves, then the caps).
+extern "C" __global__ void inkling2_swiglu_capped_f32(const float* __restrict__ gu,
+                                                     const float* __restrict__ scale,
+                                                     float* __restrict__ out,
+                                                     unsigned ff,
+                                                     unsigned n_slots,
+                                                     float gate_cap,
+                                                     float up_cap) {
+    unsigned s = blockIdx.y;
+    if (s >= n_slots) return;
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ff) return;
+    const float* v = gu + (size_t)s * 2u * ff;
+    float sc = scale ? scale[s] : 1.0f;
+    out[(size_t)s * ff + i] = scoria_swiglu(v[i] * sc, v[ff + i] * sc, gate_cap, up_cap);
+}
+
 // Post-convolution K clip and V RMSNorm, plus the append into this visit's KV ring, in one
 // launch: `grid.y` selects K (L2 clip) or V (RMSNorm). The append was two device-to-device
 // `hipMemcpyAsync` calls, each of which costs a full launch.

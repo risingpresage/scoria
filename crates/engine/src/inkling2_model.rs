@@ -631,6 +631,9 @@ struct AttnInputs {
     vn: Vec<f32>,
     tau: f32,
     prenorm: bool,
+    /// The q/k/v streams are already in `streams_dev` (the device visit produced them with
+    /// `block_attention`), so the half must not upload `x` and must normalise in place there.
+    streams_on_card: bool,
 }
 
 struct GpuPtrs {
@@ -797,6 +800,14 @@ struct DevAttnTables {
     q_norm: Option<DeviceBuf>,
     k_norm: Option<DeviceBuf>,
     v_norm: Option<DeviceBuf>,
+    /// `attn_res_query`, always three rows: a single-query layer is replicated so the
+    /// launch that produces the q/k/v streams is the same shape for every layer.
+    attn_q: Option<DeviceBuf>,
+    /// `ffn_res_query`, one row.
+    ffn_q: Option<DeviceBuf>,
+    /// `ffn_post_conv`, applied by the fused MoE epilogue.
+    ffn_post_conv: DeviceBuf,
+    boundary: bool,
 }
 
 /// One visit's KV ring and convolution histories, resident.
@@ -806,7 +817,34 @@ struct DevVisit {
     k_conv: DeviceBuf,
     v_conv: DeviceBuf,
     post_conv: DeviceBuf,
+    /// `ffn_post_conv` history, consumed by the fused MoE epilogue.
+    ffn_conv: DeviceBuf,
     capacity: usize,
+}
+
+/// What a device visit produced. The MoE falls back to the host for the layers whose experts
+/// are not resident in an encoding the indirect kernels decode (this checkpoint stores eight
+/// of its 24 layers as IQ2/IQ3/Q3K/IQ4NL), so the visit hands those two vectors over instead
+/// of the whole token falling back.
+enum ChainOutcome {
+    Done,
+    /// The layer's experts are not NVFP4, so the host routes (one 128x2304 matvec) and the
+    /// per-expert `linear_*` GEMVs run on the card. Only the routed input comes down.
+    HostRoute {
+        moe_in: Vec<f32>,
+    },
+}
+
+/// Where the MoE result must go when the visit is staying on the card: the fused
+/// reduce + `ffn_post_conv` + residual epilogue writes the next visit's hidden state, so the
+/// host never sees the MoE output.
+#[derive(Clone, Copy)]
+struct MoeEpilogue {
+    residual: *mut c_void,
+    post_w: *mut c_void,
+    post_cache: *mut c_void,
+    out: *mut c_void,
+    boundary: bool,
 }
 
 /// Scratch for the indirect MoE, sized for the largest chunk.
@@ -818,6 +856,8 @@ struct MoeScratch {
     awt: DeviceBuf,
     aof: DeviceBuf,
     act: DeviceBuf,
+    /// Softcapped SwiGLU output for the per-expert `linear_*` path, one `ff` per slot.
+    swig: DeviceBuf,
     down: DeviceBuf,
     x: DeviceBuf,
     out: DeviceBuf,
@@ -868,6 +908,18 @@ struct Gpu {
     streams_dev: DeviceBuf,
     /// A fixed query vector for the hipGraph capture probe.
     q_probe: DeviceBuf,
+    /// The token's hidden state, the loop's block snapshots, the attention residual, the
+    /// MoE input and the four message vectors: everything a visit needs so that no host
+    /// round trip sits between two visits.
+    h_dev: DeviceBuf,
+    blocks_dev: DeviceBuf,
+    ffn_in_dev: DeviceBuf,
+    msg_dev: DeviceBuf,
+    /// `head.query`, one row.
+    head_q_dev: DeviceBuf,
+    /// Block snapshots currently in `blocks_dev` (mirrored on the host, which needs only
+    /// the count to decide when a visit opens a new one).
+    n_blocks: usize,
     /// Split-T attention partials: `(m, l)` and the accumulated value per split and head.
     part_ml: DeviceBuf,
     part_acc: DeviceBuf,
@@ -957,10 +1009,10 @@ fn upload_f32(ctx: &EngineContext, data: &[f32]) -> ProjTensor {
 
 /// One pinned staging slot. The widest per-visit upload is the three q/k/v streams,
 /// `3 * 2304 * 4 = 27.6 KiB`, so 64 KiB covers every caller with room to spare.
-const STAGE_BYTES: usize = 1 << 16;
+const STAGE_BYTES: usize = 1 << 17;
 /// Ring depth: the host can only run a couple of visits ahead (each visit ends in a
 /// download and a synchronisation), so 128 slots is far more than the in-flight window.
-const STAGE_SLOTS: usize = 128;
+const STAGE_SLOTS: usize = 64;
 
 impl Gpu {
     /// Uploads `src` on `self.stream` through the pinned ring, without a device-wide sync.
@@ -1064,6 +1116,496 @@ impl Gpu {
                     &mut args,
                 )
                 .ok()?;
+        }
+        Some(())
+    }
+
+    /// `block_attention(queries, n_blocks, blocks_dev, partial) -> out`, on the card.
+    ///
+    /// `blocks_dev` is the snapshot array; `partial` is the current hidden state (or, for the
+    /// MoE input, the attention residual) and is appended as the last snapshot, exactly as the
+    /// host `block_attention` appends `h`.
+    #[allow(clippy::too_many_arguments)]
+    fn block_attn_launch(
+        &mut self,
+        queries: *mut c_void,
+        n_q: usize,
+        n_blocks: usize,
+        partial: *mut c_void,
+        out: *mut c_void,
+        n_embd: usize,
+        eps: f32,
+    ) -> Option<()> {
+        if n_q == 0 || n_blocks + 1 > 8 {
+            return None;
+        }
+        let mut q = queries;
+        let mut blocks = self.blocks_dev.as_ptr();
+        let mut p = partial;
+        let mut o = out;
+        let mut nq = n_q as u32;
+        let mut nb = n_blocks as u32;
+        let mut ne = n_embd as u32;
+        let mut eps_f = eps;
+        let mut args: [*mut c_void; 8] = [
+            &mut q as *mut *mut c_void as *mut c_void,
+            &mut blocks as *mut *mut c_void as *mut c_void,
+            &mut p as *mut *mut c_void as *mut c_void,
+            &mut o as *mut *mut c_void as *mut c_void,
+            &mut nq as *mut u32 as *mut c_void,
+            &mut nb as *mut u32 as *mut c_void,
+            &mut ne as *mut u32 as *mut c_void,
+            &mut eps_f as *mut f32 as *mut c_void,
+        ];
+        unsafe {
+            self.ctx
+                .infer_module
+                .launch_handle(
+                    self.ctx.infer.block_attn_f32,
+                    [n_q as u32, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &self.stream,
+                    &mut args,
+                )
+                .ok()?;
+        }
+        Some(())
+    }
+
+    /// One visit start to finish on the card. Nothing synchronises: `h_dev` is both the input
+    /// and the output, so the whole token's 48 visits stay in one queue and the GEMVs run at
+    /// their queued rate instead of paying the cold-start ramp before every stage.
+    ///
+    /// The stages are the host path's, in the same order: the q/k/v streams from
+    /// `attn_res_query`, the loop message gates and the input norms, the six projections, the
+    /// prepare chain, the relative-position bias, ring attention, the output gate, `W_o`, the
+    /// attention post-convolution, the block boundary plus the `ffn_res_query` block attention,
+    /// and the MoE with the fused reduce + `ffn_post_conv` + residual epilogue.
+    /// Whether this layer's experts can run through the indirect NVFP4 kernels.
+    fn moe_indirect_ready(&self, layer: usize) -> bool {
+        self.experts.get(layer).is_some_and(|e| {
+            e.as_ref().is_some_and(|e| {
+                e.gate_up
+                    .as_ref()
+                    .is_some_and(|t| t.format == GgmlType::NVFP4)
+                    && e.down.as_ref().is_some_and(|t| t.format == GgmlType::NVFP4)
+                    && e.router.is_some()
+            })
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_chain(
+        &mut self,
+        layer: usize,
+        visit: usize,
+        pos: usize,
+        n_embd: usize,
+        eps: f32,
+        msg: Option<&[Vec<f32>]>,
+    ) -> Option<ChainOutcome> {
+        let (attn_q, ffn_q, boundary, ffn_post_conv) = {
+            let t = self.dev_attn.get(layer)?.as_ref()?;
+            (
+                t.attn_q.as_ref().map(|b| b.as_ptr()),
+                t.ffn_q.as_ref().map(|b| b.as_ptr()),
+                t.boundary,
+                t.ffn_post_conv.as_ptr(),
+            )
+        };
+        ffn_q?;
+        // The message vectors for all four gates go up once, before the half reads them.
+        if let Some(msg) = msg {
+            let mut flat = Vec::with_capacity(4 * n_embd);
+            for m in msg.iter().take(4) {
+                flat.extend_from_slice(m);
+            }
+            let bytes =
+                unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4) };
+            self.stage_upload(self.msg_dev.as_ptr(), bytes)?;
+        }
+
+        // 1. The three q/k/v streams.
+        match attn_q {
+            Some(q) => {
+                let h = self.h_dev.as_ptr();
+                let s = self.streams_dev.as_ptr();
+                self.block_attn_launch(q, 3, self.n_blocks, h, s, n_embd, eps)?;
+            }
+            None => {
+                // Layer 0 has no residual query: every stream *is* the hidden state.
+                let bytes = n_embd * 4;
+                for slot in 0..3usize {
+                    self.streams_dev
+                        .copy_from_device_async(slot * bytes, &self.h_dev, 0, bytes, &self.stream)
+                        .ok()?;
+                }
+            }
+        }
+
+        // 2. Gates, norms, projections, prepare chain, bias, attention, `W_o`, post-conv.
+        let ins = AttnInputs {
+            block_residual: Vec::new(),
+            qn: Vec::new(),
+            kn: Vec::new(),
+            vn: Vec::new(),
+            tau: 0.0,
+            prenorm: msg.is_some(),
+            streams_on_card: true,
+        };
+        let kept = self.attn_finish_device(layer, visit, &ins, pos, n_embd, eps, msg, true)?;
+        if !kept.is_empty() {
+            return None;
+        }
+
+        // 3. The attention residual, the block boundary and the MoE input.
+        let resid = {
+            let out_ptr = self.out_buf.as_ptr();
+            if boundary {
+                let bytes = n_embd * 4;
+                let dst = self.n_blocks * bytes;
+                self.blocks_dev
+                    .copy_from_device_async(dst, &self.h_dev, 0, bytes, &self.stream)
+                    .ok()?;
+                self.n_blocks += 1;
+                out_ptr
+            } else {
+                let mut dst = out_ptr;
+                let mut src = self.h_dev.as_ptr();
+                let mut n = n_embd as u32;
+                let mut args: [*mut c_void; 3] = [
+                    &mut dst as *mut *mut c_void as *mut c_void,
+                    &mut src as *mut *mut c_void as *mut c_void,
+                    &mut n as *mut u32 as *mut c_void,
+                ];
+                unsafe {
+                    self.ctx
+                        .infer_module
+                        .launch_handle(
+                            self.ctx.infer.add_inplace_f32,
+                            [(n_embd as u32).div_ceil(256), 1, 1],
+                            [256, 1, 1],
+                            0,
+                            &self.stream,
+                            &mut args,
+                        )
+                        .ok()?;
+                }
+                out_ptr
+            }
+        };
+        let n_blocks = self.n_blocks;
+        self.block_attn_launch(
+            ffn_q?,
+            1,
+            n_blocks,
+            resid,
+            self.ffn_in_dev.as_ptr(),
+            n_embd,
+            eps,
+        )?;
+
+        // 3b. A layer whose experts are not NVFP4 cannot run the indirect kernels: hand the
+        //     MoE input and the residual to the host rather than falling back for the token.
+        // 4. The MoE: gate (slot 3) and input norm into `gate_out`, then the experts and the
+        //    fused reduce + `ffn_post_conv` + residual epilogue that writes `h_dev`.
+        let ffn_norm = self.dev_attn.get(layer)?.as_ref()?.ffn_norm.as_ptr();
+        let ffn_conv = self.dev_visits.get(visit)?.as_ref()?.ffn_conv.as_ptr();
+        let x_dev = if msg.is_some() {
+            let hidden_p = self.ffn_in_dev.as_ptr();
+            let message_p =
+                unsafe { (self.msg_dev.as_ptr() as *mut u8).add(3 * n_embd * 4) as *mut c_void };
+            let out_p = self.gate_out.as_ptr();
+            self.msg_gate_launch(layer, 3, hidden_p, message_p, out_p, n_embd, eps, 1)?;
+            out_p
+        } else {
+            let bytes = n_embd * 4;
+            self.gate_out
+                .copy_from_device_async(0, &self.ffn_in_dev, 0, bytes, &self.stream)
+                .ok()?;
+            self.gate_out.as_ptr()
+        };
+        {
+            let mut x_in = x_dev;
+            let mut w = ffn_norm;
+            let mut x_out = x_dev;
+            let mut n_tokens = 1u32;
+            let mut n_embd_u = n_embd as u32;
+            let mut eps_f = eps;
+            let mut args: [*mut c_void; 6] = [
+                &mut x_in as *mut *mut c_void as *mut c_void,
+                &mut w as *mut *mut c_void as *mut c_void,
+                &mut x_out as *mut *mut c_void as *mut c_void,
+                &mut n_tokens as *mut u32 as *mut c_void,
+                &mut n_embd_u as *mut u32 as *mut c_void,
+                &mut eps_f as *mut f32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.rmsnorm_f32,
+                        [1, 1, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+        let force_host = std::env::var_os("SCORIA_CHAIN_HOSTMOE").is_some();
+        if force_host || !self.moe_indirect_ready(layer) {
+            // The gate and the input norm already ran on the card; only the routing has to
+            // happen on the host, so one vector comes down and the experts stay on the GPU.
+            self.stream.synchronize().ok()?;
+            let mut moe_in = vec![0f32; n_embd];
+            let bytes = n_embd * 4;
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(moe_in.as_mut_ptr() as *mut u8, bytes) };
+            self.gate_out.copy_to_host(dst).ok()?;
+            return Some(ChainOutcome::HostRoute { moe_in });
+        }
+
+        let epilogue = MoeEpilogue {
+            residual: resid,
+            post_w: ffn_post_conv,
+            post_cache: ffn_conv,
+            out: self.h_dev.as_ptr(),
+            boundary: false,
+        };
+        self.run_moe_indirect_at(layer, &[], Some(x_dev), 1, n_embd, Some(epilogue))?;
+        Some(ChainOutcome::Done)
+    }
+
+    /// The MoE for a layer whose experts are stored in a codec the fused NVFP4 kernels do not
+    /// decode: one `linear_*` GEMV per routed expert (the host routed from the downloaded MoE
+    /// input), the softcapped SwiGLU, one `linear_*` per down projection, and the same fused
+    /// reduce + `ffn_post_conv` + residual epilogue that writes the next visit's `h`.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_linear_into(
+        &mut self,
+        layer: usize,
+        ids: &[u32],
+        weights: &[f32],
+        x_dev: *mut c_void,
+        residual: *mut c_void,
+        post_w: *mut c_void,
+        post_cache: *mut c_void,
+        out_dev: *mut c_void,
+        n_embd: usize,
+        ff: usize,
+    ) -> Option<()> {
+        let (
+            gu_ptr,
+            gu_slab,
+            gu_handle,
+            gu_rows,
+            gu_outer,
+            dn_ptr,
+            dn_slab,
+            dn_handle,
+            dn_rows,
+            dn_outer,
+            gate_cap,
+            up_cap,
+            n_experts,
+            top_k,
+        ) = {
+            let e = self.experts.get(layer)?.as_ref()?;
+            let gu = e.gate_up.as_ref()?;
+            let dn = e.down.as_ref()?;
+            let r = e.router.as_ref()?;
+            (
+                gu.buf.as_ptr(),
+                gu.slab,
+                gu.handle,
+                gu.rows,
+                gu.outer.clone(),
+                dn.buf.as_ptr(),
+                dn.slab,
+                dn.handle,
+                dn.rows,
+                dn.outer.clone(),
+                r.gate_cap,
+                r.up_cap,
+                r.n_experts,
+                r.top_k,
+            )
+        };
+        if ids.len() != top_k || weights.len() != top_k || gu_rows != 2 * ff || dn_rows != n_embd {
+            return None;
+        }
+        if ids
+            .iter()
+            .any(|&i| i as usize >= gu_outer.len() || i as usize >= dn_outer.len())
+        {
+            return None;
+        }
+        self.ensure_moe_scratch(1, n_experts, top_k, ff, n_embd)?;
+        let (act, swig, down, ids_buf, wts_buf, scale_buf) = {
+            let s = self.moe.as_ref()?;
+            (
+                s.act.as_ptr(),
+                s.swig.as_ptr(),
+                s.down.as_ptr(),
+                s.ids.as_ptr(),
+                s.wts.as_ptr(),
+                s.awt.as_ptr(),
+            )
+        };
+
+        // The ids go up for the reduce kernel's indexing; the per-slot down scale is the route
+        // weight times the expert's outer scale, and the gate/up scale is applied before the
+        // nonlinearity by the SwiGLU kernel.
+        let mut id_bytes = Vec::with_capacity(top_k * 4);
+        let mut w_bytes = Vec::with_capacity(top_k * 4);
+        let mut sc_bytes = Vec::with_capacity(top_k * 4);
+        for (slot, &id) in ids.iter().enumerate() {
+            let e = id as usize;
+            id_bytes.extend_from_slice(&id.to_le_bytes());
+            w_bytes.extend_from_slice(&(weights[slot] * dn_outer[e]).to_le_bytes());
+            sc_bytes.extend_from_slice(&gu_outer[e].to_le_bytes());
+        }
+        self.stage_upload(ids_buf, &id_bytes)?;
+        self.stage_upload(wts_buf, &w_bytes)?;
+        self.stage_upload(scale_buf, &sc_bytes)?;
+
+        let waves_per_wg = 256u32 / self.wave_size.max(1);
+        for (slot, &id) in ids.iter().enumerate() {
+            let e = id as usize;
+            let mut arg_w = unsafe { (gu_ptr as *mut u8).add(e * gu_slab) } as *mut c_void;
+            let mut arg_x = x_dev;
+            let mut arg_bias: *mut c_void = std::ptr::null_mut();
+            let mut arg_y = unsafe { (act as *mut u8).add(slot * 2 * ff * 4) as *mut c_void };
+            let mut one = 1u32;
+            let mut n = gu_rows as u32;
+            let mut k = n_embd as u32;
+            let mut args: [*mut c_void; 7] = [
+                &mut arg_w as *mut *mut c_void as *mut c_void,
+                &mut arg_x as *mut *mut c_void as *mut c_void,
+                &mut arg_bias as *mut *mut c_void as *mut c_void,
+                &mut arg_y as *mut *mut c_void as *mut c_void,
+                &mut one as *mut u32 as *mut c_void,
+                &mut n as *mut u32 as *mut c_void,
+                &mut k as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        gu_handle,
+                        [(gu_rows as u32).div_ceil(waves_per_wg), 1, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+        {
+            let mut gu = act;
+            let mut scale = scale_buf;
+            let mut out = swig;
+            let mut ff_u = ff as u32;
+            let mut n_slots = top_k as u32;
+            let mut gc = gate_cap;
+            let mut uc = up_cap;
+            let mut args: [*mut c_void; 7] = [
+                &mut gu as *mut *mut c_void as *mut c_void,
+                &mut scale as *mut *mut c_void as *mut c_void,
+                &mut out as *mut *mut c_void as *mut c_void,
+                &mut ff_u as *mut u32 as *mut c_void,
+                &mut n_slots as *mut u32 as *mut c_void,
+                &mut gc as *mut f32 as *mut c_void,
+                &mut uc as *mut f32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.swiglu_capped_f32,
+                        [(ff as u32).div_ceil(256), top_k as u32, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+        for (slot, &id) in ids.iter().enumerate() {
+            let e = id as usize;
+            let mut arg_w = unsafe { (dn_ptr as *mut u8).add(e * dn_slab) } as *mut c_void;
+            let mut arg_x = unsafe { (swig as *mut u8).add(slot * ff * 4) as *mut c_void };
+            let mut arg_bias: *mut c_void = std::ptr::null_mut();
+            let mut arg_y = unsafe { (down as *mut u8).add(slot * n_embd * 4) as *mut c_void };
+            let mut one = 1u32;
+            let mut n = dn_rows as u32;
+            let mut k = ff as u32;
+            let mut args: [*mut c_void; 7] = [
+                &mut arg_w as *mut *mut c_void as *mut c_void,
+                &mut arg_x as *mut *mut c_void as *mut c_void,
+                &mut arg_bias as *mut *mut c_void as *mut c_void,
+                &mut arg_y as *mut *mut c_void as *mut c_void,
+                &mut one as *mut u32 as *mut c_void,
+                &mut n as *mut u32 as *mut c_void,
+                &mut k as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        dn_handle,
+                        [(dn_rows as u32).div_ceil(waves_per_wg), 1, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+        {
+            let mut d = down;
+            let mut w = wts_buf;
+            let mut assign: *mut c_void = std::ptr::null_mut();
+            let mut res = residual;
+            let mut pw = post_w;
+            let mut pc = post_cache;
+            let mut o = out_dev;
+            let mut ne = n_embd as u32;
+            let mut tk = top_k as u32;
+            let mut m = 1u32;
+            let mut boundary = 0u32;
+            let mut args: [*mut c_void; 11] = [
+                &mut d as *mut *mut c_void as *mut c_void,
+                &mut w as *mut *mut c_void as *mut c_void,
+                &mut assign as *mut *mut c_void as *mut c_void,
+                &mut res as *mut *mut c_void as *mut c_void,
+                &mut pw as *mut *mut c_void as *mut c_void,
+                &mut pc as *mut *mut c_void as *mut c_void,
+                &mut o as *mut *mut c_void as *mut c_void,
+                &mut ne as *mut u32 as *mut c_void,
+                &mut tk as *mut u32 as *mut c_void,
+                &mut m as *mut u32 as *mut c_void,
+                &mut boundary as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.moe_reduce_postconv_f32,
+                        [(n_embd as u32).div_ceil(256), 1, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
         }
         Some(())
     }
@@ -1188,6 +1730,12 @@ impl Gpu {
             stream,
             layers: out,
             wave_size,
+            h_dev: DeviceBuf::alloc(max_in * 4).expect("VRAM hidden state"),
+            blocks_dev: DeviceBuf::alloc(8 * max_in * 4).expect("VRAM block snapshots"),
+            ffn_in_dev: DeviceBuf::alloc(max_in * 4).expect("VRAM MoE input"),
+            msg_dev: DeviceBuf::alloc(4 * max_in * 4).expect("VRAM message vectors"),
+            head_q_dev: DeviceBuf::alloc(max_in * 4).expect("VRAM head query"),
+            n_blocks: 0,
             stage: scoria_hip_rt::PinnedBuf::alloc(STAGE_BYTES * STAGE_SLOTS)
                 .expect("pinned upload ring"),
             stage_slot: 0,
@@ -1396,6 +1944,7 @@ impl Gpu {
 
     /// Upload every layer's attention tables and create the per-visit KV ring and
     /// convolution histories. Called once, from `enable_gpu`.
+    #[allow(clippy::too_many_arguments)]
     fn init_device_attention(
         &mut self,
         layers: &[Layer],
@@ -1403,6 +1952,8 @@ impl Gpu {
         pos_cap: usize,
         log_alpha: f32,
         log_floor: usize,
+        n_embd: usize,
+        head_query: &[f32],
     ) {
         fn upload(data: &[f32]) -> Option<DeviceBuf> {
             let bytes =
@@ -1448,6 +1999,24 @@ impl Gpu {
                     v_norm: (!lw.v_norm.is_empty())
                         .then(|| upload(&lw.v_norm))
                         .flatten(),
+                    // The attention residual query, always three rows: a layer with a single
+                    // query replicates it, so the q/k/v stream launch has one shape.
+                    attn_q: {
+                        let qn = lw.queries.max(1);
+                        if lw.attn_res_query.is_empty() {
+                            None
+                        } else {
+                            let mut flat = Vec::with_capacity(3 * n_embd);
+                            for i in 0..3usize {
+                                let src = (i % qn) * n_embd;
+                                flat.extend_from_slice(&lw.attn_res_query[src..src + n_embd]);
+                            }
+                            upload(&flat)
+                        }
+                    },
+                    ffn_q: upload(&lw.ffn_res_query),
+                    ffn_post_conv: upload(&lw.ffn_post_conv)?,
+                    boundary: lw.boundary,
                 })
             };
             let Some(t) = make() else { continue };
@@ -1465,6 +2034,12 @@ impl Gpu {
                 + t.post_conv.bytes();
             self.dev_attn[lw.idx] = Some(t);
         }
+        {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(head_query.as_ptr() as *const u8, head_query.len() * 4)
+            };
+            let _ = self.head_q_dev.copy_from_host(bytes);
+        }
         self.dev_visits = visits
             .iter()
             .map(|v| {
@@ -1480,12 +2055,19 @@ impl Gpu {
                 v_conv.zero_async(&self.stream).ok()?;
                 let mut post_conv = DeviceBuf::alloc(3 * n_embd * 4).ok()?;
                 post_conv.zero_async(&self.stream).ok()?;
-                bytes_added += kv.bytes() + k_conv.bytes() + v_conv.bytes() + post_conv.bytes();
+                let mut ffn_conv = DeviceBuf::alloc(3 * n_embd * 4).ok()?;
+                ffn_conv.zero_async(&self.stream).ok()?;
+                bytes_added += kv.bytes()
+                    + k_conv.bytes()
+                    + v_conv.bytes()
+                    + post_conv.bytes()
+                    + ffn_conv.bytes();
                 Some(DevVisit {
                     kv,
                     k_conv,
                     v_conv,
                     post_conv,
+                    ffn_conv,
                     capacity,
                 })
             })
@@ -1512,6 +2094,7 @@ impl Gpu {
             let _ = v.k_conv.zero_async(&self.stream);
             let _ = v.v_conv.zero_async(&self.stream);
             let _ = v.post_conv.zero_async(&self.stream);
+            let _ = v.ffn_conv.zero_async(&self.stream);
         }
         let _ = self.stream.synchronize();
     }
@@ -1547,6 +2130,7 @@ impl Gpu {
         n_embd: usize,
         eps: f32,
         msg: Option<&[Vec<f32>]>,
+        keep_on_card: bool,
     ) -> Option<Vec<f32>> {
         if !self.device_attn_ready(layer, visit, pos.saturating_sub(1)) {
             return None;
@@ -1595,8 +2179,9 @@ impl Gpu {
         ];
 
         let mut tau_local = ins.tau;
-        // 1. Inputs: qn, kn, vn contiguous.
-        {
+        // 1. Inputs: qn, kn, vn contiguous. Skipped when `block_attention` already wrote
+        // them into `streams_dev` on the card.
+        if !ins.streams_on_card {
             let mut flat = Vec::with_capacity(3 * n_embd);
             flat.extend_from_slice(&ins.qn);
             flat.extend_from_slice(&ins.kn);
@@ -1606,11 +2191,16 @@ impl Gpu {
             self.stage_upload(self.x.as_ptr(), bytes)?;
         }
 
-        // 1b. With `prenorm` the caller handed over the raw pre-gate streams: the message gates
-        // and the input norms run here, into `streams_dev`.
+        // 1b. The message gates (loop visits) and the input norms run here, into `streams_dev`.
         let mut x_base = self.x.as_ptr();
-        if ins.prenorm {
-            let msg = msg?;
+        // With `streams_on_card` the raw streams are the card's own `streams_dev`, and the
+        // gate writes back into the same slot, so hidden and out are the same pointer.
+        let hidden_base = if ins.streams_on_card {
+            self.streams_dev.as_ptr()
+        } else {
+            self.x.as_ptr()
+        };
+        if ins.prenorm || ins.streams_on_card {
             let (q_norm, k_norm, v_norm, input_norm, log_alpha, log_floor) = {
                 let t = self.dev_attn.get(layer)?.as_ref()?;
                 (
@@ -1622,23 +2212,27 @@ impl Gpu {
                     t.log_floor,
                 )
             };
-            let mut mflat = Vec::with_capacity(3 * n_embd);
-            for m in msg.iter().take(3) {
-                mflat.extend_from_slice(m);
-            }
-            let mb =
-                unsafe { std::slice::from_raw_parts(mflat.as_ptr() as *const u8, mflat.len() * 4) };
-            self.stage_upload(self.gate_in.as_ptr(), mb)?;
-            for slot in 0..3 {
-                let hidden_p =
-                    unsafe { (self.x.as_ptr() as *mut u8).add(slot * n_embd * 4) as *mut c_void };
-                let message_p = unsafe {
-                    (self.gate_in.as_ptr() as *mut u8).add(slot * n_embd * 4) as *mut c_void
+            if ins.prenorm {
+                let msg = msg?;
+                let mut mflat = Vec::with_capacity(3 * n_embd);
+                for m in msg.iter().take(3) {
+                    mflat.extend_from_slice(m);
+                }
+                let mb = unsafe {
+                    std::slice::from_raw_parts(mflat.as_ptr() as *const u8, mflat.len() * 4)
                 };
-                let out_p = unsafe {
-                    (self.streams_dev.as_ptr() as *mut u8).add(slot * n_embd * 4) as *mut c_void
-                };
-                self.msg_gate_launch(layer, slot, hidden_p, message_p, out_p, n_embd, eps, 1)?;
+                self.stage_upload(self.gate_in.as_ptr(), mb)?;
+                for slot in 0..3 {
+                    let hidden_p =
+                        unsafe { (hidden_base as *mut u8).add(slot * n_embd * 4) as *mut c_void };
+                    let message_p = unsafe {
+                        (self.gate_in.as_ptr() as *mut u8).add(slot * n_embd * 4) as *mut c_void
+                    };
+                    let out_p = unsafe {
+                        (self.streams_dev.as_ptr() as *mut u8).add(slot * n_embd * 4) as *mut c_void
+                    };
+                    self.msg_gate_launch(layer, slot, hidden_p, message_p, out_p, n_embd, eps, 1)?;
+                }
             }
             for slot in 0..3 {
                 let w = match (input_norm, slot) {
@@ -2137,6 +2731,9 @@ impl Gpu {
                     .ok()?;
             }
         }
+        if keep_on_card {
+            return Some(Vec::new());
+        }
         let t_dl = std::time::Instant::now();
         self.stream.synchronize().ok()?;
         let mut out = vec![0f32; n_embd];
@@ -2319,7 +2916,7 @@ impl Gpu {
                     .ok()?;
             }
         }
-        self.run_moe_indirect_at(layer, &[], Some(x_dev), 1, n_embd)
+        self.run_moe_indirect_at(layer, &[], Some(x_dev), 1, n_embd, None)
     }
 
     /// The whole MoE for `m` positions on the card: route, bucket the assignments by
@@ -2335,7 +2932,7 @@ impl Gpu {
         m: usize,
         n_embd: usize,
     ) -> Option<Vec<f32>> {
-        self.run_moe_indirect_at(layer, x_flat, None, m, n_embd)
+        self.run_moe_indirect_at(layer, x_flat, None, m, n_embd, None)
     }
 
     /// The same, reading its input from a device buffer instead of uploading it: the fused
@@ -2348,6 +2945,7 @@ impl Gpu {
         x_dev: Option<*mut c_void>,
         m: usize,
         n_embd: usize,
+        epilogue: Option<MoeEpilogue>,
     ) -> Option<Vec<f32>> {
         let (gu_ptr, dn_ptr, gu_outer, dn_outer, router, ff, gu_k) = {
             let e = self.experts.get(layer)?.as_ref()?;
@@ -2565,6 +3163,38 @@ impl Gpu {
                 &mut n_embd_u as *mut u32 as *mut c_void,
                 &mut top_k_u as *mut u32 as *mut c_void,
             ];
+            if let Some(ep) = epilogue {
+                let mut residual_p = ep.residual;
+                let mut post_w = ep.post_w;
+                let mut post_cache = ep.post_cache;
+                let mut ep_out = ep.out;
+                let mut boundary_u = u32::from(ep.boundary);
+                let mut args: [*mut c_void; 11] = [
+                    &mut down_p as *mut *mut c_void as *mut c_void,
+                    &mut wts_p as *mut *mut c_void as *mut c_void,
+                    &mut aof_r as *mut *mut c_void as *mut c_void,
+                    &mut residual_p as *mut *mut c_void as *mut c_void,
+                    &mut post_w as *mut *mut c_void as *mut c_void,
+                    &mut post_cache as *mut *mut c_void as *mut c_void,
+                    &mut ep_out as *mut *mut c_void as *mut c_void,
+                    &mut n_embd_u as *mut u32 as *mut c_void,
+                    &mut top_k_u as *mut u32 as *mut c_void,
+                    &mut m_u as *mut u32 as *mut c_void,
+                    &mut boundary_u as *mut u32 as *mut c_void,
+                ];
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.moe_reduce_postconv_f32,
+                        [(n_embd as u32).div_ceil(256), 1, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+                return Some(Vec::new());
+            }
             self.ctx
                 .infer_module
                 .launch_handle(
@@ -2617,6 +3247,7 @@ impl Gpu {
             awt: alloc(n_experts * emax * 4)?,
             aof: alloc(top_k * emax * 4)?,
             act: alloc(n_experts * emax * ff * 4)?,
+            swig: alloc(top_k * ff * 4)?,
             down: alloc(n_experts * emax * n_embd * 4)?,
             x: alloc(emax * n_embd * 4)?,
             out: alloc(emax * n_embd * 4)?,
@@ -2636,6 +3267,7 @@ impl Gpu {
                     + s.awt.bytes()
                     + s.aof.bytes()
                     + s.act.bytes()
+                    + s.swig.bytes()
                     + s.down.bytes()
                     + s.x.bytes()
                     + s.out.bytes()
@@ -2647,6 +3279,7 @@ impl Gpu {
             + scratch.awt.bytes()
             + scratch.aof.bytes()
             + scratch.act.bytes()
+            + scratch.swig.bytes()
             + scratch.down.bytes()
             + scratch.x.bytes()
             + scratch.out.bytes();
@@ -3223,6 +3856,9 @@ pub struct Profile {
     pub attn_heads: f64,
     pub traces: f64,
     pub visits: usize,
+    /// The token ran visit-by-visit on the card with no synchronisation between visits, so the
+    /// host-side stage timers above are all zero by construction.
+    pub device_chain: bool,
 }
 
 /// Attention diagnostics for one visit, head 0: the peak softmax weight, how far back it
@@ -3362,6 +3998,8 @@ impl Model {
             2048,
             self.params.log_scale_alpha,
             self.params.log_scale_floor,
+            self.cfg.n_embd,
+            &self.head.query,
         );
         let resident = gpu.resident;
         self.gpu = Some(gpu);
@@ -3611,7 +4249,7 @@ impl Model {
     ) -> Option<Vec<f32>> {
         let g = self.gpu.as_mut()?;
         let d0 = g.prof_dl;
-        let out = g.attn_finish_device(layer, visit, ins, pos, n_embd, eps, msg);
+        let out = g.attn_finish_device(layer, visit, ins, pos, n_embd, eps, msg, false);
         let g = self.gpu.as_mut()?;
         self.profile.attn_heads += g.prof_dl - d0;
         out
@@ -3673,7 +4311,237 @@ impl Model {
     }
 
     /// One token position through all visits, returning the normalised head input.
+    /// Whether this token can run the whole visit sequence on the card: every layer it will
+    /// visit has its device tables and learned queries, every visit has its ring, and the
+    /// position still fits the full-history rings.
+    fn device_token_ready(&self) -> bool {
+        if self.kv_window_override.is_some() {
+            return false;
+        }
+        let Some(g) = self.gpu.as_ref() else {
+            return false;
+        };
+        if g.dev_visits.len() != self.visits.len() {
+            return false;
+        }
+        let kv_pos = self.pos;
+        for (i, v) in self.visits.iter().enumerate() {
+            let Some(t) = g.dev_attn.get(v.layer).and_then(|t| t.as_ref()) else {
+                return false;
+            };
+            if t.ffn_q.is_none() || (t.attn_q.is_none() && v.layer != 0) {
+                return false;
+            }
+            if g.dev_visits[i].is_none() {
+                return false;
+            }
+            if !t.sliding && kv_pos >= 2048 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Upload `h` and the block snapshots to the card, replacing whatever was there.
+    fn gpu_upload_state(&mut self, h: &[f32], blocks: &[Vec<f32>]) -> Option<()> {
+        let n_embd = self.cfg.n_embd;
+        let g = self.gpu.as_mut()?;
+        let dst = g.h_dev.as_ptr();
+        let bytes = unsafe { std::slice::from_raw_parts(h.as_ptr() as *const u8, n_embd * 4) };
+        g.stage_upload(dst, bytes)?;
+        let mut flat = Vec::with_capacity(blocks.len() * n_embd);
+        for b in blocks {
+            flat.extend_from_slice(b);
+        }
+        if !flat.is_empty() {
+            let dst = g.blocks_dev.as_ptr();
+            let bytes =
+                unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4) };
+            g.stage_upload(dst, bytes)?;
+        }
+        g.n_blocks = blocks.len();
+        Some(())
+    }
+
+    /// Synchronise once and bring the hidden state and every block snapshot back. This is the
+    /// only place a device token round-trips the host, apart from the logits.
+    fn gpu_download_state(&mut self) -> Option<Vec<f32>> {
+        let n_embd = self.cfg.n_embd;
+        let g = self.gpu.as_mut()?;
+        g.stream.synchronize().ok()?;
+        let mut h = vec![0f32; n_embd];
+        let dst = unsafe { std::slice::from_raw_parts_mut(h.as_mut_ptr() as *mut u8, n_embd * 4) };
+        g.h_dev.copy_to_host(dst).ok()?;
+        let nb = g.n_blocks;
+        let mut blocks = vec![0f32; nb * n_embd];
+        if nb > 0 {
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(blocks.as_mut_ptr() as *mut u8, nb * n_embd * 4)
+            };
+            g.blocks_dev.copy_to_host(dst).ok()?;
+        }
+        self.block_states = blocks.chunks(n_embd).map(|c| c.to_vec()).collect();
+        Some(h)
+    }
+
+    /// One visit on the card, with the host bridge for the layers whose experts the indirect
+    /// kernels cannot decode.
+    fn device_visit(&mut self, layer: usize, visit: usize, msg: Option<&[Vec<f32>]>) -> Option<()> {
+        let n_embd = self.cfg.n_embd;
+        let eps = self.cfg.rms_eps;
+        let pos = self.pos;
+        self.profile.visits += 1;
+        let outcome = {
+            let g = self.gpu.as_mut()?;
+            g.visit_chain(layer, visit, pos, n_embd, eps, msg)?
+        };
+        match outcome {
+            ChainOutcome::Done => Some(()),
+            ChainOutcome::HostRoute { moe_in } => {
+                // Non-NVFP4 experts: the host routes (128 x 2304) and the per-expert GEMVs,
+                // the SwiGLU and the epilogue all stay on the card.
+                let route = self.moes[layer].route_pure(&moe_in);
+                let ids: Vec<u32> = route.indices.iter().map(|&i| i as u32).collect();
+                let weights: Vec<f32> = route.weights.clone();
+                let ff = self.moes[layer].ff();
+                let (post_w, post_cache, h_ptr, x_ptr, resid_ptr) = {
+                    let g = self.gpu.as_mut()?;
+                    let t = g.dev_attn.get(layer)?.as_ref()?;
+                    let dv = g.dev_visits.get(visit)?.as_ref()?;
+                    (
+                        t.ffn_post_conv.as_ptr(),
+                        dv.ffn_conv.as_ptr(),
+                        g.h_dev.as_ptr(),
+                        g.gate_out.as_ptr(),
+                        g.out_buf.as_ptr(),
+                    )
+                };
+                let g = self.gpu.as_mut()?;
+                g.moe_linear_into(
+                    layer, &ids, &weights, x_ptr, resid_ptr, post_w, post_cache, h_ptr, n_embd, ff,
+                )
+            }
+        }
+    }
+
+    /// The head, from the card's final hidden state and block snapshots.
+    fn device_head(&mut self) -> Option<Vec<f32>> {
+        let h = self.gpu_download_state()?;
+        let eps = self.cfg.rms_eps;
+        let mut normed =
+            block_attention(&self.head.query, 1, &self.block_states, &h, eps).remove(0);
+        rmsnorm(&mut normed, &self.head.norm, self.head.eps);
+        Some(normed)
+    }
+
+    /// The whole token visit-by-visit on the card. `None` means the device chain is not
+    /// available (no GPU, a configured KV window, or a table that did not fit), in which case
+    /// the caller keeps the verified host path.
+    fn forward_normed_device(&mut self, token: u32) -> Option<Vec<f32>> {
+        if !self.device_token_ready() {
+            return None;
+        }
+        self.pos += 1;
+        let h = self.embed(token);
+        self.block_states.clear();
+        self.traces.clear();
+        self.profile = Profile::default();
+        self.profile.device_chain = true;
+        self.gpu_upload_state(&h, &[])?;
+
+        let looped = matches!(
+            (self.cfg.loop_count, self.cfg.loop_start, self.cfg.loop_end),
+            (Some(p), Some(s), Some(e)) if p > 1 && e > s
+        );
+        let (passes, start, end) = if looped {
+            (
+                self.cfg.loop_count.unwrap(),
+                self.cfg.loop_start.unwrap(),
+                self.cfg.loop_end.unwrap(),
+            )
+        } else {
+            (1, 0, self.cfg.n_layers)
+        };
+        let budget = self.max_visits;
+        let visit_of = |layer: usize, pass: usize| -> usize {
+            if layer < start {
+                layer
+            } else if layer < end {
+                start + pass * (end - start) + (layer - start)
+            } else {
+                start + passes * (end - start) + (layer - end)
+            }
+        };
+        let mut done = 0usize;
+
+        for layer in 0..start {
+            if done >= budget {
+                return self.device_finish();
+            }
+            self.device_visit(layer, visit_of(layer, 0), None)?;
+            done += 1;
+        }
+        // The pass state the loop restarts from, and the context the messages read.
+        let mut h = self.gpu_download_state()?;
+        let pre_hidden = h.clone();
+        let pre_blocks = self.block_states.clone();
+        let num_pre = pre_blocks.len();
+
+        for layer in start..end {
+            if done >= budget {
+                return self.device_finish();
+            }
+            self.device_visit(layer, visit_of(layer, 0), None)?;
+            done += 1;
+        }
+        for pass in 1..passes {
+            // The previous pass's last hidden state plus every snapshot from `num_pre + 1` on.
+            h = self.gpu_download_state()?;
+            let prev_hidden = h.clone();
+            let len = self.block_states.len();
+            let prev_blocks: Vec<Vec<f32>> = self
+                .block_states
+                .iter()
+                .skip((num_pre + 1).min(len))
+                .cloned()
+                .collect();
+            self.gpu_upload_state(&pre_hidden, &pre_blocks)?;
+            for layer in start..end {
+                if done >= budget {
+                    return self.device_finish();
+                }
+                let i = layer - start;
+                let msg = self.messages(layer, &prev_blocks, &prev_hidden, i);
+                self.device_visit(layer, visit_of(layer, pass), Some(&msg))?;
+                done += 1;
+            }
+        }
+        for layer in end..self.cfg.n_layers {
+            if done >= budget {
+                return self.device_finish();
+            }
+            self.device_visit(layer, visit_of(layer, 0), None)?;
+            done += 1;
+        }
+
+        self.device_finish()
+    }
+
+    /// The head plus the report, for both the full token and a `--max-visits` truncation.
+    fn device_finish(&mut self) -> Option<Vec<f32>> {
+        let normed = self.device_head()?;
+        self.last_report = Some(StepReport {
+            hidden_norm: norm(&normed),
+            block_snapshots: self.block_states.len(),
+            ..Default::default()
+        });
+        Some(normed)
+    }
+
     fn forward_normed(&mut self, token: u32) -> Vec<f32> {
+        if let Some(normed) = self.forward_normed_device(token) {
+            return normed;
+        }
         self.pos += 1;
         let mut h = self.embed(token);
         self.block_states.clear();
@@ -3841,6 +4709,7 @@ impl Model {
                 vn: streams[2].clone(),
                 tau: 0.0,
                 prenorm: true,
+                streams_on_card: false,
             };
         }
         let t_gate = std::time::Instant::now();
@@ -4018,6 +4887,7 @@ impl Model {
             vn,
             tau,
             prenorm: false,
+            streams_on_card: false,
         }
     }
 
@@ -4423,6 +5293,7 @@ impl Model {
                         vn: mk(p + 2),
                         tau: 1.0,
                         prenorm: false,
+                        streams_on_card: false,
                     }
                 })
                 .collect();

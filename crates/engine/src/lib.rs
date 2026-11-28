@@ -84,6 +84,7 @@ define_infer_kernels! {
         inkling2_moe_bucket_u32 => infer_names::INKLING2_MOE_BUCKET_U32,
         inkling2_moe_reduce_f32 => infer_names::INKLING2_MOE_REDUCE_F32,
         prep_f32 => infer_names::INKLING2_PREP_F32,
+        swiglu_capped_f32 => infer_names::INKLING2_SWIGLU_CAPPED_F32,
         conv4_kv_f32 => infer_names::INKLING2_CONV4_KV_F32,
         kv_finalize_f32 => infer_names::INKLING2_KV_FINALIZE_F32,
         inkling2_msg_gate_f32 => infer_names::INKLING2_MSG_GATE_F32,

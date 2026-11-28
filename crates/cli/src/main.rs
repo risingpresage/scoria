@@ -1123,7 +1123,12 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     );
     let p = model.profile;
     let per_token = tokens.len() as f64;
-    if p.visits > 0 {
+    if p.device_chain {
+        println!(
+            "  last token: {} visits, all on the card (no per-visit synchronisation)",
+            p.visits
+        );
+    } else if p.visits > 0 {
         println!(
             "  last token: attention {:.2}s (gpu {:.2}s) moe {:.2}s (gpu experts {:.2}s) over {} visits (moe {:.0}%)\n  of attention: inputs {:.3}s (block {:.3}s, gates {:.3}s), rel bias {:.3}s, heads {:.3}s, traces {:.3}s, rest {:.3}s",
             p.attention,
@@ -1144,8 +1149,8 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "  gates: {} on device, {} on host",
             p.gate_calls_dev, p.gate_calls_host
         );
-        let _ = per_token;
     }
+    let _ = per_token;
 
     if perp.is_some() && logits_last_only {
         // Scoring needs every position's logits; the flag exists to skip exactly those.

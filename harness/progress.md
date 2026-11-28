@@ -1068,3 +1068,46 @@ direction: keep `h`, the block snapshots and the four `msg` vectors in VRAM, com
 feed the MoE from `ffn_in_dev`, and let `inkling2_moe_reduce_postconv_f32` (already written, 25
 VGRPs, 0 spills) write the next visit's `h`. Then the only synchronisation left in a token is the
 logits download, and the queue never breaks.
+
+## 2026-11-28 — the token loop runs visit-by-visit on the card: decode 24.4 → 32.3 tok/s
+
+The whole token now runs on the card with **no synchronisation between visits**. `h`, the block
+snapshots, the MoE input and the fused epilogue's output are all VRAM (`h_dev`, `blocks_dev`,
+`ffn_in_dev`, `h_dev` again), and the three block-attention calls (`attn_res_query`,
+`ffn_res_query`, `head.query`) use `inkling2_block_attn_f32`. A visit is:
+
+| stage | where |
+|---|---|
+| q/k/v streams from `attn_res_query` | `inkling2_block_attn_f32`, card |
+| message gates + input norms | card (`inkling2_msg_gate_z/_apply`, `rmsnorm_f32`) |
+| six projections, prepare chain, bias, attention, `W_o`, post-conv | card (existing) |
+| block boundary, residual add, `ffn_res_query` | card (`add_inplace_f32`, block attn) |
+| MoE + fused reduce + `ffn_post_conv` + residual → `h_dev` | card (`inkling2_moe_reduce_postconv_f32`) |
+
+The host only syncs at loop-pass boundaries (for `messages()`), before the head, and for the
+logits: **4 round trips per token instead of 50**.
+
+**The eight non-NVFP4 expert layers** (IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_NL/Q3_K) cannot use the
+fused indirect kernels, so the host routes from one downloaded vector and the per-expert
+`linear_*` GEMVs plus the new `inkling2_swiglu_capped_f32` run on the card, ending in the same
+epilogue. Measured: all-visits-routed-on-the-host 20.9 tok/s, chain with the NVFP4 layers fused
+26.6, chain with the per-expert `linear_*` path for the rest **32.3**.
+
+**Verified.** `--max-visits` 1/6/18/48 against `--no-gpu`: 4.5e-05 / 4.3e-05 / 4.3e-05 / 4.0e-05,
+argmax agrees, greedy `" Paris."`, deterministic. `./scripts/check.sh` ALL PASSED, with a new
+CPU-oracle test for `inkling2_swiglu_capped_f32` (scale-before-cap, per-slot fan-out, the
+`softcap(g)*sigmoid(g)` distinction from `softcap(g)*sigmoid(softcap(g))`).
+
+**Quiet 3x3:** decode **32.32 tok/s** (0.031 s/token), prefill(c=32) 54.04, ppl 33.174 on the
+58-token text (unchanged, delta 0.049 against the host, which the stashed tree reproduces).
+
+**The ratio criterion is now the other way round.** Decode improved 1.87x this session while
+prefill stayed at 54, so prefill/decode is 1.67x, not 2x. The chunk path still synchronises per
+visit; the same three changes (pinned async uploads, the two-phase gate, and the per-expert
+`linear_*` path) apply to it.
+
+**What is left.** Decode is 3.53 GB / 31 ms = 114 GB/s of 561 (20%). The remaining per-visit
+stalls are the routing round trip for the eight non-NVFP4 layers (one sync each), and the
+launch-count-bound cold rate of the small GEMVs. Both point at the same fix: an indirect expert
+GEMV that reads the routed ids on the device (one templated kernel over the six codecs), which
+removes the last 16--30 syncs and lets the whole token queue continuously.

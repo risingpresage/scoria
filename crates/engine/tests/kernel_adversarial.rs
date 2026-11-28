@@ -5003,3 +5003,66 @@ fn adversarial_inkling2_device_prepare_kernels_match_the_host_arithmetic() {
         }
     }
 }
+
+/// `inkling2_swiglu_capped_f32` against `inkling2_moe::swiglu_softcapped`: the per-slot scale
+/// multiplies both halves *before* the caps, `grid.y` selects the slot, and out-of-range lanes
+/// and slots must write nothing.
+#[test]
+fn adversarial_inkling2_swiglu_capped_matches_the_host_activation() {
+    let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
+    let stream = HipStream::new().expect("HipStream::new");
+
+    for &(ff, n_slots) in &[(1usize, 1usize), (7, 3), (1152, 8)] {
+        let gate_cap = 30.0f32;
+        let up_cap = 4.0f32;
+        let gu: Vec<f32> = (0..n_slots * 2 * ff)
+            .map(|i| (((i * 37 + 11) % 61) as f32 - 30.0) * 0.31)
+            .collect();
+        let scale: Vec<f32> = (0..n_slots).map(|s| 0.5 + (s % 3) as f32 * 0.4).collect();
+        let sentinel = -9.5f32;
+        let mut out0 = vec![sentinel; n_slots * ff];
+
+        let mut gu_buf = DeviceBuf::alloc(gu.len() * 4).unwrap();
+        let mut sc_buf = DeviceBuf::alloc(scale.len() * 4).unwrap();
+        let mut out_buf = DeviceBuf::alloc(out0.len() * 4).unwrap();
+        gu_buf.copy_from_host(to_bytes(&gu)).unwrap();
+        sc_buf.copy_from_host(to_bytes(&scale)).unwrap();
+        out_buf.copy_from_host(to_bytes(&out0)).unwrap();
+
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.swiglu_capped_f32,
+            [(ff as u32).div_ceil(256), n_slots as u32, 1],
+            [256, 1, 1],
+            vec![
+                ArgVal::Ptr(gu_buf.as_ptr()),
+                ArgVal::Ptr(sc_buf.as_ptr()),
+                ArgVal::Ptr(out_buf.as_ptr()),
+                ArgVal::U32(ff as u32),
+                ArgVal::U32(n_slots as u32),
+                ArgVal::F32(gate_cap),
+                ArgVal::F32(up_cap),
+            ],
+        );
+        stream.synchronize().unwrap();
+        out_buf.copy_to_host(to_bytes_mut(&mut out0)).unwrap();
+
+        for s in 0..n_slots {
+            for i in 0..ff {
+                let g = gu[s * 2 * ff + i] * scale[s];
+                let u = gu[s * 2 * ff + ff + i] * scale[s];
+                // softcap(g) * sigmoid(g) * softcap(u): the sigmoid takes the *raw* gate,
+                // exactly `inkling2_moe::swiglu_softcapped`.
+                let sg = gate_cap * (g / gate_cap).tanh();
+                let su = up_cap * (u / up_cap).tanh();
+                let want = sg * (1.0 / (1.0 + (-g).exp())) * su;
+                let got = out0[s * ff + i];
+                assert!(
+                    (want - got).abs() <= 2e-5 * want.abs().max(1.0),
+                    "swiglu (ff={ff}, slots={n_slots}) at [{s},{i}]: {want} vs {got}"
+                );
+            }
+        }
+    }
+}
