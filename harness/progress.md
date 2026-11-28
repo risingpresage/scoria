@@ -876,3 +876,33 @@ Next probe, precisely: dump the six projection outputs for layer 6 pass 1 on bot
 "q/k/v right, attention wrong". The magnitude of the difference (device ~24x host on head 0 but
 not a constant ratio) argues against a pure scale like `tau`, and the `x_off` slot mapping for
 the three projections that share the q stream is the first thing to check.
+
+## 2026-11-28 — prenorm, fourth attempt: one real bug fixed, a second localised to the first full layer
+The 1.76 at `--max-visits 19` had a concrete cause: `rel_prep` (the relative-state scale/clip)
+was reading `ins.tau`, which the prenorm caller deliberately leaves at **0** because the device
+half computes it — so the relative state was scaled to nothing and the bias was zeroed. That is
+exactly why the attention output differed on *every* head. Using the locally computed `tau` fixed
+it: 19 visits went from 1.761 to **4.1e-05**.
+
+That exposed a second, independent divergence, and the depth sweep localises it precisely:
+
+| max-visits | last visit | max abs dlogit |
+|---|---|---|
+| 6 | layer 5 (no gates) | 7.6e-06 |
+| 18 | layer 17, pass 0 | 5.7e-06 |
+| 19 | layer 6, pass 1 (sliding, prenorm) | **4.1e-05** |
+| 23 | layer 10, pass 1 (sliding, prenorm) | **3.2e-05** |
+| 24 | layer 11, pass 1 (**full**, prenorm) | **3.8e-01** |
+| 30 | layer 6, pass 2 (sliding, prenorm) | 4.1e-05 |
+| 48 | full stack | 1.74 |
+
+So the failing case is the **first prenorm visit on a full-attention layer** — the combination of
+three separate input norms (`q_norm`/`k_norm`/`v_norm` instead of the shared `input_norm`), the
+dynamic 4-tap convolution, and `queries = 3`. Every sliding prenorm visit is exact, and the same
+layer at pass 0 (host path) is exact, which rules out the gates, the norms' arithmetic
+(verified 1e-5) and the loop-pass machinery.
+
+Reverted again: decode 0.062 s/token, max|dlogit| 3.3e-05 at 48 visits, `check.sh` green. The
+next probe is now a single narrow one — the six projection outputs and the post-conv K/V for
+**layer 11, pass 1** — because the depth sweep has already told us which visit and which feature
+(full layer ⇒ separate norms + dynamic conv) to look at.
