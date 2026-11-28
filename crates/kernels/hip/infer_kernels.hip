@@ -5004,15 +5004,21 @@ extern "C" __global__ void inkling2_msg_gate_f32(const float* __restrict__ down,
     float inv_h = rsqrtf(s_h[0] / (float)n_embd + eps);
     float inv_m = rsqrtf(s_m[0] / (float)n_embd + eps);
 
-    // z = down . [norm(hidden); norm(message)], one thread per latent.
-    for (unsigned r = tid; r < rank; r += nthr) {
+    // z = down . [norm(hidden); norm(message)]. One warp per latent with a wave reduction:
+    // with one thread per latent, a single block ran `rank` serial 2*n_embd dot products on
+    // `rank` lanes, which is a latency-bound 0.1 ms per gate and dominated a device visit.
+    unsigned n_warps = nthr / 32u;
+    unsigned warp = tid / 32u;
+    unsigned lane = tid & 31u;
+    for (unsigned r = warp; r < rank; r += n_warps) {
         const float* row = down + (size_t)r * 2u * n_embd;
         float acc = 0.0f;
-        for (unsigned i = 0; i < n_embd; ++i) {
+        for (unsigned i = lane; i < n_embd; i += 32u) {
             acc += row[i] * (hidden[i] * inv_h);
             acc += row[n_embd + i] * (message[i] * inv_m);
         }
-        s_z[r] = acc;
+        acc = scoria_wave_sum(acc);
+        if (lane == 0u) s_z[r] = acc;
     }
     __syncthreads();
 
@@ -5027,6 +5033,100 @@ extern "C" __global__ void inkling2_msg_gate_f32(const float* __restrict__ down,
         }
         out[i] = (1.0f - tanhf(fz)) * hidden[i] + tanhf(gz) * message[i];
     }
+}
+
+// The message gate split in two so its 1.2 MB `down` matrix is read by `rank` CUs instead of
+// one. Fused, the latent projection ran as `rank` serial 2*n_embd dots on the lanes of a
+// single workgroup; `rank = 64` made that ~75 us per gate, 225 us per visit.
+//
+// Phase 1: the two RMS norms and `z = down . [norm(hidden); norm(message)]`, one block per
+// latent (and per position for a chunk). The norms are recomputed per block on purpose: it
+// costs one extra 18 KiB read per block and removes a launch and a device scratch.
+extern "C" __global__ void inkling2_msg_gate_z_f32(const float* __restrict__ down,
+                                                   const float* __restrict__ hidden,
+                                                   const float* __restrict__ message,
+                                                   float* __restrict__ z,
+                                                   unsigned n_embd,
+                                                   unsigned rank,
+                                                   float eps,
+                                                   unsigned m) {
+    unsigned p = blockIdx.y;
+    if (p >= m) return;
+    unsigned r = blockIdx.x;
+    if (r >= rank) return;
+    hidden += (size_t)p * n_embd;
+    message += (size_t)p * n_embd;
+    z += (size_t)p * rank;
+
+    __shared__ float s_h[128];
+    __shared__ float s_m[128];
+    __shared__ float s_a[128];
+    unsigned tid = threadIdx.x;
+    unsigned nthr = blockDim.x;
+
+    float ss_h = 0.0f;
+    float ss_m = 0.0f;
+    for (unsigned i = tid; i < n_embd; i += nthr) {
+        float v = hidden[i];
+        float w = message[i];
+        ss_h += v * v;
+        ss_m += w * w;
+    }
+    s_h[tid] = ss_h;
+    s_m[tid] = ss_m;
+    __syncthreads();
+    for (unsigned stride = nthr >> 1; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            s_h[tid] += s_h[tid + stride];
+            s_m[tid] += s_m[tid + stride];
+        }
+        __syncthreads();
+    }
+    float inv_h = rsqrtf(s_h[0] / (float)n_embd + eps);
+    float inv_m = rsqrtf(s_m[0] / (float)n_embd + eps);
+
+    const float* row = down + (size_t)r * 2u * n_embd;
+    float acc = 0.0f;
+    for (unsigned i = tid; i < n_embd; i += nthr) {
+        acc += row[i] * (hidden[i] * inv_h);
+        acc += row[n_embd + i] * (message[i] * inv_m);
+    }
+    s_a[tid] = acc;
+    __syncthreads();
+    for (unsigned stride = nthr >> 1; stride > 0u; stride >>= 1) {
+        if (tid < stride) s_a[tid] += s_a[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0u) z[r] = s_a[0];
+}
+
+// Phase 2: `out = (1 - tanh(forget . z)) * hidden + tanh(gain . z) * message`.
+extern "C" __global__ void inkling2_msg_gate_apply_f32(const float* __restrict__ forget,
+                                                       const float* __restrict__ gain,
+                                                       const float* __restrict__ z,
+                                                       const float* __restrict__ hidden,
+                                                       const float* __restrict__ message,
+                                                       float* __restrict__ out,
+                                                       unsigned n_embd,
+                                                       unsigned rank,
+                                                       unsigned m) {
+    unsigned p = blockIdx.y;
+    if (p >= m) return;
+    hidden += (size_t)p * n_embd;
+    message += (size_t)p * n_embd;
+    out += (size_t)p * n_embd;
+    z += (size_t)p * rank;
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_embd) return;
+    const float* fr = forget + (size_t)i * rank;
+    const float* gr = gain + (size_t)i * rank;
+    float fz = 0.0f;
+    float gz = 0.0f;
+    for (unsigned r = 0; r < rank; ++r) {
+        fz += fr[r] * z[r];
+        gz += gr[r] * z[r];
+    }
+    out[i] = (1.0f - tanhf(fz)) * hidden[i] + tanhf(gz) * message[i];
 }
 
 // ---------------------------------------------------------------------------------------

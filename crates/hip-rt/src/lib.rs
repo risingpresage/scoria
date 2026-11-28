@@ -254,6 +254,36 @@ impl DeviceBuf {
         )
     }
 
+    /// Queues an H2D copy from pinned (or any host) memory on `stream` without touching the
+    /// legacy default stream. `DeviceBuf::copy_from_host` uses `hipMemcpy`, which on the
+    /// default stream synchronises with every other stream: inside a decode loop that drains
+    /// the queue on every small upload and serialises the GPU against the host.
+    ///
+    /// # Safety
+    /// `src` must stay valid and unmodified until the copy has executed, which on a stream
+    /// means until a later synchronisation of that stream.
+    pub unsafe fn h2d_async(
+        dst: *mut c_void,
+        src: *const u8,
+        bytes: usize,
+        stream: &HipStream,
+    ) -> HipResult<()> {
+        let hip = get_api("hipMemcpyAsync H2D")?;
+        check(
+            hip,
+            unsafe {
+                (hip.hipMemcpyAsync)(
+                    dst,
+                    src as *const c_void,
+                    bytes,
+                    HIP_MEMCPY_HOST_TO_DEVICE,
+                    stream.raw(),
+                )
+            },
+            "hipMemcpyAsync H2D",
+        )
+    }
+
     pub fn zero_async(&mut self, stream: &HipStream) -> HipResult<()> {
         if self.bytes == 0 {
             return Ok(());

@@ -4512,3 +4512,132 @@ fn adversarial_inkling2_attn_split_merge() {
         }
     }
 }
+
+/// The two-phase message gate against the scalar definition it replaces: the latent
+/// projection `z = down . [rmsnorm(hidden); rmsnorm(message)]` and the elementwise
+/// `out = (1 - tanh(forget . z)) * hidden + tanh(gain . z) * message`.
+///
+/// The shapes attack the boundaries the launcher can produce: `rank = 1` (one block computes
+/// the whole projection), `n_embd` smaller than a block (every lane past `n_embd` must not
+/// write), `n_embd` not a multiple of 256 (the apply grid's ragged last block), several
+/// positions (`m > 1`), and a zero message, which makes its inv norm `1/sqrt(eps)`.
+#[test]
+fn adversarial_inkling2_msg_gate_two_phase_matches_the_scalar_definition() {
+    let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
+    let stream = HipStream::new().expect("HipStream::new");
+
+    for &(n_embd, rank, m) in &[
+        (24usize, 4usize, 1usize),
+        (24, 4, 3),
+        (64, 1, 2),
+        (257, 7, 1),
+        (1, 1, 1),
+        (300, 64, 2),
+    ] {
+        let eps = 1e-6f32;
+        let total = m * n_embd;
+        let hidden: Vec<f32> = (0..total)
+            .map(|i| (((i * 37 + 11) % 41) as f32 - 20.0) * 0.13)
+            .collect();
+        let mut message: Vec<f32> = (0..total)
+            .map(|i| (((i * 17 + 3) % 31) as f32 - 15.0) * 0.07)
+            .collect();
+        if m == 3 {
+            // A zero message exercises `rsqrt(0 + eps)` and the `tanh(gz) * 0 = 0` arm.
+            for v in message.iter_mut().take(n_embd) {
+                *v = 0.0;
+            }
+        }
+        let down: Vec<f32> = (0..rank * 2 * n_embd)
+            .map(|i| (((i * 29 + 7) % 53) as f32 - 26.0) * 0.011)
+            .collect();
+        let forget: Vec<f32> = (0..n_embd * rank)
+            .map(|i| (((i * 13 + 5) % 47) as f32 - 23.0) * 0.017)
+            .collect();
+        let gain: Vec<f32> = (0..n_embd * rank)
+            .map(|i| (((i * 19 + 9) % 43) as f32 - 21.0) * 0.013)
+            .collect();
+
+        let mut down_buf = DeviceBuf::alloc(down.len() * 4).unwrap();
+        let mut hidden_buf = DeviceBuf::alloc(total * 4).unwrap();
+        let mut message_buf = DeviceBuf::alloc(total * 4).unwrap();
+        let mut forget_buf = DeviceBuf::alloc(forget.len() * 4).unwrap();
+        let mut gain_buf = DeviceBuf::alloc(gain.len() * 4).unwrap();
+        let z_buf = DeviceBuf::alloc(m * rank.max(1) * 4).unwrap();
+        let mut out_buf = DeviceBuf::alloc(total * 4).unwrap();
+        down_buf.copy_from_host(to_bytes(&down)).unwrap();
+        hidden_buf.copy_from_host(to_bytes(&hidden)).unwrap();
+        message_buf.copy_from_host(to_bytes(&message)).unwrap();
+        forget_buf.copy_from_host(to_bytes(&forget)).unwrap();
+        gain_buf.copy_from_host(to_bytes(&gain)).unwrap();
+        out_buf
+            .copy_from_host(to_bytes(&vec![0f32; total]))
+            .unwrap();
+
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.msg_gate_z_f32,
+            [rank as u32, m as u32, 1],
+            [128, 1, 1],
+            vec![
+                ArgVal::Ptr(down_buf.as_ptr()),
+                ArgVal::Ptr(hidden_buf.as_ptr()),
+                ArgVal::Ptr(message_buf.as_ptr()),
+                ArgVal::Ptr(z_buf.as_ptr()),
+                ArgVal::U32(n_embd as u32),
+                ArgVal::U32(rank as u32),
+                ArgVal::F32(eps),
+                ArgVal::U32(m as u32),
+            ],
+        );
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.msg_gate_apply_f32,
+            [(n_embd as u32).div_ceil(256), m as u32, 1],
+            [256, 1, 1],
+            vec![
+                ArgVal::Ptr(forget_buf.as_ptr()),
+                ArgVal::Ptr(gain_buf.as_ptr()),
+                ArgVal::Ptr(z_buf.as_ptr()),
+                ArgVal::Ptr(hidden_buf.as_ptr()),
+                ArgVal::Ptr(message_buf.as_ptr()),
+                ArgVal::Ptr(out_buf.as_ptr()),
+                ArgVal::U32(n_embd as u32),
+                ArgVal::U32(rank as u32),
+                ArgVal::U32(m as u32),
+            ],
+        );
+        stream.synchronize().unwrap();
+
+        let mut got = vec![0f32; total];
+        out_buf.copy_to_host(to_bytes_mut(&mut got)).unwrap();
+
+        for p in 0..m {
+            let h = &hidden[p * n_embd..(p + 1) * n_embd];
+            let mm = &message[p * n_embd..(p + 1) * n_embd];
+            let inv_h = 1.0 / ((h.iter().map(|v| v * v).sum::<f32>() / n_embd as f32) + eps).sqrt();
+            let inv_m =
+                1.0 / ((mm.iter().map(|v| v * v).sum::<f32>() / n_embd as f32) + eps).sqrt();
+            let z: Vec<f32> = (0..rank)
+                .map(|r| {
+                    let row = &down[r * 2 * n_embd..(r + 1) * 2 * n_embd];
+                    let a: f32 = (0..n_embd).map(|i| row[i] * (h[i] * inv_h)).sum();
+                    let b: f32 = (0..n_embd).map(|i| row[n_embd + i] * (mm[i] * inv_m)).sum();
+                    a + b
+                })
+                .collect();
+            for i in 0..n_embd {
+                let fz: f32 = (0..rank).map(|r| forget[i * rank + r] * z[r]).sum();
+                let gz: f32 = (0..rank).map(|r| gain[i * rank + r] * z[r]).sum();
+                let want = (1.0 - fz.tanh()) * h[i] + gz.tanh() * mm[i];
+                let at = got[p * n_embd + i];
+                assert!(
+                    (want - at).abs() <= 1e-4 * want.abs().max(1.0),
+                    "msg gate (n_embd={n_embd}, rank={rank}, m={m}) at [{p},{i}]: {want} vs {at}"
+                );
+            }
+        }
+    }
+}

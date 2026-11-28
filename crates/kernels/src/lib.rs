@@ -88,6 +88,8 @@ pub mod infer_names {
     pub const INKLING2_MOE_BUCKET_U32: &str = "inkling2_moe_bucket_u32";
     pub const INKLING2_MOE_REDUCE_F32: &str = "inkling2_moe_reduce_f32";
     pub const INKLING2_MSG_GATE_F32: &str = "inkling2_msg_gate_f32";
+    pub const INKLING2_MSG_GATE_Z_F32: &str = "inkling2_msg_gate_z_f32";
+    pub const INKLING2_MSG_GATE_APPLY_F32: &str = "inkling2_msg_gate_apply_f32";
     pub const INKLING2_Q_PREP_F32: &str = "inkling2_q_prep_f32";
     pub const INKLING2_REL_PREP_F32: &str = "inkling2_rel_prep_f32";
     pub const INKLING2_CONV4_DYN_F32: &str = "inkling2_conv4_dyn_f32";
@@ -238,6 +240,8 @@ mod tests {
             "inkling2_moe_bucket_u32",
             "inkling2_moe_reduce_f32",
             "inkling2_msg_gate_f32",
+            "inkling2_msg_gate_z_f32",
+            "inkling2_msg_gate_apply_f32",
             "inkling2_q_prep_f32",
             "inkling2_rel_prep_f32",
             "inkling2_conv4_dyn_f32",
@@ -416,6 +420,8 @@ mod tests {
             ("moe_down_nvfp4", 96u32),
             ("inkling2_router_topk_f32", 48u32),
             ("inkling2_msg_gate_f32", 40u32),
+            ("inkling2_msg_gate_z_f32", 40u32),
+            ("inkling2_msg_gate_apply_f32", 32u32),
             ("inkling2_q_prep_f32", 32u32),
             ("inkling2_rel_prep_f32", 24u32),
             ("inkling2_conv4_dyn_f32", 32u32),

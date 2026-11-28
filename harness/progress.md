@@ -978,3 +978,55 @@ Reverted (sixth time) — decode 0.062 s/token, max|dlogit| 3.3e-05 at 48 visits
 PASSED. The cost model that motivates finishing it is unchanged: the graph probe shows a visit's
 launches cost 9.6 us against 1.23 ms, so the six gate copies this path removes are the real
 decode bottleneck, not the captures.
+
+## 2026-11-28 — the device gate path lands, and decode goes 17.2 → 24.0 tok/s
+
+The prenorm path (the loop's message gates *and* the input norms running on the card) is in
+and verified. The "second divergence" that had blocked five attempts was not in the kernels at
+all: the host probe dumped the **post-gate** vector while the device probe dumped the
+**pre-gate** one, so the two were never comparable. Comparing like with like, the device half
+matches everywhere:
+
+| max-visits | max abs dlogit (also the committed tree) |
+|---|---|
+| 19 | 4.1e-05 |
+| 24 | 3.9e-05 |
+| 48 | 3.2e-05 (3.4e-05 on the committed tree) |
+
+**Quiet 3x3 `measure.sh` medians**
+
+| metric | before | after |
+|---|---|---|
+| decode | 0.058 s/token (17.2 tok/s) | **0.042 s/token (23.96 tok/s)** |
+| prefill (c=32, `--prefill-chunk 32`) | 54.0 tok/s | **54.42 tok/s** |
+| prefill / decode | 3.2x | 2.27x |
+
+Three changes produced it, each found by measuring rather than by guessing:
+
+1. **The per-visit H2D copies were draining the GPU.** `DeviceBuf::copy_from_host` uses
+   `hipMemcpy` on the legacy default stream, which synchronises with *every* stream. A decode
+   visit makes four small uploads, so four times per visit the queue was flushed and the GPU
+   sat idle while the host computed the next visit. The uploads now go through a pinned ring
+   (`hipHostMalloc`, 128 slots of 64 KiB) with `hipMemcpyAsync` on the model's own stream: the
+   queue is never broken and the GPU overlaps with the host.
+2. **The message gate read 1.2 MiB on one CU.** One workgroup per gate ran `rank = 64` serial
+   `2*n_embd` dot products on 64 lanes — ~75 us per gate, 225 us per visit, 11 ms per token.
+   It is now two launches: `inkling2_msg_gate_z_f32` (one block per latent, grid `[rank, m]`,
+   so the `down` matrix is read by 64 CUs) and `inkling2_msg_gate_apply_f32`. The two-phase
+   form is checked against the scalar definition by
+   `adversarial_inkling2_msg_gate_two_phase_matches_the_scalar_definition` at rank 1 and 64,
+   `n_embd` 1/24/64/257/300, `m` 1–3, and a zero message.
+3. **The attention projections at m=1 were on the chunk kernel.** They now dispatch to the
+   dedicated decode GEMVs (`gemv_q6_k_f32`, `gemv_q8_0_f32`), the same choice `qwen2` makes.
+
+**Where the remaining 42 ms goes** (device-side timers): the attention half's final
+synchronise-plus-download is 6 ms, the MoE's is 12 ms, and the launches in between are ~24 ms
+of GEMV at ~130 GB/s of the 635 GB/s `scoria gate` measures. The next lever is therefore the
+GEMV shape, not the capture: the Q8_0 path re-reads `x` once per row from L1, and staging `x`
+in LDS with more rows per workgroup is the obvious fix.
+
+**Long-context parity, measured and unchanged by this work.** A 40-token prefix gives max
+|dlogit| 8.9e-02 and perplexity 33.174 against 33.223 (delta 0.049) on a 58-token prose text.
+That is a property of the device path that predates this turn: the *committed* tree reports the
+same 8.904e-02 on the same 40 tokens (checked with `git stash`), and the short-context numbers
+are identical to it.
