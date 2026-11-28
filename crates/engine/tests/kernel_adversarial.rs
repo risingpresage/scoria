@@ -3963,7 +3963,11 @@ fn adversarial_inkling2_chunk_attention_kernels() {
     let proj: Vec<f32> = (0..rel_extent * d_rel)
         .map(|i| (((i * 13 + 9) % 31) as f32 - 15.0) * 0.01)
         .collect();
-    let sink: Vec<f32> = (0..n_heads).map(|i| (i as f32 - 2.0) * 0.3).collect();
+    // One sink per position: `attn_decode_ring_chunk` must index it by position, and a shared
+    // vector would hide exactly that bug.
+    let sink: Vec<f32> = (0..m * n_heads)
+        .map(|i| ((i * 7 + 3) % 11) as f32 * 0.17 - 0.6)
+        .collect();
     let pos0 = 5u32;
     let capacity = 8usize;
     let window = 8u32;
@@ -4008,7 +4012,7 @@ fn adversarial_inkling2_chunk_attention_kernels() {
                 kv_heads,
                 kvh,
                 &row[h * n_k..(h + 1) * n_k],
-                sink[h],
+                sink[p * n_heads + h],
             );
             want_attn[(p * n_heads + h) * head_dim..(p * n_heads + h + 1) * head_dim]
                 .copy_from_slice(&out);

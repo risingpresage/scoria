@@ -780,6 +780,8 @@ struct DevAttnTables {
     qk_clip: f32,
     rel_clip: f32,
     sliding: bool,
+    log_alpha: f32,
+    log_floor: usize,
 }
 
 /// One visit's KV ring and convolution histories, resident.
@@ -986,13 +988,16 @@ impl Gpu {
             moe: None,
             gates,
             rel_proj,
-            bias_buf: DeviceBuf::alloc(64 * 4096 * 4).expect("VRAM bias buffer"),
+            // One bias block per (position, head): a chunk is `CHUNK_MAX` positions of up to
+            // 2048 visible keys each.
+            bias_buf: DeviceBuf::alloc(CHUNK_MAX * 32 * 2048 * 4).expect("VRAM bias buffer"),
             rel_in: DeviceBuf::alloc(4096 * 4).expect("VRAM relative-state buffer"),
             dev_attn: (0..layers.len()).map(|_| None).collect(),
             dev_visits: Vec::new(),
-            attn_buf: DeviceBuf::alloc(max_out * 4).expect("VRAM attention buffer"),
-            out_buf: DeviceBuf::alloc(max_out * 4).expect("VRAM attention output buffer"),
-            dyn_buf: DeviceBuf::alloc(1024 * 4).expect("VRAM dynamic-tap buffer"),
+            attn_buf: DeviceBuf::alloc(CHUNK_MAX * max_out * 4).expect("VRAM attention buffer"),
+            out_buf: DeviceBuf::alloc(CHUNK_MAX * max_out * 4)
+                .expect("VRAM attention output buffer"),
+            dyn_buf: DeviceBuf::alloc(CHUNK_MAX * 64 * 2 * 4).expect("VRAM dynamic-tap buffer"),
             // Sized for a whole chunk: `apply_gate_m` uploads one (hidden, message) pair per
             // position, and a chunk has up to `CHUNK_MAX` of them.
             gate_in: DeviceBuf::alloc(CHUNK_MAX * 2 * max_in * 4).expect("VRAM gate input buffer"),
@@ -1215,7 +1220,14 @@ impl Gpu {
 
     /// Upload every layer's attention tables and create the per-visit KV ring and
     /// convolution histories. Called once, from `enable_gpu`.
-    fn init_device_attention(&mut self, layers: &[Layer], visits: &[Visit], pos_cap: usize) {
+    fn init_device_attention(
+        &mut self,
+        layers: &[Layer],
+        visits: &[Visit],
+        pos_cap: usize,
+        log_alpha: f32,
+        log_floor: usize,
+    ) {
         fn upload(data: &[f32]) -> Option<DeviceBuf> {
             let bytes =
                 unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
@@ -1224,6 +1236,7 @@ impl Gpu {
             Some(b)
         }
         let mut bytes_added = 0usize;
+        let log_alpha_of = if log_alpha == 0.0 { 0.0 } else { log_alpha };
         for lw in layers {
             let make = || {
                 Some(DevAttnTables {
@@ -1244,6 +1257,8 @@ impl Gpu {
                     qk_clip: lw.qk_clip,
                     rel_clip: lw.rel_clip,
                     sliding: lw.sliding,
+                    log_alpha: log_alpha_of,
+                    log_floor,
                 })
             };
             let Some(t) = make() else { continue };
@@ -1287,6 +1302,16 @@ impl Gpu {
             })
             .collect();
         self.resident += bytes_added;
+        if std::env::var_os("SCORIA_TRACE_CHUNK").is_some() {
+            eprintln!(
+                "[dev-attn] tables {}/{}, visits {}/{}, pos_cap {}",
+                self.dev_attn.iter().filter(|t| t.is_some()).count(),
+                layers.len(),
+                self.dev_visits.iter().filter(|v| v.is_some()).count(),
+                visits.len(),
+                pos_cap
+            );
+        }
     }
 
     /// Clear every per-visit KV ring and convolution history. `Model::reset` rebuilds the
@@ -2948,7 +2973,13 @@ impl Model {
         // The KV ring holds a window's worth for sliding visits and up to `pos_cap` absolute
         // positions for the ones that keep full history; beyond that the visit falls back to
         // the host path rather than wrapping a ring it does not have.
-        gpu.init_device_attention(&self.layers, &self.visits, 2048);
+        gpu.init_device_attention(
+            &self.layers,
+            &self.visits,
+            2048,
+            self.params.log_scale_alpha,
+            self.params.log_scale_floor,
+        );
         let resident = gpu.resident;
         self.gpu = Some(gpu);
         self.drop_host_projections();
@@ -3206,6 +3237,17 @@ impl Model {
     /// How many layers' experts actually landed in VRAM, and whether the head did. A layer
     /// whose experts did not fit silently reads them from the mmap, which is 100x slower, so
     /// this is the number to look at when a run is inexplicably slow.
+    /// `(expert layers resident, layers, head resident, attn table layers, dev visits)`.
+    pub fn gpu_device_attention_report(&self) -> (usize, usize) {
+        match self.gpu.as_ref() {
+            Some(g) => (
+                g.dev_attn.iter().filter(|t| t.is_some()).count(),
+                g.dev_visits.iter().filter(|v| v.is_some()).count(),
+            ),
+            None => (0, 0),
+        }
+    }
+
     pub fn gpu_residency_report(&self) -> (usize, usize, bool) {
         let Some(g) = self.gpu.as_ref() else {
             return (0, 0, false);
@@ -4330,13 +4372,6 @@ impl Model {
         let n = h.len();
         let t_visit = std::time::Instant::now();
         self.profile.visits += n;
-        // A chunk advances the *host* KV caches, so the device rings no longer describe the
-        // sequence. Drop them: every later visit falls back to the host attention half, which
-        // is what keeps a prefill followed by a decode correct. The pure decode path never
-        // takes this branch.
-        if let Some(g) = self.gpu.as_mut() {
-            g.dev_visits.clear();
-        }
         let mut residuals: Vec<Vec<f32>> = Vec::with_capacity(n);
         let mut moe_ins: Vec<Vec<f32>> = Vec::with_capacity(n);
         let mut msgs: Vec<Option<Vec<Vec<f32>>>> = Vec::with_capacity(n);
@@ -4395,23 +4430,77 @@ impl Model {
         for (i, (br, st)) in streams_all.into_iter().enumerate() {
             ins_all.push(self.attn_norms(layer, br, st, base_pos + i + 1));
         }
-        let mut proj_all = self.project_chunk(layer, &ins_all);
         let mut ffn_ins: Vec<Vec<f32>> = Vec::with_capacity(n);
-        for i in 0..n {
-            let mut blk = std::mem::take(&mut blocks[i]);
-            let proj = std::mem::take(&mut proj_all[i]);
-            let (residual, ffn_in) = self.attn_finish(
-                layer,
-                &h[i],
-                &ins_all[i],
-                proj,
-                &mut blk,
-                visit,
-                msgs[i].as_deref(),
+        // The chunk's attention half on the card when this visit can run there: one launch per
+        // stage for all `n` positions instead of the host half per position.
+        let device_ok = self.kv_window_override.is_none()
+            && self
+                .gpu
+                .as_ref()
+                .is_some_and(|g| (0..n).all(|i| g.device_attn_ready(layer, visit, base_pos + i)));
+        let chunk_outs = if device_ok {
+            self.gpu
+                .as_mut()
+                .and_then(|g| g.attn_chunk_device(layer, visit, &ins_all, base_pos, n_embd, eps))
+        } else {
+            None
+        };
+        if std::env::var_os("SCORIA_TRACE_CHUNK").is_some() {
+            let ready0 = self
+                .gpu
+                .as_ref()
+                .is_some_and(|g| g.device_attn_ready(layer, visit, base_pos));
+            if std::env::var_os("SCORIA_TRACE_CHUNK").is_some()
+                && let Some(g) = self.gpu.as_ref()
+            {
+                eprintln!(
+                    "[dbg] tables {} visits {} t0 {} v0 {}",
+                    g.dev_attn.len(),
+                    g.dev_visits.len(),
+                    g.dev_attn.get(layer).is_some_and(|t| t.is_some()),
+                    g.dev_visits.get(visit).is_some_and(|v| v.is_some())
+                );
+            }
+            eprintln!(
+                "  attn chunk layer {layer} visit {visit}: device_ok={device_ok} out={} ready0={ready0} win={} n={n}",
+                chunk_outs.is_some(),
+                self.kv_window_override.is_none(),
             );
-            blocks[i] = blk;
-            residuals.push(residual);
-            ffn_ins.push(ffn_in);
+        }
+        if let Some(outs) = chunk_outs {
+            for i in 0..n {
+                let mut blk = std::mem::take(&mut blocks[i]);
+                let block_residual = ins_all[i].block_residual.clone();
+                let out = outs[i * n_embd..(i + 1) * n_embd].to_vec();
+                let (residual, ffn_in) =
+                    self.attn_tail(layer, &h[i], block_residual, out, &mut blk);
+                blocks[i] = blk;
+                residuals.push(residual);
+                ffn_ins.push(ffn_in);
+            }
+        } else {
+            // A host half advances only the host caches, so the device rings no longer
+            // describe the sequence: drop them and let later visits use the host path.
+            if let Some(g) = self.gpu.as_mut() {
+                g.dev_visits.clear();
+            }
+            let mut proj_all = self.project_chunk(layer, &ins_all);
+            for i in 0..n {
+                let mut blk = std::mem::take(&mut blocks[i]);
+                let proj = std::mem::take(&mut proj_all[i]);
+                let (residual, ffn_in) = self.attn_finish(
+                    layer,
+                    &h[i],
+                    &ins_all[i],
+                    proj,
+                    &mut blk,
+                    visit,
+                    msgs[i].as_deref(),
+                );
+                blocks[i] = blk;
+                residuals.push(residual);
+                ffn_ins.push(ffn_in);
+            }
         }
         // The ffn message gate for every position in one launch, then the MoE input norm.
         if msgs.first().is_some_and(|m| m.is_some())
@@ -4673,6 +4762,571 @@ impl Model {
         let mut idx: Vec<usize> = (0..logits.len()).collect();
         idx.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
         idx.into_iter().take(k).map(|i| (i, logits[i])).collect()
+    }
+}
+
+impl Gpu {
+    /// The attention half of a whole chunk, launch-only: six projection launches into
+    /// region-major device buffers, the two dynamic-tap projections, one ring append for all
+    /// positions, then one launch each of `q_prep`, `rel_prep`, `conv4`, `head_clip`,
+    /// `head_rmsnorm`, `kv_append`, `rel_bias`, `attn_decode_ring`, `mul_sigmoid`, `W_o` and
+    /// the post-convolution, ending with a single download. ~17 launches per visit instead of
+    /// the ~448 a per-position chain issues.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_chunk_device(
+        &mut self,
+        layer: usize,
+        visit: usize,
+        xs: &[AttnInputs],
+        pos0: usize,
+        n_embd: usize,
+        eps: f32,
+    ) -> Option<Vec<f32>> {
+        let (
+            n_heads,
+            head_dim,
+            kv_heads,
+            kv_dim,
+            d_rel,
+            rel_extent,
+            qk_clip,
+            rel_clip,
+            sliding,
+            log_alpha,
+            log_floor,
+        ) = {
+            let t = self.dev_attn.get(layer)?.as_ref()?;
+            (
+                t.n_heads,
+                t.head_dim,
+                t.kv_heads,
+                t.kv_dim,
+                t.d_rel,
+                t.rel_extent,
+                t.qk_clip,
+                t.rel_clip,
+                t.sliding,
+                t.log_alpha,
+                t.log_floor,
+            )
+        };
+        let capacity = self.dev_visits.get(visit)?.as_ref()?.capacity;
+        let m = xs.len();
+        let q_dim = n_heads * head_dim;
+        let waves_per_wg = 256u32 / self.wave_size.max(1);
+
+        let dims = [q_dim, kv_dim, kv_dim, n_heads * d_rel, q_dim, n_heads];
+        let mut roff = [0usize; 6];
+        let mut total = 0usize;
+        for (i, d) in dims.iter().enumerate() {
+            roff[i] = total;
+            total += d * m;
+        }
+        if total * 4 > self.y.bytes() || 3 * m * n_embd * 4 > self.x.bytes() {
+            return None;
+        }
+        let mut flat = Vec::with_capacity(3 * m * n_embd);
+        for i in xs {
+            flat.extend_from_slice(&i.qn);
+        }
+        for i in xs {
+            flat.extend_from_slice(&i.kn);
+        }
+        for i in xs {
+            flat.extend_from_slice(&i.vn);
+        }
+        let bytes =
+            unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4) };
+        self.x.copy_from_host(bytes).ok()?;
+
+        let refs = self.layers[layer].refs();
+        let weights = [refs.q, refs.k, refs.v, refs.rel, refs.gate, refs.sink];
+        let x_off = [0usize, m * n_embd, 2 * m * n_embd, 0usize, 0usize, 0usize];
+        for i in 0..6 {
+            let mut arg_w = weights[i].ptr;
+            let mut arg_x =
+                unsafe { (self.x.as_ptr() as *mut u8).add(x_off[i] * 4) as *mut c_void };
+            let mut arg_bias: *mut c_void = std::ptr::null_mut();
+            let mut arg_y = unsafe { (self.y.as_ptr() as *mut u8).add(roff[i] * 4) as *mut c_void };
+            let mut arg_m = m as u32;
+            let mut arg_n = dims[i] as u32;
+            let mut arg_k = n_embd as u32;
+            let mut args: [*mut c_void; 7] = [
+                &mut arg_w as *mut *mut c_void as *mut c_void,
+                &mut arg_x as *mut *mut c_void as *mut c_void,
+                &mut arg_bias as *mut *mut c_void as *mut c_void,
+                &mut arg_y as *mut *mut c_void as *mut c_void,
+                &mut arg_m as *mut u32 as *mut c_void,
+                &mut arg_n as *mut u32 as *mut c_void,
+                &mut arg_k as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        weights[i].handle,
+                        [(dims[i] as u32).div_ceil(waves_per_wg), m as u32, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+
+        let has_dyn = self.dev_attn.get(layer)?.as_ref()?.conv_k_proj.is_some();
+        if has_dyn {
+            let (wk, wv) = {
+                let t = self.dev_attn.get(layer)?.as_ref()?;
+                (
+                    t.conv_k_proj.as_ref()?.as_ptr(),
+                    t.conv_v_proj.as_ref()?.as_ptr(),
+                )
+            };
+            for (i, w) in [(0usize, wk), (1usize, wv)] {
+                let mut arg_w = w;
+                let mut arg_x =
+                    unsafe { (self.x.as_ptr() as *mut u8).add(x_off[i + 1] * 4) as *mut c_void };
+                let mut arg_bias: *mut c_void = std::ptr::null_mut();
+                let mut arg_y = unsafe {
+                    (self.dyn_buf.as_ptr() as *mut u8).add(i * m * kv_heads * 4 * 4) as *mut c_void
+                };
+                let mut arg_m = m as u32;
+                let mut arg_n = (kv_heads * 4) as u32;
+                let mut arg_k = n_embd as u32;
+                let mut args: [*mut c_void; 7] = [
+                    &mut arg_w as *mut *mut c_void as *mut c_void,
+                    &mut arg_x as *mut *mut c_void as *mut c_void,
+                    &mut arg_bias as *mut *mut c_void as *mut c_void,
+                    &mut arg_y as *mut *mut c_void as *mut c_void,
+                    &mut arg_m as *mut u32 as *mut c_void,
+                    &mut arg_n as *mut u32 as *mut c_void,
+                    &mut arg_k as *mut u32 as *mut c_void,
+                ];
+                unsafe {
+                    self.ctx
+                        .infer_module
+                        .launch_handle(
+                            self.ctx.infer.linear_f32,
+                            [((kv_heads * 4) as u32).div_ceil(waves_per_wg), m as u32, 1],
+                            [256, 1, 1],
+                            0,
+                            &self.stream,
+                            &mut args,
+                        )
+                        .ok()?;
+                }
+            }
+        }
+
+        for (i, is_v) in [(0usize, false), (1usize, true)] {
+            let (static_ptr, cache_ptr) = {
+                let t = self.dev_attn.get(layer)?.as_ref()?;
+                let dv = self.dev_visits.get(visit)?.as_ref()?;
+                if is_v {
+                    (t.conv_v.as_ptr(), dv.v_conv.as_ptr())
+                } else {
+                    (t.conv_k.as_ptr(), dv.k_conv.as_ptr())
+                }
+            };
+            let mut arg_x =
+                unsafe { (self.y.as_ptr() as *mut u8).add(roff[1 + i] * 4) as *mut c_void };
+            let mut arg_static = static_ptr;
+            let mut arg_cache = cache_ptr;
+            let mut arg_dyn = unsafe {
+                (self.dyn_buf.as_ptr() as *mut u8).add(i * m * kv_heads * 4 * 4) as *mut c_void
+            };
+            let mut channels = kv_dim as u32;
+            let mut head_dim_u = head_dim as u32;
+            let mut m_u = m as u32;
+            let grid = [(kv_dim as u32).div_ceil(256), 1, 1];
+            unsafe {
+                if has_dyn {
+                    let mut args: [*mut c_void; 7] = [
+                        &mut arg_x as *mut *mut c_void as *mut c_void,
+                        &mut arg_static as *mut *mut c_void as *mut c_void,
+                        &mut arg_dyn as *mut *mut c_void as *mut c_void,
+                        &mut arg_cache as *mut *mut c_void as *mut c_void,
+                        &mut channels as *mut u32 as *mut c_void,
+                        &mut head_dim_u as *mut u32 as *mut c_void,
+                        &mut m_u as *mut u32 as *mut c_void,
+                    ];
+                    self.ctx
+                        .infer_module
+                        .launch_handle(
+                            self.ctx.infer.conv4_dyn_chunk_f32,
+                            grid,
+                            [256, 1, 1],
+                            0,
+                            &self.stream,
+                            &mut args,
+                        )
+                        .ok()?;
+                } else {
+                    let mut args: [*mut c_void; 5] = [
+                        &mut arg_x as *mut *mut c_void as *mut c_void,
+                        &mut arg_static as *mut *mut c_void as *mut c_void,
+                        &mut arg_cache as *mut *mut c_void as *mut c_void,
+                        &mut channels as *mut u32 as *mut c_void,
+                        &mut m_u as *mut u32 as *mut c_void,
+                    ];
+                    self.ctx
+                        .infer_module
+                        .launch_handle(
+                            self.ctx.infer.conv4_chunk_f32,
+                            grid,
+                            [256, 1, 1],
+                            0,
+                            &self.stream,
+                            &mut args,
+                        )
+                        .ok()?;
+                }
+            }
+        }
+
+        {
+            let mut arg_k = unsafe { (self.y.as_ptr() as *mut u8).add(roff[1] * 4) as *mut c_void };
+            let mut arg_null: *mut c_void = std::ptr::null_mut();
+            let mut n_kv_u = kv_heads as u32;
+            let mut head_dim_u = head_dim as u32;
+            let mut clip = qk_clip;
+            let mut m_u = m as u32;
+            let mut args: [*mut c_void; 6] = [
+                &mut arg_k as *mut *mut c_void as *mut c_void,
+                &mut arg_null as *mut *mut c_void as *mut c_void,
+                &mut n_kv_u as *mut u32 as *mut c_void,
+                &mut head_dim_u as *mut u32 as *mut c_void,
+                &mut clip as *mut f32 as *mut c_void,
+                &mut m_u as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.head_clip_chunk_f32,
+                        [kv_heads as u32, m as u32, 1],
+                        [32, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+            let mut arg_v = unsafe { (self.y.as_ptr() as *mut u8).add(roff[2] * 4) as *mut c_void };
+            let mut eps_f = eps;
+            let mut args: [*mut c_void; 5] = [
+                &mut arg_v as *mut *mut c_void as *mut c_void,
+                &mut n_kv_u as *mut u32 as *mut c_void,
+                &mut head_dim_u as *mut u32 as *mut c_void,
+                &mut eps_f as *mut f32 as *mut c_void,
+                &mut m_u as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.head_rmsnorm_chunk_f32,
+                        [kv_heads as u32, m as u32, 1],
+                        [32, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+
+        {
+            let kv_ptr = self.dev_visits.get(visit)?.as_ref()?.kv.as_ptr();
+            let mut arg_k = unsafe { (self.y.as_ptr() as *mut u8).add(roff[1] * 4) as *mut c_void };
+            let mut arg_v = unsafe { (self.y.as_ptr() as *mut u8).add(roff[2] * 4) as *mut c_void };
+            let mut arg_kv = kv_ptr;
+            let mut pos0_u = pos0 as u32;
+            let mut m_u = m as u32;
+            let mut cap_u = capacity as u32;
+            let mut kv_dim_u = kv_dim as u32;
+            let mut args: [*mut c_void; 7] = [
+                &mut arg_k as *mut *mut c_void as *mut c_void,
+                &mut arg_v as *mut *mut c_void as *mut c_void,
+                &mut arg_kv as *mut *mut c_void as *mut c_void,
+                &mut pos0_u as *mut u32 as *mut c_void,
+                &mut m_u as *mut u32 as *mut c_void,
+                &mut cap_u as *mut u32 as *mut c_void,
+                &mut kv_dim_u as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.kv_append_ring_chunk,
+                        [(kv_dim as u32).div_ceil(256), m as u32, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+
+        let alpha = if sliding { 0.0f32 } else { log_alpha };
+        {
+            let q_clip = self.dev_attn.get(layer)?.as_ref()?.q_clip.as_ptr();
+            let mut arg_q = unsafe { (self.y.as_ptr() as *mut u8).add(roff[0] * 4) as *mut c_void };
+            let mut arg_s = q_clip;
+            let mut n_heads_u = n_heads as u32;
+            let mut head_dim_u = head_dim as u32;
+            let mut clip = qk_clip;
+            let mut pos1 = (pos0 + 1) as u32;
+            let mut alpha_f = alpha;
+            let mut floor_u = log_floor as u32;
+            let mut args: [*mut c_void; 8] = [
+                &mut arg_q as *mut *mut c_void as *mut c_void,
+                &mut arg_s as *mut *mut c_void as *mut c_void,
+                &mut n_heads_u as *mut u32 as *mut c_void,
+                &mut head_dim_u as *mut u32 as *mut c_void,
+                &mut clip as *mut f32 as *mut c_void,
+                &mut pos1 as *mut u32 as *mut c_void,
+                &mut alpha_f as *mut f32 as *mut c_void,
+                &mut floor_u as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.q_prep_chunk_f32,
+                        [n_heads as u32, m as u32, 1],
+                        [32, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+        {
+            let rel_scale = self.dev_attn.get(layer)?.as_ref()?.rel_scale.as_ptr();
+            let mut arg_r = unsafe { (self.y.as_ptr() as *mut u8).add(roff[3] * 4) as *mut c_void };
+            let mut arg_rs = rel_scale;
+            let mut n_heads_u = n_heads as u32;
+            let mut d_rel_u = d_rel as u32;
+            let mut rel_clip_f = rel_clip;
+            let mut pos1 = (pos0 + 1) as u32;
+            let mut alpha_f = alpha;
+            let mut floor_u = log_floor as u32;
+            let mut args: [*mut c_void; 8] = [
+                &mut arg_r as *mut *mut c_void as *mut c_void,
+                &mut arg_rs as *mut *mut c_void as *mut c_void,
+                &mut n_heads_u as *mut u32 as *mut c_void,
+                &mut d_rel_u as *mut u32 as *mut c_void,
+                &mut rel_clip_f as *mut f32 as *mut c_void,
+                &mut pos1 as *mut u32 as *mut c_void,
+                &mut alpha_f as *mut f32 as *mut c_void,
+                &mut floor_u as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.rel_prep_chunk_f32,
+                        [n_heads as u32, m as u32, 1],
+                        [32, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+
+        let span = if sliding { rel_extent } else { capacity };
+        let nk_stride = span.min(pos0 + m).max(1);
+        if self.bias_buf.bytes() < m * n_heads * nk_stride * 4 {
+            return None;
+        }
+        let sink_ptr = unsafe { (self.y.as_ptr() as *mut u8).add(roff[5] * 4) as *mut c_void };
+        {
+            let proj_ptr = self.dev_attn.get(layer)?.as_ref()?.rel_proj.as_ptr();
+            let mut arg_rel =
+                unsafe { (self.y.as_ptr() as *mut u8).add(roff[3] * 4) as *mut c_void };
+            let mut arg_proj = proj_ptr;
+            let mut arg_bias = self.bias_buf.as_ptr();
+            let mut n_heads_u = n_heads as u32;
+            let mut d_rel_u = d_rel as u32;
+            let mut extent_u = rel_extent as u32;
+            let mut pos0_u = pos0 as u32;
+            let mut m_u = m as u32;
+            let mut cap_u = capacity as u32;
+            let mut window = if sliding { rel_extent as u32 } else { 0u32 };
+            let mut nk_u = nk_stride as u32;
+            let mut args: [*mut c_void; 11] = [
+                &mut arg_rel as *mut *mut c_void as *mut c_void,
+                &mut arg_proj as *mut *mut c_void as *mut c_void,
+                &mut arg_bias as *mut *mut c_void as *mut c_void,
+                &mut n_heads_u as *mut u32 as *mut c_void,
+                &mut d_rel_u as *mut u32 as *mut c_void,
+                &mut extent_u as *mut u32 as *mut c_void,
+                &mut pos0_u as *mut u32 as *mut c_void,
+                &mut m_u as *mut u32 as *mut c_void,
+                &mut cap_u as *mut u32 as *mut c_void,
+                &mut window as *mut u32 as *mut c_void,
+                &mut nk_u as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.rel_bias_chunk_f32,
+                        [n_heads as u32, m as u32, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+        {
+            let kv_ptr = self.dev_visits.get(visit)?.as_ref()?.kv.as_ptr();
+            let mut arg_q = unsafe { (self.y.as_ptr() as *mut u8).add(roff[0] * 4) as *mut c_void };
+            let mut arg_k = kv_ptr;
+            let mut arg_v =
+                unsafe { (kv_ptr as *mut u8).add(capacity * kv_dim * 4) as *mut c_void };
+            let mut arg_b = self.bias_buf.as_ptr();
+            let mut arg_sink = sink_ptr;
+            let mut arg_out = self.attn_buf.as_ptr();
+            let mut pos0_u = pos0 as u32;
+            let mut n_heads_u = n_heads as u32;
+            let mut n_kv_u = kv_heads as u32;
+            let mut head_dim_u = head_dim as u32;
+            let mut window = if sliding { rel_extent as u32 } else { 0u32 };
+            let mut cap_u = capacity as u32;
+            let mut nk_u = nk_stride as u32;
+            let mut m_u = m as u32;
+            let mut args: [*mut c_void; 14] = [
+                &mut arg_q as *mut *mut c_void as *mut c_void,
+                &mut arg_k as *mut *mut c_void as *mut c_void,
+                &mut arg_v as *mut *mut c_void as *mut c_void,
+                &mut arg_b as *mut *mut c_void as *mut c_void,
+                &mut arg_sink as *mut *mut c_void as *mut c_void,
+                &mut arg_out as *mut *mut c_void as *mut c_void,
+                &mut pos0_u as *mut u32 as *mut c_void,
+                &mut n_heads_u as *mut u32 as *mut c_void,
+                &mut n_kv_u as *mut u32 as *mut c_void,
+                &mut head_dim_u as *mut u32 as *mut c_void,
+                &mut window as *mut u32 as *mut c_void,
+                &mut cap_u as *mut u32 as *mut c_void,
+                &mut nk_u as *mut u32 as *mut c_void,
+                &mut m_u as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.attn_decode_ring_chunk_f32,
+                        [n_heads as u32, m as u32, 1],
+                        [32, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+            let mut arg_attn = self.attn_buf.as_ptr();
+            let mut arg_gate =
+                unsafe { (self.y.as_ptr() as *mut u8).add(roff[4] * 4) as *mut c_void };
+            let mut n_u = q_dim as u32;
+            let mut m_u2 = m as u32;
+            let mut args: [*mut c_void; 4] = [
+                &mut arg_attn as *mut *mut c_void as *mut c_void,
+                &mut arg_gate as *mut *mut c_void as *mut c_void,
+                &mut n_u as *mut u32 as *mut c_void,
+                &mut m_u2 as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.mul_sigmoid_chunk_f32,
+                        [(q_dim as u32).div_ceil(256), m as u32, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+        {
+            let mut arg_w = refs.o.ptr;
+            let mut arg_x = self.attn_buf.as_ptr();
+            let mut arg_bias: *mut c_void = std::ptr::null_mut();
+            let mut arg_y = self.out_buf.as_ptr();
+            let mut m_u = m as u32;
+            let mut arg_n = n_embd as u32;
+            let mut arg_k = q_dim as u32;
+            let mut args: [*mut c_void; 7] = [
+                &mut arg_w as *mut *mut c_void as *mut c_void,
+                &mut arg_x as *mut *mut c_void as *mut c_void,
+                &mut arg_bias as *mut *mut c_void as *mut c_void,
+                &mut arg_y as *mut *mut c_void as *mut c_void,
+                &mut m_u as *mut u32 as *mut c_void,
+                &mut arg_n as *mut u32 as *mut c_void,
+                &mut arg_k as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        refs.o.handle,
+                        [(n_embd as u32).div_ceil(waves_per_wg), m as u32, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+            let (w, cache) = {
+                let t = self.dev_attn.get(layer)?.as_ref()?;
+                let dv = self.dev_visits.get(visit)?.as_ref()?;
+                (t.post_conv.as_ptr(), dv.post_conv.as_ptr())
+            };
+            let mut arg_x = self.out_buf.as_ptr();
+            let mut arg_w = w;
+            let mut arg_cache = cache;
+            let mut channels = n_embd as u32;
+            let mut m_u3 = m as u32;
+            let mut args: [*mut c_void; 5] = [
+                &mut arg_x as *mut *mut c_void as *mut c_void,
+                &mut arg_w as *mut *mut c_void as *mut c_void,
+                &mut arg_cache as *mut *mut c_void as *mut c_void,
+                &mut channels as *mut u32 as *mut c_void,
+                &mut m_u3 as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.conv4_chunk_f32,
+                        [(n_embd as u32).div_ceil(256), 1, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+        self.stream.synchronize().ok()?;
+        let total_out = m * n_embd;
+        let mut out = vec![0f32; total_out];
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, total_out * 4) };
+        self.out_buf.copy_to_host(dst).ok()?;
+        Some(out)
     }
 }
 

@@ -5449,7 +5449,10 @@ extern "C" __global__ void inkling2_attn_decode_ring_chunk_f32(
         acc[e] = 0.0f;
     }
 
-    float sink_v = sink[q_head];
+    // The sink logit is per position as well as per head: it comes from the sink projection of
+    // that position's attention input, so reading `sink[q_head]` for every position silently
+    // gave positions 1..m-1 position 0's sink.
+    float sink_v = sink[(size_t)p * n_heads + q_head];
     float m_i = sink_v;
     float l_i = 1.0f;
     const float* bias_row = bias + (((size_t)p * n_heads) + q_head) * nk_stride;
@@ -5497,5 +5500,30 @@ extern "C" __global__ void inkling2_mul_sigmoid_chunk_f32(float* __restrict__ at
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
         size_t k = (size_t)p * n + i;
         attn[k] *= 1.0f / (1.0f + expf(-gate[k]));
+    }
+}
+
+// Append a chunk's keys and values to a ring KV cache: position `pos0 + p` lands in slot
+// `(pos0 + p) % capacity` (or the absolute slot when `capacity == 0`). One launch for the
+// whole chunk; the per-position D2D copies it replaces were m synchronised memcpys.
+extern "C" __global__ void inkling2_kv_append_ring_chunk(const float* __restrict__ k_src,
+                                                          const float* __restrict__ v_src,
+                                                          float* __restrict__ kv,
+                                                          unsigned pos0,
+                                                          unsigned m,
+                                                          unsigned capacity,
+                                                          unsigned kv_dim) {
+    unsigned p = blockIdx.y;
+    if (p >= m) return;
+    unsigned pos = pos0 + p;
+    unsigned slot = capacity ? (pos % capacity) : pos;
+    const float* ks = k_src + (size_t)p * kv_dim;
+    const float* vs = v_src + (size_t)p * kv_dim;
+    float* kd = kv + (size_t)slot * kv_dim;
+    float* vd = kv + (size_t)(capacity ? capacity : (pos0 + m)) * kv_dim + (size_t)slot * kv_dim;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < kv_dim;
+         i += gridDim.x * blockDim.x) {
+        kd[i] = ks[i];
+        vd[i] = vs[i];
     }
 }

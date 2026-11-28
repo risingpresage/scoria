@@ -879,8 +879,9 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             match model.enable_gpu() {
                 Ok(resident) => {
                     let (layers_resident, layers, head) = model.gpu_residency_report();
+                    let (attn_layers, dev_visits) = model.gpu_device_attention_report();
                     println!(
-                        "gpu: {:.2} GiB resident (quantised projections; experts {layers_resident}/{layers}; head {head})",
+                        "gpu: {:.2} GiB resident (quantised projections; experts {layers_resident}/{layers}; head {head}; attn tables {attn_layers}/24; dev visits {dev_visits})",
                         resident as f64 / (1u64 << 30) as f64
                     );
                 }
@@ -1038,8 +1039,9 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         match model.enable_gpu() {
             Ok(resident) => {
                 let (layers_resident, layers, head) = model.gpu_residency_report();
+                let (attn_layers, dev_visits) = model.gpu_device_attention_report();
                 println!(
-                    "gpu: {:.2} GiB resident (quantised projections; experts {layers_resident}/{layers}; head {head})",
+                    "gpu: {:.2} GiB resident (quantised projections; experts {layers_resident}/{layers}; head {head}; attn tables {attn_layers}/24; dev visits {dev_visits})",
                     resident as f64 / (1u64 << 30) as f64
                 );
             }

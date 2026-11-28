@@ -102,6 +102,7 @@ pub mod infer_names {
     pub const INKLING2_REL_BIAS_CHUNK_F32: &str = "inkling2_rel_bias_chunk_f32";
     pub const INKLING2_ATTN_DECODE_RING_CHUNK_F32: &str = "inkling2_attn_decode_ring_chunk_f32";
     pub const INKLING2_MUL_SIGMOID_CHUNK_F32: &str = "inkling2_mul_sigmoid_chunk_f32";
+    pub const INKLING2_KV_APPEND_RING_CHUNK: &str = "inkling2_kv_append_ring_chunk";
     pub const MOE_GATE_UP_NVFP4: &str = "moe_gate_up_nvfp4";
     pub const MOE_DOWN_NVFP4: &str = "moe_down_nvfp4";
     pub const GATED_DELTA_NET_STEP_F32: &str = "gated_delta_net_step_f32";
@@ -246,6 +247,7 @@ mod tests {
             "inkling2_rel_bias_chunk_f32",
             "inkling2_attn_decode_ring_chunk_f32",
             "inkling2_mul_sigmoid_chunk_f32",
+            "inkling2_kv_append_ring_chunk",
             "moe_gate_up_nvfp4",
             "moe_down_nvfp4",
             "linear_q4_k",
@@ -418,6 +420,7 @@ mod tests {
             ("inkling2_rel_bias_chunk_f32", 96u32),
             ("inkling2_attn_decode_ring_chunk_f32", 96u32),
             ("inkling2_mul_sigmoid_chunk_f32", 96u32),
+            ("inkling2_kv_append_ring_chunk", 24u32),
         ] {
             let (_, vgpr, _, _) = infer_1201
                 .iter()
