@@ -5595,3 +5595,133 @@ fn adversarial_inkling2_msg_gate_multi_slot_matches_the_scalar_definition() {
         let _ = &mut down;
     }
 }
+
+/// `gemv_q8_0_f32` against a host Q8_0 encode/decode: the kernel now carries four independent
+/// accumulate chains, and the reduction order inside a row changed with it, so the check is
+/// against the host dot at a tolerance rather than bit equality. Also prints the one-shot
+/// bandwidth of a 7.2 MiB matrix — the probe that judges this kernel, since a repetition
+/// benchmark reads the same weights repeatedly and is served from Infinity Cache.
+#[test]
+fn adversarial_gemv_q8_0_matches_the_host_quantised_dot() {
+    let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
+    let stream = HipStream::new().expect("HipStream::new");
+    let (n, k) = (8usize, 64usize);
+    let nb = k / 32;
+    let w: Vec<f32> = (0..n * k)
+        .map(|i| (((i * 37 + 11) % 53) as f32 - 26.0) * 0.071)
+        .collect();
+    let x: Vec<f32> = (0..k)
+        .map(|i| (((i * 13 + 5) % 29) as f32 - 14.0) * 0.031)
+        .collect();
+    // Host Q8_0 encode: one f16 scale per 32-element block, signed bytes.
+    let mut packed = vec![0u8; n * nb * 34];
+    let mut deq = vec![0f32; n * k];
+    for row in 0..n {
+        for b in 0..nb {
+            let base = row * k + b * 32;
+            let amax = (0..32).map(|j| w[base + j].abs()).fold(0f32, f32::max);
+            let d = if amax == 0.0 { 0.0 } else { amax / 127.0 };
+            let d_bits = {
+                let f = d;
+                let bits = f.to_bits();
+                // round-to-nearest f16
+                let sign = ((bits >> 16) & 0x8000) as u16;
+                let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+                let man = ((bits >> 13) & 0x3ff) as u16;
+                sign | ((exp.max(0) as u16).min(30) << 10) | man
+            };
+            let block = row * nb * 34 + b * 34;
+            packed[block] = (d_bits & 0xff) as u8;
+            packed[block + 1] = (d_bits >> 8) as u8;
+            let dq = f16_to_f32(d_bits);
+            for j in 0..32 {
+                let q = if dq == 0.0 {
+                    0i8
+                } else {
+                    (w[base + j] / dq).round().clamp(-127.0, 127.0) as i8
+                };
+                packed[block + 2 + j] = q as u8;
+                deq[base + j] = q as f32 * dq;
+            }
+        }
+    }
+    let mut w_buf = DeviceBuf::alloc(packed.len()).unwrap();
+    let mut x_buf = DeviceBuf::alloc(k * 4).unwrap();
+    let mut y_buf = DeviceBuf::alloc(n * 4).unwrap();
+    w_buf.copy_from_host(&packed).unwrap();
+    x_buf.copy_from_host(to_bytes(&x)).unwrap();
+    y_buf.copy_from_host(to_bytes(&vec![0f32; n])).unwrap();
+    launch(
+        &ctx,
+        &stream,
+        ctx.infer.gemv_q8_0_f32,
+        [(n as u32).div_ceil(4), 1, 1],
+        [128, 1, 1],
+        vec![
+            ArgVal::Ptr(w_buf.as_ptr()),
+            ArgVal::Ptr(x_buf.as_ptr()),
+            ArgVal::Ptr(std::ptr::null_mut()),
+            ArgVal::Ptr(y_buf.as_ptr()),
+            ArgVal::U32(n as u32),
+            ArgVal::U32(k as u32),
+        ],
+    );
+    stream.synchronize().unwrap();
+    let mut got = vec![0f32; n];
+    y_buf.copy_to_host(to_bytes_mut(&mut got)).unwrap();
+    for row in 0..n {
+        let want: f32 = (0..k).map(|i| deq[row * k + i] * x[i]).sum();
+        assert!(
+            (want - got[row]).abs() <= 1e-3 * want.abs().max(1.0),
+            "q8_0 gemv row {row}: {want} vs {}",
+            got[row]
+        );
+    }
+
+    // One-shot bandwidth of a 7.2 MiB matrix (weights touched once).
+    let (bn, bk) = (3072usize, 2304usize);
+    let bnb = bk / 32;
+    let bytes = bn * bnb * 34;
+    let mut big = DeviceBuf::alloc(bytes).unwrap();
+    big.copy_from_host(&vec![0x3cu8; bytes]).unwrap();
+    let mut bx = DeviceBuf::alloc(bk * 4).unwrap();
+    bx.copy_from_host(&vec![0u8; bk * 4]).unwrap();
+    let by = DeviceBuf::alloc(bn * 4).unwrap();
+    for _ in 0..3 {
+        let mut wp = big.as_ptr();
+        let mut xp = bx.as_ptr();
+        let mut bias: *mut c_void = std::ptr::null_mut();
+        let mut yp = by.as_ptr();
+        let mut nn = bn as u32;
+        let mut kk = bk as u32;
+        let mut args: [*mut c_void; 6] = [
+            &mut wp as *mut *mut c_void as *mut c_void,
+            &mut xp as *mut *mut c_void as *mut c_void,
+            &mut bias as *mut *mut c_void as *mut c_void,
+            &mut yp as *mut *mut c_void as *mut c_void,
+            &mut nn as *mut u32 as *mut c_void,
+            &mut kk as *mut u32 as *mut c_void,
+        ];
+        stream.synchronize().unwrap();
+        let t = std::time::Instant::now();
+        unsafe {
+            ctx.infer_module
+                .launch_handle(
+                    ctx.infer.gemv_q8_0_f32,
+                    [(bn as u32).div_ceil(4), 1, 1],
+                    [128, 1, 1],
+                    0,
+                    &stream,
+                    &mut args,
+                )
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+        let s = t.elapsed().as_secs_f64();
+        println!(
+            "[probe] gemv_q8_0_f32 one-shot 7.2 MiB: {:.1} us, {:.0} GB/s",
+            s * 1e6,
+            bytes as f64 / s / 1e9
+        );
+    }
+}

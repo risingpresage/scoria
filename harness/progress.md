@@ -1334,3 +1334,28 @@ that moves the 143 GB/s number the objective is actually gated on.
 Landed this turn: the measurement, the per-stage profiler (`SCORIA_STAGE_PROF`, cached flag so
 it costs nothing when off), and removal of the temporary bench. Decode 40.69 / 40.76 / 40.78
 (unchanged), parity 4.58/3.91/3.91/4.05 e-05, `check.sh` ALL PASSED.
+
+## 2026-11-28 — the projections are not the bottleneck: a negative result, measured
+
+`gemv_q8_0_f32` now carries four independent accumulate chains (one left a lane waiting on a
+single 1-byte load, so a wave kept 32 bytes in flight). It is clean — **26 VGPR, 0 spills, 0
+private segment** — and the probe improves: the one-shot 7.2 MiB read went from 88-145 GB/s to
+134-199 GB/s across trials (the probe is now a permanent test, with a host Q8_0
+encode/decode oracle for the arithmetic). Eight chains measured *worse* (145 vs 199 GB/s).
+
+**Decode did not move: 40.75 / 40.77 / 40.76 tok/s** (quiet 3x3, from 40.69 / 40.76 / 40.78).
+Parity unchanged (4.05e-05 at 48 visits), `check.sh` ALL PASSED.
+
+So the Q8_0/Q6_K projections — 26 MB of the 42 MB a visit streams — are **not** where the
+40-to-60 gap is. With launches at 3.2 us (~90 us of the 510 us visit) and the projections now
+demonstrably faster in isolation, the visit's 510 us is spread across the twenty-odd small
+stages and their memory latency, not concentrated in any one of them. That is worth recording
+because the last three turns each assumed one dominant cost and each was wrong: launches
+(18 %), projection bandwidth (ruled out now), and the earlier "eight synchronous copies"
+(already removed).
+
+What that leaves is a structural measurement, not another guess: the sync-per-stage profile in
+`visit_chain` (`SCORIA_STAGE_PROF`) cannot attribute the cost because each `synchronize` pays a
+~40 us wake-up, and the only honest attribution left is to *remove* one stage group at a time
+from a warm run and diff the token time. That is the next step, and it needs a `--skip-stage`
+switch rather than more fusion.

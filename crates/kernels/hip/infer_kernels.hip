@@ -2908,15 +2908,42 @@ extern "C" __global__ void gemv_q8_0_f32(const unsigned char* __restrict__ weigh
     unsigned nb = k / 32u;
 
     const unsigned char* w_row = weight + (size_t)row * nb * 34u;
-    float acc = 0.0f;
-    for (unsigned b = sub_wave; b < nb; b += sub_waves) {
+    // Four independent accumulate chains: one accumulator leaves the lane waiting on a single
+    // load at a time, so a wave kept only 32 bytes in flight and a 7 MiB one-shot matrix
+    // streamed at ~90 GB/s. Four chains put 128 bytes per wave in flight (eight measured
+    // slower, 145 vs 199 GB/s, from the extra registers); the probe
+    // `gemv_q8_0_one_shot_bandwidth` measures it.
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    float a2 = 0.0f;
+    float a3 = 0.0f;
+    unsigned b = sub_wave;
+    for (; b + 3u * sub_waves < nb; b += 4u * sub_waves) {
+        const unsigned char* p0 = w_row + (size_t)b * 34u;
+        const unsigned char* p1 = w_row + (size_t)(b + sub_waves) * 34u;
+        const unsigned char* p2 = w_row + (size_t)(b + 2u * sub_waves) * 34u;
+        const unsigned char* p3 = w_row + (size_t)(b + 3u * sub_waves) * 34u;
+        float d0 = scoria_f16_bits_to_f32(*(const unsigned short*)p0);
+        float d1 = scoria_f16_bits_to_f32(*(const unsigned short*)p1);
+        float d2 = scoria_f16_bits_to_f32(*(const unsigned short*)p2);
+        float d3 = scoria_f16_bits_to_f32(*(const unsigned short*)p3);
+        signed char q0 = (signed char)p0[2u + sub_lane];
+        signed char q1 = (signed char)p1[2u + sub_lane];
+        signed char q2 = (signed char)p2[2u + sub_lane];
+        signed char q3 = (signed char)p3[2u + sub_lane];
+        a0 += d0 * (float)q0 * x[(size_t)b * 32u + sub_lane];
+        a1 += d1 * (float)q1 * x[(size_t)(b + sub_waves) * 32u + sub_lane];
+        a2 += d2 * (float)q2 * x[(size_t)(b + 2u * sub_waves) * 32u + sub_lane];
+        a3 += d3 * (float)q3 * x[(size_t)(b + 3u * sub_waves) * 32u + sub_lane];
+    }
+    for (; b < nb; b += sub_waves) {
         const unsigned char* blk = w_row + (size_t)b * 34u;
         float d = scoria_f16_bits_to_f32(*(const unsigned short*)blk);
         signed char q = (signed char)blk[2u + sub_lane];
-        acc += d * (float)q * x[(size_t)b * 32u + sub_lane];
+        a0 += d * (float)q * x[(size_t)b * 32u + sub_lane];
     }
 
-    float sum = scoria_wave_sum(acc);
+    float sum = scoria_wave_sum((a0 + a1) + (a2 + a3));
     if (lane == 0) {
         y[row] = sum + (bias ? bias[row] : 0.0f);
     }
