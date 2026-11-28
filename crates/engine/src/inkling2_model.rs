@@ -891,7 +891,9 @@ struct Gpu {
     bias_buf: PerSeq,
     /// Device attention half: per-layer tables, per-visit KV/conv state, and its scratch.
     dev_attn: Vec<Option<DevAttnTables>>,
-    dev_visits: Vec<Option<DevVisit>>,
+    /// One set of visit rings per sequence (batch-2). Each is 455 MiB, so both together are
+    /// 910 MiB of the ~2.6 GiB free.
+    dev_visits: [Vec<Option<DevVisit>>; 2],
     attn_buf: PerSeq,
     out_buf: PerSeq,
     dyn_buf: DeviceBuf,
@@ -1335,6 +1337,7 @@ impl Gpu {
         eps: f32,
         msg: Option<&[Vec<f32>]>,
         msg_on_card: bool,
+        seq: usize,
     ) -> Option<()> {
         static STAGE_PROF: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::env::var_os("SCORIA_STAGE_PROF").is_some());
@@ -1406,7 +1409,7 @@ impl Gpu {
             prenorm: msg_on_card || msg.is_some(),
             streams_on_card: true,
         };
-        let kept = self.attn_finish_device(layer, visit, &ins, pos, n_embd, eps, msg, true)?;
+        let kept = self.attn_finish_device(layer, visit, &ins, pos, n_embd, eps, msg, true, seq)?;
         if !kept.is_empty() {
             return None;
         }
@@ -1472,7 +1475,7 @@ impl Gpu {
         // 4. The MoE: gate (slot 3) and input norm into `gate_out`, then the experts and the
         //    fused reduce + `ffn_post_conv` + residual epilogue that writes `h_dev`.
         let ffn_norm = self.dev_attn.get(layer)?.as_ref()?.ffn_norm.as_ptr();
-        let ffn_conv = self.dev_visits.get(visit)?.as_ref()?.ffn_conv.as_ptr();
+        let ffn_conv = self.dev_visits[seq].get(visit)?.as_ref()?.ffn_conv.as_ptr();
         let x_dev = if (msg_on_card || msg.is_some()) && !skip_stage("moegate") {
             let hidden_p = self.ffn_in_dev.as_ptr();
             let message_p =
@@ -1524,7 +1527,7 @@ impl Gpu {
         if !self.moe_indirect_ready(layer) {
             // No fused NVFP4 kernel for this layer's experts: route on the card and run one
             // indirect GEMV per routed expert, so there is no routing round trip either.
-            let ffn_conv = self.dev_visits.get(visit)?.as_ref()?.ffn_conv.as_ptr();
+            let ffn_conv = self.dev_visits[seq].get(visit)?.as_ref()?.ffn_conv.as_ptr();
             self.moe_generic_into(
                 layer,
                 x_dev,
@@ -2481,7 +2484,7 @@ impl Gpu {
                 cur: seq_cur.clone(),
             },
             dev_attn: (0..layers.len()).map(|_| None).collect(),
-            dev_visits: Vec::new(),
+            dev_visits: [Vec::new(), Vec::new()],
             attn_buf: PerSeq {
                 bufs: [
                     DeviceBuf::alloc(CHUNK_MAX * max_out * 4).expect("VRAM attention buffer"),
@@ -2900,38 +2903,41 @@ impl Gpu {
             };
             let _ = self.head_q_dev.copy_from_host(bytes);
         }
-        self.dev_visits = visits
-            .iter()
-            .map(|v| {
-                let lw = &layers[v.layer];
-                let capacity = if lw.sliding { lw.rel_extent } else { pos_cap };
-                let kv_dim = lw.kv_dim;
-                let n_embd = lw.kv_dim.max(2304);
-                let mut kv = DeviceBuf::alloc(capacity * kv_dim * 2 * 4).ok()?;
-                kv.zero_async(&self.stream).ok()?;
-                let mut k_conv = DeviceBuf::alloc(3 * kv_dim * 4).ok()?;
-                k_conv.zero_async(&self.stream).ok()?;
-                let mut v_conv = DeviceBuf::alloc(3 * kv_dim * 4).ok()?;
-                v_conv.zero_async(&self.stream).ok()?;
-                let mut post_conv = DeviceBuf::alloc(3 * n_embd * 4).ok()?;
-                post_conv.zero_async(&self.stream).ok()?;
-                let mut ffn_conv = DeviceBuf::alloc(3 * n_embd * 4).ok()?;
-                ffn_conv.zero_async(&self.stream).ok()?;
-                bytes_added += kv.bytes()
-                    + k_conv.bytes()
-                    + v_conv.bytes()
-                    + post_conv.bytes()
-                    + ffn_conv.bytes();
-                Some(DevVisit {
-                    kv,
-                    k_conv,
-                    v_conv,
-                    post_conv,
-                    ffn_conv,
-                    capacity,
+        let mut build_visits = || -> Vec<Option<DevVisit>> {
+            visits
+                .iter()
+                .map(|v| {
+                    let lw = &layers[v.layer];
+                    let capacity = if lw.sliding { lw.rel_extent } else { pos_cap };
+                    let kv_dim = lw.kv_dim;
+                    let n_embd = lw.kv_dim.max(2304);
+                    let mut kv = DeviceBuf::alloc(capacity * kv_dim * 2 * 4).ok()?;
+                    kv.zero_async(&self.stream).ok()?;
+                    let mut k_conv = DeviceBuf::alloc(3 * kv_dim * 4).ok()?;
+                    k_conv.zero_async(&self.stream).ok()?;
+                    let mut v_conv = DeviceBuf::alloc(3 * kv_dim * 4).ok()?;
+                    v_conv.zero_async(&self.stream).ok()?;
+                    let mut post_conv = DeviceBuf::alloc(3 * n_embd * 4).ok()?;
+                    post_conv.zero_async(&self.stream).ok()?;
+                    let mut ffn_conv = DeviceBuf::alloc(3 * n_embd * 4).ok()?;
+                    ffn_conv.zero_async(&self.stream).ok()?;
+                    bytes_added += kv.bytes()
+                        + k_conv.bytes()
+                        + v_conv.bytes()
+                        + post_conv.bytes()
+                        + ffn_conv.bytes();
+                    Some(DevVisit {
+                        kv,
+                        k_conv,
+                        v_conv,
+                        post_conv,
+                        ffn_conv,
+                        capacity,
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
+        self.dev_visits = [build_visits(), build_visits()];
         self.resident += bytes_added;
         if std::env::var_os("SCORIA_VRAM_REPORT").is_some() {
             // What a second decode sequence would cost: its own KV rings, convolution
@@ -2950,7 +2956,7 @@ impl Gpu {
                 "[dev-attn] tables {}/{}, visits {}/{}, pos_cap {}",
                 self.dev_attn.iter().filter(|t| t.is_some()).count(),
                 layers.len(),
-                self.dev_visits.iter().filter(|v| v.is_some()).count(),
+                self.dev_visits[0].iter().filter(|v| v.is_some()).count(),
                 visits.len(),
                 pos_cap
             );
@@ -2961,7 +2967,7 @@ impl Gpu {
     /// host caches and must clear these too: otherwise a reset model attends over the previous
     /// run's keys, which showed up as non-deterministic logits on the repeat check.
     fn reset_device_visits(&mut self) {
-        for v in self.dev_visits.iter_mut().flatten() {
+        for v in self.dev_visits.iter_mut().flatten().flatten() {
             let _ = v.kv.zero_async(&self.stream);
             let _ = v.k_conv.zero_async(&self.stream);
             let _ = v.v_conv.zero_async(&self.stream);
@@ -2972,17 +2978,22 @@ impl Gpu {
     }
 
     /// Whether this visit can run its attention half entirely on the card.
-    fn device_attn_ready(&self, layer: usize, visit: usize, pos: usize) -> bool {
+    fn device_attn_ready_seq(&self, layer: usize, visit: usize, pos: usize, seq: usize) -> bool {
         if self.dev_attn.get(layer).is_none_or(|t| t.is_none()) {
             return false;
         }
-        match self.dev_visits.get(visit) {
+        match self.dev_visits[seq].get(visit) {
             Some(Some(dv)) => {
                 let sliding = self.dev_attn[layer].as_ref().is_some_and(|t| t.sliding);
                 sliding || pos < dv.capacity
             }
             _ => false,
         }
+    }
+
+    /// Sequence 0's readiness, for the chunk path.
+    fn device_attn_ready(&self, layer: usize, visit: usize, pos: usize) -> bool {
+        self.device_attn_ready_seq(layer, visit, pos, 0)
     }
 
     /// The attention half of one visit, launch-only: the six projections (outputs left in the
@@ -3003,8 +3014,9 @@ impl Gpu {
         eps: f32,
         msg: Option<&[Vec<f32>]>,
         keep_on_card: bool,
+        seq: usize,
     ) -> Option<Vec<f32>> {
-        if !self.device_attn_ready(layer, visit, pos.saturating_sub(1)) {
+        if !self.device_attn_ready_seq(layer, visit, pos.saturating_sub(1), seq) {
             return None;
         }
         let (n_heads, head_dim, kv_heads, kv_dim, d_rel, rel_extent, qk_clip, sliding) = {
@@ -3020,7 +3032,7 @@ impl Gpu {
                 t.sliding,
             )
         };
-        let capacity = self.dev_visits.get(visit)?.as_ref()?.capacity;
+        let capacity = self.dev_visits[seq].get(visit)?.as_ref()?.capacity;
         let q_dim = n_heads * head_dim;
         let waves_per_wg = 256u32 / self.wave_size.max(1);
         // `ins.tau` uses the 1-based token position; the KV ring and the bias use the
@@ -3334,7 +3346,7 @@ impl Gpu {
         // Both 4-tap convolutions, one launch.
         if !skip_stage("prep") {
             let tables = self.dev_attn.get(layer)?.as_ref()?;
-            let dv = self.dev_visits.get(visit)?.as_ref()?;
+            let dv = self.dev_visits[seq].get(visit)?.as_ref()?;
             let mut arg_x = unsafe { (self.y.as_ptr() as *mut u8).add(off[1] * 4) as *mut c_void };
             let mut arg_sk = tables.conv_k.as_ptr();
             let mut arg_sv = tables.conv_v.as_ptr();
@@ -3379,7 +3391,7 @@ impl Gpu {
         // K clip, V RMSNorm, and the ring append, one launch.
         let slot = if sliding { kv_pos % capacity } else { kv_pos };
         if !skip_stage("prep") {
-            let dv = self.dev_visits.get(visit)?.as_ref()?;
+            let dv = self.dev_visits[seq].get(visit)?.as_ref()?;
             let mut arg_x = unsafe { (self.y.as_ptr() as *mut u8).add(off[1] * 4) as *mut c_void };
             let mut n_kv_u = kv_heads as u32;
             let mut head_dim_u = head_dim as u32;
@@ -3429,7 +3441,7 @@ impl Gpu {
             let n_k = kv_pos + 1;
             let mut kvv = vec![0f32; 2 * n_k * kv_dim];
             {
-                let dv = self.dev_visits.get(visit)?.as_ref()?;
+                let dv = self.dev_visits[seq].get(visit)?.as_ref()?;
                 let bytes = n_k * kv_dim * 4;
                 let dst =
                     unsafe { std::slice::from_raw_parts_mut(kvv.as_mut_ptr() as *mut u8, bytes) };
@@ -3456,7 +3468,7 @@ impl Gpu {
         // 9. Ring decode attention.
         if !skip_stage("attn") {
             let (kv_ptr, cap) = {
-                let dv = self.dev_visits.get(visit)?.as_ref()?;
+                let dv = self.dev_visits[seq].get(visit)?.as_ref()?;
                 (dv.kv.as_ptr(), dv.capacity)
             };
             let mut arg_q = unsafe { (self.y.as_ptr() as *mut u8).add(off[0] * 4) as *mut c_void };
@@ -3603,7 +3615,7 @@ impl Gpu {
         if !skip_stage("wo") {
             let (w, cache) = {
                 let tables = self.dev_attn.get(layer)?.as_ref()?;
-                let dv = self.dev_visits.get(visit)?.as_ref()?;
+                let dv = self.dev_visits[seq].get(visit)?.as_ref()?;
                 (tables.post_conv.as_ptr(), dv.post_conv.as_ptr())
             };
             let mut arg_x = self.out_buf.as_ptr();
@@ -5161,7 +5173,7 @@ impl Model {
     ) -> Option<Vec<f32>> {
         let g = self.gpu.as_mut()?;
         let d0 = g.prof_dl;
-        let out = g.attn_finish_device(layer, visit, ins, pos, n_embd, eps, msg, false);
+        let out = g.attn_finish_device(layer, visit, ins, pos, n_embd, eps, msg, false, 0);
         let g = self.gpu.as_mut()?;
         self.profile.attn_heads += g.prof_dl - d0;
         out
@@ -5186,7 +5198,7 @@ impl Model {
         match self.gpu.as_ref() {
             Some(g) => (
                 g.dev_attn.iter().filter(|t| t.is_some()).count(),
-                g.dev_visits.iter().filter(|v| v.is_some()).count(),
+                g.dev_visits[0].iter().filter(|v| v.is_some()).count(),
             ),
             None => (0, 0),
         }
@@ -5233,7 +5245,7 @@ impl Model {
         let Some(g) = self.gpu.as_ref() else {
             return false;
         };
-        if g.dev_visits.len() != self.visits.len() {
+        if g.dev_visits[0].len() != self.visits.len() {
             return false;
         }
         let kv_pos = self.pos;
@@ -5244,7 +5256,7 @@ impl Model {
             if t.ffn_q.is_none() || (t.attn_q.is_none() && v.layer != 0) {
                 return false;
             }
-            if g.dev_visits[i].is_none() {
+            if g.dev_visits[0][i].is_none() {
                 return false;
             }
             if !g.moe_indirect_ready(v.layer) && !g.moe_generic_ready(v.layer) {
@@ -5307,6 +5319,7 @@ impl Model {
         visit: usize,
         msg: Option<&[Vec<f32>]>,
         msg_on_card: bool,
+        seq: usize,
     ) -> Option<()> {
         let n_embd = self.cfg.n_embd;
         let eps = self.cfg.rms_eps;
@@ -5314,7 +5327,7 @@ impl Model {
         self.profile.visits += 1;
         self.gpu
             .as_mut()?
-            .visit_chain(layer, visit, pos, n_embd, eps, msg, msg_on_card)?;
+            .visit_chain(layer, visit, pos, n_embd, eps, msg, msg_on_card, seq)?;
         Some(())
     }
 
@@ -5377,7 +5390,7 @@ impl Model {
                     Some(Vec::new())
                 };
             }
-            self.device_visit(layer, visit_of(layer, 0), None, false)?;
+            self.device_visit(layer, visit_of(layer, 0), None, false, 0)?;
             done += 1;
         }
         // Snapshot the pre-loop state on the card: the loop restarts from it at every pass and
@@ -5404,7 +5417,7 @@ impl Model {
                     Some(Vec::new())
                 };
             }
-            self.device_visit(layer, visit_of(layer, 0), None, false)?;
+            self.device_visit(layer, visit_of(layer, 0), None, false, 0)?;
             done += 1;
         }
         for pass in 1..passes {
@@ -5458,7 +5471,7 @@ impl Model {
                 if done >= budget {
                     return self.device_finish();
                 }
-                self.device_visit(layer, visit_of(layer, pass), None, true)?;
+                self.device_visit(layer, visit_of(layer, pass), None, true, 0)?;
                 done += 1;
             }
         }
@@ -5470,7 +5483,7 @@ impl Model {
                     Some(Vec::new())
                 };
             }
-            self.device_visit(layer, visit_of(layer, 0), None, false)?;
+            self.device_visit(layer, visit_of(layer, 0), None, false, 0)?;
             done += 1;
         }
 
@@ -6798,9 +6811,9 @@ impl Model {
                 eprintln!(
                     "[dbg] tables {} visits {} t0 {} v0 {}",
                     g.dev_attn.len(),
-                    g.dev_visits.len(),
+                    g.dev_visits[0].len(),
                     g.dev_attn.get(layer).is_some_and(|t| t.is_some()),
-                    g.dev_visits.get(visit).is_some_and(|v| v.is_some())
+                    g.dev_visits[0].get(visit).is_some_and(|v| v.is_some())
                 );
             }
             eprintln!(
@@ -6824,7 +6837,8 @@ impl Model {
             // A host half advances only the host caches, so the device rings no longer
             // describe the sequence: drop them and let later visits use the host path.
             if let Some(g) = self.gpu.as_mut() {
-                g.dev_visits.clear();
+                g.dev_visits[0].clear();
+                g.dev_visits[1].clear();
             }
             let mut proj_all = self.project_chunk(layer, &ins_all);
             for i in 0..n {
@@ -6881,7 +6895,7 @@ impl Model {
                 Some(g) => {
                     let ready = g.moe_generic_ready(layer);
                     let t = g.dev_attn.get(layer).and_then(|t| t.as_ref());
-                    let dv = g.dev_visits.get(visit).and_then(|v| v.as_ref());
+                    let dv = g.dev_visits[0].get(visit).and_then(|v| v.as_ref());
                     let ff = g
                         .experts
                         .get(layer)
@@ -7194,7 +7208,7 @@ impl Gpu {
                 t.log_floor,
             )
         };
-        let capacity = self.dev_visits.get(visit)?.as_ref()?.capacity;
+        let capacity = self.dev_visits[0].get(visit)?.as_ref()?.capacity;
         let m = xs.len();
         let q_dim = n_heads * head_dim;
         let waves_per_wg = 256u32 / self.wave_size.max(1);
@@ -7307,7 +7321,7 @@ impl Gpu {
         for (i, is_v) in [(0usize, false), (1usize, true)] {
             let (static_ptr, cache_ptr) = {
                 let t = self.dev_attn.get(layer)?.as_ref()?;
-                let dv = self.dev_visits.get(visit)?.as_ref()?;
+                let dv = self.dev_visits[0].get(visit)?.as_ref()?;
                 if is_v {
                     (t.conv_v.as_ptr(), dv.v_conv.as_ptr())
                 } else {
@@ -7423,7 +7437,7 @@ impl Gpu {
         }
 
         {
-            let kv_ptr = self.dev_visits.get(visit)?.as_ref()?.kv.as_ptr();
+            let kv_ptr = self.dev_visits[0].get(visit)?.as_ref()?.kv.as_ptr();
             let mut arg_k = unsafe { (self.y.as_ptr() as *mut u8).add(roff[1] * 4) as *mut c_void };
             let mut arg_v = unsafe { (self.y.as_ptr() as *mut u8).add(roff[2] * 4) as *mut c_void };
             let mut arg_kv = kv_ptr;
@@ -7573,7 +7587,7 @@ impl Gpu {
             }
         }
         {
-            let kv_ptr = self.dev_visits.get(visit)?.as_ref()?.kv.as_ptr();
+            let kv_ptr = self.dev_visits[0].get(visit)?.as_ref()?.kv.as_ptr();
             let mut arg_q = unsafe { (self.y.as_ptr() as *mut u8).add(roff[0] * 4) as *mut c_void };
             let mut arg_k = kv_ptr;
             let mut arg_v =
@@ -7675,7 +7689,7 @@ impl Gpu {
             }
             let (w, cache) = {
                 let t = self.dev_attn.get(layer)?.as_ref()?;
-                let dv = self.dev_visits.get(visit)?.as_ref()?;
+                let dv = self.dev_visits[0].get(visit)?.as_ref()?;
                 (t.post_conv.as_ptr(), dv.post_conv.as_ptr())
             };
             let mut arg_x = self.out_buf.as_ptr();
@@ -7728,6 +7742,7 @@ impl Gpu {
             (t.n_heads, t.head_dim, t.kv_heads, t.kv_dim)
         };
         let dv = self.dev_visits.iter().flatten().next()?;
+        let dv = dv.as_ref()?;
         let capacity = dv.capacity;
         let kv_ptr = dv.kv.as_ptr();
         // A fixed reference vector stands in for the query; the probe is about launch cost.

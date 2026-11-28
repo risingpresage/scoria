@@ -1567,3 +1567,36 @@ Remaining for batch-2: pair `dev_visits` (455 MiB, indexed by visit and used in
 `attn_finish_device`/`visit_chain`), then a host loop that runs sequence 0's visit on `stream`
 and sequence 1's on `stream2` with `cursor.select(..)` around each group and one join per visit,
 and per-sequence parity at 1/6/18/48.
+
+## 2026-11-28 — batch-2 step 2 landed: both sequences have their own KV rings
+
+`dev_visits` is now `[Vec<Option<DevVisit>>; 2]` — the 48 per-visit KV rings, conv caches and
+ffn caches exist twice — and a `seq: usize` threads through `visit_chain`,
+`attn_finish_device`, `device_visit` and a new `device_attn_ready_seq`. The chunk path and the
+probe keep sequence 0 through a thin `device_attn_ready` wrapper, so nothing else moved.
+
+```
+[vram] visit state 906.7 MiB, resident total 13587.4 MiB, free 2210.0 MiB of 16304.0 MiB
+```
+
+Both sets fit with 2.2 GiB still free. With every entry point passing `seq = 0`, behaviour is
+identical: 18-visit 4.292e-05, 48-visit 3.862e-05, `gpu-vs-host` 3.9e-05 with the argmax
+agreeing, token 21.83 ms (from 21.79–21.91), `check.sh` ALL PASSED, no warnings.
+
+**What is left for batch-2 is only the host loop**, and it is now well defined: the *counts* and
+the position have to become per-sequence alongside the buffers —
+`pos: [usize; 2]`, `n_blocks: [usize; 2]`, `n_prev_blocks: [usize; 2]` — and the pass/visit
+loop in `forward_normed_device` must, for each visit, do
+
+```
+seqs[0].select(); chain(seq 0) on `stream`
+seqs[1].select(); chain(seq 1) on `stream2`
+one join event
+```
+
+with the pass-boundary copies (pre/prev state, the message launches) duplicated per sequence and
+the head run once per sequence at the end. `SeqCursor::select` is the whole interface, and every
+buffer those steps touch is already paired.
+
+That restructure touches only `forward_normed_device` and three counters; it is where I would
+start with a fresh budget, and it cannot be shown correct in the calls remaining here.
