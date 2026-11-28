@@ -2802,6 +2802,18 @@ impl Gpu {
             })
             .collect();
         self.resident += bytes_added;
+        if std::env::var_os("SCORIA_VRAM_REPORT").is_some() {
+            // What a second decode sequence would cost: its own KV rings, convolution
+            // histories and ffn caches, since those are per (layer, visit).
+            let (free, total) = scoria_hip_rt::mem_info().unwrap_or((0, 0));
+            eprintln!(
+                "[vram] visit state {:.1} MiB, resident total {:.1} MiB, free {:.1} MiB of {:.1} MiB",
+                bytes_added as f64 / (1u64 << 20) as f64,
+                self.resident as f64 / (1u64 << 20) as f64,
+                free as f64 / (1u64 << 20) as f64,
+                total as f64 / (1u64 << 20) as f64
+            );
+        }
         if std::env::var_os("SCORIA_TRACE_CHUNK").is_some() {
             eprintln!(
                 "[dev-attn] tables {}/{}, visits {}/{}, pos_cap {}",

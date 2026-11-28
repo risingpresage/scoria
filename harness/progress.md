@@ -1506,3 +1506,32 @@ visit plus the DRAM latency of an 18 MB one-shot read, both of which the A/B has
 fusion, concurrency and ILP cannot reach. The honest conclusion is that decode sits at ~45.5
 tok/s (161 GB/s of 561) because 48 visits × ~28 dependent stages is the structure, and the
 target needs that structure changed — not another kernel.
+
+## 2026-11-28 — batch-2 decode is measured feasible; the redesign does not fit this session
+
+The next lever by elimination is pipelining two independent sequences through the two streams,
+since four kernel-level wins left the token flat and the forks were worth zero unless the group
+is large *and* narrow. That redesign needs a second set of per-sequence device state, so the
+first question is whether it fits — now measured rather than assumed (`SCORIA_VRAM_REPORT=1`):
+
+```
+[vram] visit state 455.1 MiB, resident total 13135.7 MiB, free 2682.0 MiB of 16304.0 MiB
+```
+
+**455 MiB per sequence of visit state** (48 KV rings plus the conv and ffn caches, which are per
+(layer, visit) and therefore per sequence) against **2,682 MiB free**: a second sequence fits
+with ~2.2 GiB to spare, and the duplicated scratch (`y` 6 MiB, `attn_buf`, `out_buf`,
+`part_ml/acc`, `streams_dev`, `msg_dev`, `h`/`blocks`) adds only a few tens of MiB.
+
+The work itself is a parameterisation, not an algorithm: a `seq: usize` threaded through
+`visit_chain`, `attn_finish_device`, `moe_generic_into`/`run_moe_indirect_at`, `rel_bias_at`,
+`messages_launch`, `block_attn_launch`, `gpu_download_state`/`gpu_upload_state` and the
+buffers they touch (`dev_visits`, `h_dev`, `blocks_dev`, `pre_*`, `prev_*`, `msg_dev`,
+`streams_dev`, `y`, `attn_buf`, `out_buf`, `gate_z`, `part_ml/acc`), plus a host-side loop that
+drives two tokens' visit chains interleaved with one join per visit. The two sequences are
+genuinely independent, so each visit's `seq 0` and `seq 1` launches can overlap on
+`stream`/`stream2` exactly as the projection split already does.
+
+That is ~15 method signatures and ~20 buffer accesses — a session-sized change with parity to
+re-verify at 1/6/18/48 per sequence. It is not something to start with the budget left in this
+one, so it is recorded here with the measured go/no-go instead of begun.
