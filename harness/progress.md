@@ -551,3 +551,78 @@ the mask and the ring disagree.
 relative bias 0.004, block queries and the rest of the host half 0.009, head ~0.004. The
 remaining structural cost is per-visit round trips, which is what the launch-only visit and
 then the hipGraph capture remove.
+
+## 2026-11-28 — the decode visit's attention half is launch-only: 16.8 tok/s
+Quiet 3x3 `measure.sh`: decode **0.059 s/token (16.80 tok/s)**, prefill c=32
+`--logits-last-only` **0.041 s/token (24.35 tok/s)**. Parity by depth: 1 visit **5.7e-06**,
+6 visits **7.6e-06**, 48 visits **3.4e-05**, argmax agrees, greedy `" Paris."`, deterministic,
+`./scripts/check.sh` ALL PASSED.
+
+**Landed.** The decode visit no longer copies its attention state to the host. 48 KV rings and
+convolution histories live in VRAM; the six projections write into the device buffer and are
+consumed there; then one launch each of `q_prep` (learned per-dimension scale + L2 clip +
+log-scale), `rel_prep` (the same for the relative state), `conv4` / `conv4_dyn` (static and
+dynamic 4-tap), `head_clip` (K), `head_rmsnorm` (V), `rel_bias`, `attn_decode_ring` (ring
+`t % capacity`, window, sink, bias row), `mul_sigmoid`, `W_o` and the post-convolution. The
+visit ends with a single 2304-value download. `gpu_projections` fell 0.008 -> 0.002 s and
+`rel_bias`/`heads` to 0.000.
+
+**Four bugs, each caught by a dump rather than by a hunch.** (1) The sink projection was
+placed at `q + 2*kv + 2*n_heads*d_rel` instead of after the gate, overlapping the gate's
+middle and clobbering the output gate — 3.2 in the logits. (2) `inkling2_rel_prep_f32`
+returned early for lanes past `d_rel`, so the wave reduction ran with inactive participants
+and produced a wrong norm — 0.89. (3) The ring must be appended at `self.pos - 1` (the 0-based
+key index the host calls `kv_pos`) while `tau` uses the 1-based position; using `pos` for both
+wrote the first token at slot 1 and attended over an empty slot 0 — 2.6. (4) `Model::reset`
+rebuilt the host caches but not the device rings, so a reset model attended over the previous
+run's keys: the repeat-token check went non-deterministic, which is how it was found.
+
+**Prefill did not get the same treatment and the ratio now shows it.** `chunk_visit` still runs
+the host attention half for its 32 positions, so prefill is **1.45x** decode rather than 2x —
+decode got faster, the ratio got worse. The chunk needs a batched device attention (append 32
+keys to the ring at once, one bias/attention launch per position but no host clips or decode),
+which is the next piece, followed by the hipGraph capture.
+
+## 2026-11-28 — chunk device attention: attempted, faulted, reverted (no change)
+The chunk path now has a batched projection pass into the device buffer and a per-position
+chain (`project_positions_dev` + `attn_finish_device` with a pre-projected base and an output
+slot, one download per visit). Wired this way, chunk-32 prefill and chunk-vs-single parity were
+**0.033 s/token and 3.3e-05 with 32/32 argmax agreement**, i.e. the design works.
+
+It is **not** committed: on `--length 128 --prefill-chunk 32` (four chunks, growing KV) the
+run died with `Memory access fault ... kernel: linear_q8_0` at `0x7ff0de200000`, a *device*
+address, so one of the per-position projection launches reads past `self.y`. The prime suspect
+is the dynamic-tap projections inside the chain: with `proj_base = Some(..)` the qn/kn/vn upload
+is skipped, so those two `linear_f32` launches still read `self.x` at the *decode* offsets
+(`n_embd`, `2*n_embd`) while the chunk uploaded its vectors at `m*n_embd`, `2*m*n_embd`. The
+fix is to pass the position's input offset through the chain. Reverted rather than left broken;
+the committed state is the 16.8 tok/s decode milestone with `check.sh` green.
+
+## 2026-11-28 — corrects the previous note: chunk device attention is a wash, not a win
+The chunk device-attention change was re-applied with the input-offset fix (the dynamic-tap
+projections now read the position's `kn`/`vn` at `m*n_embd + p*n_embd` instead of the decode
+offsets), and it **no longer faults**: `--length 32` and `--length 128 --prefill-chunk 32` both
+complete, with chunk-vs-single parity 3.3e-05 and 32/32 argmax agreement.
+
+It is also **not faster**. Measured back to back:
+
+| prefill | committed (host attention half) | chunk device half |
+|---|---|---|
+| `--length 32`, chunk 32 | 0.033 s/token (30.2 tok/s) | 0.033 s/token (29.9) |
+| `--length 128`, chunk 32 | 0.041 s/token (24.3) | 0.041 s/token (24.2) |
+
+The 0.033-vs-0.041 difference I read as progress last turn is a **length effect** (one chunk
+with an empty-to-32 KV versus four chunks grown to 128), not a code effect: the committed host
+path also measures 0.033 at length 32.
+
+Why the device chunk path gains nothing: it is launch-bound. Each position runs the six
+projections plus eight chain kernels, so a 32-position chunk issues ~448 launches per visit,
+and at ~15 us each that is ~6.7 ms/visit — the same order as the host work it replaces. Making
+it pay requires a **position axis** (`grid.y`) in the chain kernels (`q_prep`, `rel_prep`,
+`conv4_dyn`, `head_clip`, `head_rmsnorm`, `rel_bias`, `attn_decode_ring`, `mul_sigmoid`,
+post-`conv4`) so a chunk is ~14 launches instead of 448 — with the projections also writing to a
+per-position stride so their six launches cover the whole chunk.
+
+Reverted again: a wash does not justify the extra code. The committed state is decode
+**0.059 s/token (16.8 tok/s)** and prefill **0.041 s/token (24.35 tok/s)** at length 128, both
+verified with `check.sh` green.
