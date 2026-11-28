@@ -5744,77 +5744,62 @@ for (unsigned b0 = 0u; b0 < nb; b0 += SCORIA_WAVE_SIZE) {
 
     // ---- codec 3: IQ2_S, 82 B per 256
     if (CODEC == 3u) {
-
-for (unsigned sub = lane; sub < nb * 8u; sub += SCORIA_WAVE_SIZE) {
-unsigned b = sub >> 3;
-unsigned ib32 = sub & 7u;
-    const unsigned char* blk = w_row + (size_t)b * 82u;
-    float d = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk));
-    const unsigned char* qs = blk + 2u;
-    const unsigned char* qh = blk + 66u;
-    const unsigned char* scales = blk + 74u;
-    const float* xp = x_row + (size_t)b * 256u;
-    float blk_sum = 0.0f;
-    {
-// one 32-element sub-block per lane-iteration
-        unsigned char sc_byte = scales[ib32];
-        unsigned char qh_byte = qh[ib32];
-        float db0 = d * (0.5f + (float)(sc_byte & 0x0Fu)) * 0.25f;
-        float db1 = d * (0.5f + (float)(sc_byte >> 4)) * 0.25f;
-        for (unsigned l = 0u; l < 4u; ++l) {
-            unsigned hi = ((unsigned)(qh_byte >> (2u * l)) & 0x03u) << 8;
+        // One lane per 8-weight group, the `gemv_q8_0_f32` register shape (see codec 2).
+        unsigned ngroups = nb * 32u;
+        for (unsigned g = lane; g < ngroups; g += SCORIA_WAVE_SIZE) {
+            unsigned b = g >> 5;
+            unsigned r = g & 31u;
+            unsigned ib32 = r >> 2;
+            unsigned l = r & 3u;
+            const unsigned char* blk = w_row + (size_t)b * 82u;
+            float d = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk));
+            const unsigned char* qs = blk + 2u;
+            unsigned char sc_byte = blk[74u + ib32];
+            float scale = (l < 2u) ? d * (0.5f + (float)(sc_byte & 0x0Fu)) * 0.25f
+                                   : d * (0.5f + (float)(sc_byte >> 4)) * 0.25f;
+            unsigned hi = ((unsigned)(blk[66u + ib32] >> (2u * l)) & 0x03u) << 8;
             unsigned index = (unsigned)qs[4u * ib32 + l] | hi;
             unsigned long long grid = SCORIA_IQ2S_GRID[index];
             unsigned signs = (unsigned)qs[32u + 4u * ib32 + l];
-            float scale = (l < 2u) ? db0 : db1;
-            const float* xg = xp + ib32 * 32u + l * 8u;
-            float g_sum = 0.0f;
+            const float* xg = x_row + (size_t)b * 256u + ib32 * 32u + l * 8u;
+            float gsum = 0.0f;
             #pragma unroll
             for (unsigned j = 0u; j < 8u; ++j) {
                 float w = (float)((unsigned)((grid >> (j * 8u)) & 0xFFull));
-                g_sum += w * scoria_iq_sign(signs, j) * xg[j];
+                gsum += w * scoria_iq_sign(signs, j) * xg[j];
             }
-            blk_sum += scale * g_sum;
+            acc += scale * gsum;
         }
     }
-    acc += blk_sum;
-}
-    }
+
     // ---- codec 4: IQ3_XXS, 98 B per 256
     if (CODEC == 4u) {
-
-for (unsigned sub = lane; sub < nb * 8u; sub += SCORIA_WAVE_SIZE) {
-unsigned b = sub >> 3;
-unsigned ib32 = sub & 7u;
-    const unsigned char* blk = w_row + (size_t)b * 98u;
-    float d = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk));
-    const unsigned char* qs = blk + 2;
-    const float* xp = x_row + (size_t)b * 256u;
-    float blk_sum = 0.0f;
-    {
-// one 32-element sub-block per lane-iteration
-        unsigned aux = (unsigned)qs[64 + 4 * ib32]
-                     | ((unsigned)qs[65 + 4 * ib32] << 8)
-                     | ((unsigned)qs[66 + 4 * ib32] << 16)
-                     | ((unsigned)qs[67 + 4 * ib32] << 24);
-        float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
-        for (unsigned l = 0; l < 4u; ++l) {
+        // One lane per 8-weight group, the `gemv_q8_0_f32` register shape (see codec 2).
+        unsigned ngroups = nb * 32u;
+        for (unsigned g = lane; g < ngroups; g += SCORIA_WAVE_SIZE) {
+            unsigned b = g >> 5;
+            unsigned r = g & 31u;
+            unsigned ib32 = r >> 2;
+            unsigned l = r & 3u;
+            const unsigned char* blk = w_row + (size_t)b * 98u;
+            float d = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk));
+            const unsigned char* qs = blk + 2u;
+            unsigned aux = scoria_read_u32_unaligned(blk + 66u + 4u * ib32);
+            float scale = d * (0.5f + (float)(aux >> 28)) * 0.5f;
             unsigned signs = (unsigned)SCORIA_KSIGNS_IQ2XS[(aux >> (7u * l)) & 127u];
             unsigned g1 = SCORIA_IQ3XXS_GRID[(unsigned)qs[8u * ib32 + 2u * l]];
             unsigned g2 = SCORIA_IQ3XXS_GRID[(unsigned)qs[8u * ib32 + 2u * l + 1u]];
-            const float* xg = xp + ib32 * 32u + l * 8u;
-            float g_sum = 0.0f;
+            const float* xg = x_row + (size_t)b * 256u + ib32 * 32u + l * 8u;
+            float gsum = 0.0f;
             #pragma unroll
             for (unsigned j = 0u; j < 4u; ++j) {
-                g_sum += (float)((g1 >> (j * 8u)) & 0xFFu) * scoria_iq_sign(signs, j) * xg[j];
-                g_sum += (float)((g2 >> (j * 8u)) & 0xFFu) * scoria_iq_sign(signs, j + 4u) * xg[j + 4u];
+                gsum += (float)((g1 >> (j * 8u)) & 0xFFu) * scoria_iq_sign(signs, j) * xg[j];
+                gsum += (float)((g2 >> (j * 8u)) & 0xFFu) * scoria_iq_sign(signs, j + 4u) * xg[j + 4u];
             }
-            blk_sum += db * g_sum;
+            acc += scale * gsum;
         }
     }
-    acc += blk_sum;
-}
-    }
+
     // ---- codec 5: IQ3_S, 110 B per 256
     if (CODEC == 5u) {
 
@@ -5861,62 +5846,52 @@ for (unsigned b = lane; b < nb; b += SCORIA_WAVE_SIZE) {
     }
     // ---- codec 6: Q3_K, 110 B per 256
     if (CODEC == 6u) {
-
-for (unsigned b = lane; b < nb; b += SCORIA_WAVE_SIZE) {
-    const unsigned char* blk = w_row + (size_t)b * 110u;
-    const unsigned char* hmask = blk;
-    const unsigned char* qsrc = blk + 32u;
-    float d_all = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk + 108u));
-    const float* xp = x_row + (size_t)b * 256u;
-
-    unsigned a0 = scoria_read_u32_unaligned(blk + 96u);
-    unsigned a1 = scoria_read_u32_unaligned(blk + 100u);
-    unsigned tmp = scoria_read_u32_unaligned(blk + 104u);
-    const unsigned kmask1 = 0x03030303u;
-    const unsigned kmask2 = 0x0f0f0f0fu;
-    unsigned sc_words[4];
-    sc_words[0] = (a0 & kmask2) | ((tmp & kmask1) << 4);
-    sc_words[1] = (a1 & kmask2) | (((tmp >> 2) & kmask1) << 4);
-    sc_words[2] = ((a0 >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
-    sc_words[3] = ((a1 >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
-
-    float blk_sum = 0.0f;
-    unsigned is = 0u;
-    for (unsigned half = 0u; half < 2u; ++half) {
-        for (unsigned it = 0u; it < 4u; ++it) {
+        // One lane per 16-weight group (half x it x which = 16 groups per block), so no single
+        // lane walks the whole 256-element block: that shape needed 128 VGPRs, over the
+        // 96-VGPR decode budget, because the compiler kept the unrolled block body alive.
+        unsigned ngroups = nb * 16u;
+        for (unsigned g = lane; g < ngroups; g += SCORIA_WAVE_SIZE) {
+            unsigned b = g >> 4;
+            unsigned r = g & 15u;
+            unsigned half = r >> 3;
+            unsigned it = (r >> 1) & 3u;
+            unsigned which = r & 1u;
+            const unsigned char* blk = w_row + (size_t)b * 110u;
+            const unsigned char* hmask = blk;
+            const unsigned char* qsrc = blk + 32u;
+            float d_all = scoria_f16_bits_to_f32(scoria_read_u16_unaligned(blk + 108u));
+            const float* xp = x_row + (size_t)b * 256u;
+            unsigned a0 = scoria_read_u32_unaligned(blk + 96u);
+            unsigned a1 = scoria_read_u32_unaligned(blk + 100u);
+            unsigned tmp = scoria_read_u32_unaligned(blk + 104u);
+            const unsigned kmask1 = 0x03030303u;
+            const unsigned kmask2 = 0x0f0f0f0fu;
+            // Only the scale word this group needs, rather than all four.
+            unsigned is = half * 8u + it * 2u + which;
+            unsigned kk = is >> 2;
+            unsigned word = (kk == 0u) ? ((a0 & kmask2) | ((tmp & kmask1) << 4))
+                          : (kk == 1u) ? ((a1 & kmask2) | (((tmp >> 2) & kmask1) << 4))
+                          : (kk == 2u) ? (((a0 >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4))
+                                       : (((a1 >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4));
+            unsigned sc_raw = (word >> ((is & 3u) * 8u)) & 0xFFu;
+            float dl = d_all * ((float)(signed char)sc_raw - 32.0f);
             unsigned shift = it * 2u;
             unsigned m_bit = 1u << it;
-
-            unsigned sc_raw0 = (sc_words[is >> 2] >> ((is & 3u) * 8u)) & 0xFFu;
-            float dl0 = d_all * ((float)(signed char)sc_raw0 - 32.0f);
-            ++is;
-            const float* xp0 = xp + half * 128u + it * 32u;
-            float s0 = 0.0f;
+            // `which` selects the 16-element half of the 32 weights that `it` covers.
+            const float* xg = xp + half * 128u + it * 32u + which * 16u;
+            const unsigned char* qg = qsrc + half * 32u + which * 16u;
+            const unsigned char* hg = hmask + which * 16u;
+            float gsum = 0.0f;
             #pragma unroll
             for (unsigned l = 0u; l < 16u; ++l) {
-                int qv = (int)((qsrc[half * 32u + l] >> shift) & 3u);
-                int sub = (hmask[l] & m_bit) ? 0 : 4;
-                s0 += (float)(qv - sub) * xp0[l];
+                int qv = (int)((qg[l] >> shift) & 3u);
+                int sub = (hg[l] & m_bit) ? 0 : 4;
+                gsum += (float)(qv - sub) * xg[l];
             }
-            blk_sum += dl0 * s0;
-
-            unsigned sc_raw1 = (sc_words[is >> 2] >> ((is & 3u) * 8u)) & 0xFFu;
-            float dl1 = d_all * ((float)(signed char)sc_raw1 - 32.0f);
-            ++is;
-            const float* xp1 = xp0 + 16u;
-            float s1 = 0.0f;
-            #pragma unroll
-            for (unsigned l = 0u; l < 16u; ++l) {
-                int qv = (int)((qsrc[half * 32u + 16u + l] >> shift) & 3u);
-                int sub = (hmask[16u + l] & m_bit) ? 0 : 4;
-                s1 += (float)(qv - sub) * xp1[l];
-            }
-            blk_sum += dl1 * s1;
+            acc += dl * gsum;
         }
     }
-    acc += blk_sum;
-}
-    }
+
     // ---- codec 7: NVFP4, 36 B per 64
     if (CODEC == 7u) {
 unsigned e2m1_lut = __float_as_uint(scoria_e2m1(lane & 15u));

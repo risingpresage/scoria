@@ -456,10 +456,10 @@ mod tests {
             // the format rather than the 96-VGPR fused-GEMV budget; 0 spills is the invariant.
             ("moe_gemv_iq4nl", 64u32),
             ("moe_gemv_iq2_xs", 48u32),
-            ("moe_gemv_iq2_s", 104u32),
-            ("moe_gemv_iq3_xxs", 96u32),
+            ("moe_gemv_iq2_s", 48u32),
+            ("moe_gemv_iq3_xxs", 48u32),
             ("moe_gemv_iq3_s", 80u32),
-            ("moe_gemv_q3_k", 128u32),
+            ("moe_gemv_q3_k", 80u32),
             ("moe_gemv_nvfp4", 56u32),
             ("inkling2_conv4_kv_f32", 32u32),
             ("inkling2_kv_finalize_f32", 32u32),

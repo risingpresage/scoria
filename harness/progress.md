@@ -1474,3 +1474,35 @@ by `adversarial_moe_expert_gemv_indirect_matches_the_linear_kernels` against the
 `moe_gemv_q3_k` remains at **128 VGPRs**, the only arm still over the 96 budget; `iq2_s` is 95 and
 `iq3_xxs` 88, so they comply. The q3_k arm is the most entangled of the six (hmask, qsrc and four
 `sc_words` unpacked per iteration), which is why it is the last one, and it is the next target.
+
+## 2026-11-28 — every expert kernel is now inside the 96-VGPR budget (Q3_K 128 → 66)
+
+The remaining over-budget arms went to the same one-lane-per-group shape that took IQ2_XS from
+98 to 36. Q3_K was the entangled one: its block body unpacked four `sc_words` and walked
+`half × it × 16 l`, which the compiler kept alive at 128 VGPRs. It is now one lane per 16-weight
+group (16 groups per 256-block), computing only the scale *word* that group needs.
+
+| kernel | before | after | spills |
+|---|---|---|---|
+| `moe_gemv_iq2_xs` | 98 | **36** | 0 |
+| `moe_gemv_iq2_s` | 95 | **36** | 0 |
+| `moe_gemv_iq3_xxs` | 88 | **31** | 0 |
+| `moe_gemv_q3_k` | 128 | **66** | 0 |
+| `moe_gemv_iq4nl` | 55 | 55 | 0 |
+| `moe_gemv_nvfp4` | 46 | 46 | 0 |
+
+That is 9 of 16 expert tensors converted (plus the two that were already compliant) and the
+**96-VGPR decode guardrail is now met by every expert kernel**, with the equivalence oracle
+green against the untouched `linear_*` kernels at each step. The budgets are tightened to
+48/48/48/80 so a regression fails the test.
+
+**The token did not move: 21.91 ms against 21.86 ms.** Parity is 3.86e-05 at 48 visits
+(4.29e-05 at 18), argmax agrees, `check.sh` ALL PASSED.
+
+That is the fourth kernel-level improvement this session with no token-level effect, and it
+settles the question the register work was testing: the expert arms are **not** register- or
+occupancy-limited in the pipeline. Their cost is the dependency position at the end of each
+visit plus the DRAM latency of an 18 MB one-shot read, both of which the A/B has already shown
+fusion, concurrency and ILP cannot reach. The honest conclusion is that decode sits at ~45.5
+tok/s (161 GB/s of 561) because 48 visits × ~28 dependent stages is the structure, and the
+target needs that structure changed — not another kernel.
