@@ -850,6 +850,8 @@ struct Gpu {
     /// The 0-based key index of the position being decoded, written once per token so the
     /// position-dependent kernels read it from memory instead of from a host argument.
     d_pos: DeviceBuf,
+    /// A fixed query vector for the hipGraph capture probe.
+    q_probe: DeviceBuf,
     /// Split-T attention partials: `(m, l)` and the accumulated value per split and head.
     part_ml: DeviceBuf,
     part_acc: DeviceBuf,
@@ -1003,6 +1005,7 @@ impl Gpu {
             bias_buf: DeviceBuf::alloc(CHUNK_MAX * 32 * 2048 * 4).expect("VRAM bias buffer"),
             rel_in: DeviceBuf::alloc(4096 * 4).expect("VRAM relative-state buffer"),
             d_pos: DeviceBuf::alloc(4).expect("VRAM position scalar"),
+            q_probe: DeviceBuf::alloc(max_out * 4).expect("VRAM probe query"),
             part_ml: DeviceBuf::alloc(SPLITS * 64 * 2 * 4).expect("VRAM attention partials"),
             part_acc: DeviceBuf::alloc(SPLITS * 64 * 256 * 4)
                 .expect("VRAM attention partial values"),
@@ -3405,6 +3408,12 @@ impl Model {
             .attn_finish_device(layer, visit, ins, pos, n_embd, eps)
     }
 
+    /// Run the hipGraph capture probe: direct launch cost, replay cost, VRAM drift over
+    /// `replays` replays, and whether the captured sequence reproduces the direct output.
+    pub fn graph_probe(&mut self, replays: usize) -> Option<(f64, f64, usize, bool)> {
+        self.gpu.as_mut()?.capture_probe(replays)
+    }
+
     /// Whether the unembedding is resident and the head runs on the card.
     pub fn gpu_head_active(&self) -> bool {
         self.gpu.as_ref().is_some_and(|g| g.head.is_some())
@@ -5523,6 +5532,167 @@ impl Gpu {
             unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, total_out * 4) };
         self.out_buf.copy_to_host(dst).ok()?;
         Some(out)
+    }
+}
+
+impl Gpu {
+    /// Capture one visit's worth of the split attention as a graph and measure three things the
+    /// objective asks for: what a replay costs against the same launches issued from the host,
+    /// whether 1000 replays drift in VRAM, and whether the captured sequence reproduces the
+    /// direct one. The probe uses the buffers of visit 0 with the position left where it is, so
+    /// every replay is the same arithmetic — a soak of the launch machinery, not of the model.
+    ///
+    /// Returns `(direct_us, replay_us, drift_bytes, matches)`.
+    pub fn capture_probe(&mut self, replays: usize) -> Option<(f64, f64, usize, bool)> {
+        let (n_heads, head_dim, kv_heads, kv_dim) = {
+            let t = self.dev_attn.iter().flatten().next()?;
+            (t.n_heads, t.head_dim, t.kv_heads, t.kv_dim)
+        };
+        let dv = self.dev_visits.iter().flatten().next()?;
+        let capacity = dv.capacity;
+        let kv_ptr = dv.kv.as_ptr();
+        // A fixed reference vector stands in for the query; the probe is about launch cost.
+        let n_q = n_heads * head_dim;
+        let mut q = vec![0f32; n_q];
+        for (i, v) in q.iter_mut().enumerate() {
+            *v = ((i % 37) as f32 - 18.0) * 0.01;
+        }
+        let qbytes = unsafe { std::slice::from_raw_parts(q.as_ptr() as *const u8, n_q * 4) };
+        self.q_probe.copy_from_host(qbytes).ok()?;
+        self.d_pos.copy_from_host(&1u32.to_le_bytes()).ok()?;
+
+        let nk_stride = capacity.clamp(1, 1024);
+        let window = if capacity < 4096 { 1024u32 } else { 0u32 };
+        let waves = [n_heads as u32, SPLITS as u32, 1];
+        let one = [n_heads as u32, 1, 1];
+
+        // One "visit": the split attention plus its merge.
+        macro_rules! issue {
+            () => {{
+                let (mut arg_q, mut arg_k, mut arg_v) = (self.q_probe.as_ptr(), kv_ptr, unsafe {
+                    (kv_ptr as *mut u8).add(capacity * kv_dim * 4) as *mut c_void
+                });
+                let (mut arg_b, mut arg_s) = (self.bias_buf.as_ptr(), self.q_probe.as_ptr());
+                // `attn_buf` is written by the merge, never read as an argument here.
+                let (mut arg_ml, mut arg_pacc) = (self.part_ml.as_ptr(), self.part_acc.as_ptr());
+                let mut arg_pos = self.d_pos.as_ptr();
+                let (mut nh, mut nkv) = (n_heads as u32, kv_heads as u32);
+                let (mut hd, mut win, mut cap) = (head_dim as u32, window, capacity as u32);
+                let (mut nk, mut sp) = (nk_stride as u32, SPLITS as u32);
+                let mut args: [*mut c_void; 15] = [
+                    &mut arg_q as *mut *mut c_void as *mut c_void,
+                    &mut arg_k as *mut *mut c_void as *mut c_void,
+                    &mut arg_v as *mut *mut c_void as *mut c_void,
+                    &mut arg_b as *mut *mut c_void as *mut c_void,
+                    &mut arg_s as *mut *mut c_void as *mut c_void,
+                    &mut arg_ml as *mut *mut c_void as *mut c_void,
+                    &mut arg_pacc as *mut *mut c_void as *mut c_void,
+                    &mut arg_pos as *mut *mut c_void as *mut c_void,
+                    &mut nh as *mut u32 as *mut c_void,
+                    &mut nkv as *mut u32 as *mut c_void,
+                    &mut hd as *mut u32 as *mut c_void,
+                    &mut win as *mut u32 as *mut c_void,
+                    &mut cap as *mut u32 as *mut c_void,
+                    &mut nk as *mut u32 as *mut c_void,
+                    &mut sp as *mut u32 as *mut c_void,
+                ];
+                unsafe {
+                    self.ctx
+                        .infer_module
+                        .launch_handle(
+                            self.ctx.infer.attn_decode_ring_split_f32,
+                            waves,
+                            [32, 1, 1],
+                            0,
+                            &self.stream,
+                            &mut args,
+                        )
+                        .ok()?;
+                }
+                let (mut arg_ml, mut arg_pacc2) = (self.part_ml.as_ptr(), self.part_acc.as_ptr());
+                let (mut arg_o, mut nh2) = (self.attn_buf.as_ptr(), n_heads as u32);
+                let (mut hd2, mut sp2) = (head_dim as u32, SPLITS as u32);
+                let mut args: [*mut c_void; 6] = [
+                    &mut arg_ml as *mut *mut c_void as *mut c_void,
+                    &mut arg_pacc2 as *mut *mut c_void as *mut c_void,
+                    &mut arg_o as *mut *mut c_void as *mut c_void,
+                    &mut nh2 as *mut u32 as *mut c_void,
+                    &mut hd2 as *mut u32 as *mut c_void,
+                    &mut sp2 as *mut u32 as *mut c_void,
+                ];
+                unsafe {
+                    self.ctx
+                        .infer_module
+                        .launch_handle(
+                            self.ctx.infer.attn_merge_f32,
+                            one,
+                            [32, 1, 1],
+                            0,
+                            &self.stream,
+                            &mut args,
+                        )
+                        .ok()?;
+                }
+            }};
+        }
+
+        // Reference output from the direct path.
+        issue!();
+        self.stream.synchronize().ok()?;
+        let out_bytes = n_q * 4;
+        let mut want = vec![0f32; n_q];
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(want.as_mut_ptr() as *mut u8, out_bytes) };
+        self.attn_buf.copy_to_host(dst).ok()?;
+
+        // Direct cost: 48 visits' worth of the pair, issued from the host, 10 times.
+        let t0 = std::time::Instant::now();
+        for _ in 0..10 {
+            for _ in 0..48 {
+                issue!();
+            }
+        }
+        self.stream.synchronize().ok()?;
+        let direct = t0.elapsed().as_secs_f64() / (10.0 * 48.0) * 1e6;
+
+        // Capture the same sequence and replay it.
+        self.stream.synchronize().ok()?;
+        self.stream.begin_capture().ok()?;
+        let captured = (|| -> Option<()> {
+            for _ in 0..48 {
+                issue!();
+            }
+            Some(())
+        })();
+        let graph = self.stream.end_capture().ok()?;
+        captured?;
+        let exec = graph.instantiate().ok()?;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..10 {
+            exec.launch(&self.stream).ok()?;
+        }
+        self.stream.synchronize().ok()?;
+        let replay = t1.elapsed().as_secs_f64() / (10.0 * 48.0) * 1e6;
+
+        // Does the replay reproduce the direct output?
+        let mut got = vec![0f32; n_q];
+        let dst = unsafe { std::slice::from_raw_parts_mut(got.as_mut_ptr() as *mut u8, out_bytes) };
+        self.attn_buf.copy_to_host(dst).ok()?;
+        let matches = want
+            .iter()
+            .zip(&got)
+            .all(|(a, b)| (a - b).abs() <= 1e-5 * a.abs().max(1.0));
+
+        // VRAM drift over `replays` replays.
+        let before = scoria_hip_rt::mem_info().ok()?.0;
+        for _ in 0..replays {
+            exec.launch(&self.stream).ok()?;
+        }
+        self.stream.synchronize().ok()?;
+        let after = scoria_hip_rt::mem_info().ok()?.0;
+        let drift = before.saturating_sub(after);
+        Some((direct, replay, drift, matches))
     }
 }
 

@@ -1262,6 +1262,23 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         println!("--- generated ---\n{decoded}\n-----------------");
     }
 
+    if rest.iter().any(|a| a == "--graph-probe") {
+        let replays = arg_val(rest, "--replays")
+            .map(|v| v.parse::<usize>().unwrap_or(1000))
+            .unwrap_or(1000);
+        match model.graph_probe(replays) {
+            Some((direct, replay, drift, matches)) => {
+                println!(
+                    "graph probe: direct {direct:.1} us/visit, replay {replay:.1} us/visit ({:.2}x), drift over {replays} replays {:.2} MiB, output matches: {matches}",
+                    direct / replay,
+                    drift as f64 / (1u64 << 20) as f64
+                );
+            }
+            None => println!("graph probe: unavailable"),
+        }
+        return Ok(());
+    }
+
     if let Some(path) = &dump_logits {
         // Raw f32 LE of the final position's logits: the GPU-vs-host parity check needs the
         // whole vector, not the printed top-k.
