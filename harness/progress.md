@@ -829,3 +829,31 @@ worked before: dump the post-gate attention vector for visit 18 on both paths an
 Reverted again rather than shipped: decode is back at 0.060 s/token with max|dlogit| 3.3e-05 at
 48 visits, greedy `" Paris."`, check.sh green. Two things are now established for the next
 attempt: the gate/norm chain is correct, and the remaining error is not in it.
+
+## 2026-11-28 — hipGraph probe: launches are 9.6 us/visit, so capture is worth <10% of decode
+`--graph-probe` captures the split attention plus its merge (48 visits' worth, 96 launches) in a
+hipGraph and measures what the objective has been asking about:
+
+| | value |
+|---|---|
+| direct launch cost | **9.6 us per visit** |
+| replayed from the graph | **8.5-9.1 us per visit** (1.05-1.13x) |
+| VRAM drift over **1000 replays** | **0.00 MiB** |
+| replay reproduces the direct output | **true** |
+
+**This overturns the working hypothesis of the last several turns.** A visit is ~18 launches, so
+~90 us of the 1.23 ms each visit actually takes. Launch overhead is ~7% of decode, and a graph
+buys under 10% — not the 3-4x I had assumed. The remaining ~1.1 ms is the **eight synchronous
+host↔device copies** a visit performs: six gate pairs (`hidden`/`message` up, gate result down),
+the 98 KB bias block down, and the attention output down. Each `copy_from_host` /
+`copy_to_host` on a pageable buffer stalls the stream, and that is why fusing the explicit
+synchronisations changed nothing: it was never the `synchronize()` calls.
+
+So the prenorm work is not a 0.002 s nicety — it is the change that removes six of those eight
+stalls, and the earlier measurement was taken on a path where the gate arithmetic was right and
+only the *downstream* part diverged. That is where the next attempt starts, with the
+attention-output probe for visit 18 already specified.
+
+Also recorded: the soak machinery the criterion asks for now exists and passes on a probe
+sequence (0.00 MiB over 1000 replays), so the remaining work for a model-level soak is the
+launch-only sequence, not the harness.
