@@ -5693,3 +5693,41 @@ extern "C" __global__ void inkling2_block_attn_f32(const float* __restrict__ que
         o[i] = acc;
     }
 }
+
+// The MoE epilogue in one launch: the slot-ordered weighted reduce, the `ffn_post_conv` 4-tap
+// convolution over the chunk (carrying its tap cache in registers) and the residual add.
+// `boundary != 0` means the visit opens a new block, so the residual is the MoE output alone.
+// This replaces three launches (reduce, conv, add) and keeps the result in `out`, which is
+// where the next visit's attention half reads its input from.
+extern "C" __global__ void inkling2_moe_reduce_postconv_f32(
+    const float* __restrict__ down, const float* __restrict__ weights,
+    const unsigned* __restrict__ assign_of, const float* __restrict__ residual,
+    const float* __restrict__ post_w, float* __restrict__ post_cache, float* __restrict__ out,
+    unsigned n_embd, unsigned top_k, unsigned m, unsigned boundary) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n_embd;
+         i += gridDim.x * blockDim.x) {
+        const float* w = post_w + (size_t)i * 4u;
+        float lag1 = post_cache[i];
+        float lag2 = post_cache[n_embd + i];
+        float lag3 = post_cache[2u * n_embd + i];
+        for (unsigned p = 0; p < m; ++p) {
+            float acc = 0.0f;
+            for (unsigned slot = 0; slot < top_k; ++slot) {
+                unsigned idx = p * top_k + slot;
+                unsigned a = assign_of ? assign_of[idx] : idx;
+                acc += weights[idx] * down[(size_t)a * n_embd + i];
+            }
+            float current = acc;
+            float conv = w[0] * lag3 + w[1] * lag2 + w[2] * lag1 + w[3] * current;
+            lag3 = lag2;
+            lag2 = lag1;
+            lag1 = current;
+            float y = (conv + current) * 0.447213595499958f;
+            float res = boundary ? 0.0f : residual[(size_t)p * n_embd + i];
+            out[(size_t)p * n_embd + i] = res + y;
+        }
+        post_cache[i] = lag1;
+        post_cache[n_embd + i] = lag2;
+        post_cache[2u * n_embd + i] = lag3;
+    }
+}

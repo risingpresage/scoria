@@ -4264,3 +4264,122 @@ fn adversarial_embed_lookup_q5_k() {
         );
     }
 }
+
+/// The fused MoE epilogue against the three host steps it replaces: the slot-ordered weighted
+/// reduce, `short_conv1d_4tap` (with its cache carried across the chunk), and the residual add.
+#[test]
+fn adversarial_inkling2_moe_reduce_postconv() {
+    use scoria_engine::inkling2_attn::short_conv1d_4tap;
+    let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
+    let stream = HipStream::new().expect("HipStream::new");
+    for &(n_embd, top_k, m, boundary, bucketed) in &[
+        (64usize, 3usize, 1usize, 0u32, false),
+        (64, 4, 5, 0, true),
+        (256, 8, 3, 1, false),
+    ] {
+        let n_assign = if bucketed {
+            n_embd.min(8) * m
+        } else {
+            m * top_k
+        };
+        let n_assign = n_assign.max(m * top_k);
+        let down: Vec<f32> = (0..n_assign * n_embd)
+            .map(|i| (((i * 17 + 5) % 43) as f32 - 21.0) * 0.02)
+            .collect();
+        let weights: Vec<f32> = (0..m * top_k)
+            .map(|i| 0.3 + ((i * 13) % 7) as f32 * 0.1)
+            .collect();
+        // Identity mapping unless the bucketed form is under test, in which case a permutation.
+        let assign_of: Vec<u32> = (0..(m * top_k) as u32)
+            .map(|i| {
+                if bucketed {
+                    (n_assign as u32 - 1) - (i % n_assign as u32)
+                } else {
+                    i
+                }
+            })
+            .collect();
+        let residual: Vec<f32> = (0..m * n_embd)
+            .map(|i| (((i * 29 + 7) % 37) as f32 - 18.0) * 0.01)
+            .collect();
+        let post_w: Vec<f32> = (0..n_embd * 4)
+            .map(|i| (((i * 11 + 3) % 19) as f32 - 9.0) * 0.01)
+            .collect();
+        let cache0: Vec<f32> = (0..3 * n_embd)
+            .map(|i| (((i * 5 + 1) % 17) as f32 - 8.0) * 0.02)
+            .collect();
+
+        // Reference: reduce, then the convolution (cache carried), then the residual.
+        let mut want = vec![0f32; m * n_embd];
+        let mut want_cache = cache0.clone();
+        for p in 0..m {
+            for i in 0..n_embd {
+                let mut acc = 0.0f32;
+                for slot in 0..top_k {
+                    let idx = p * top_k + slot;
+                    let a = assign_of[idx] as usize;
+                    acc += weights[idx] * down[a * n_embd + i];
+                }
+                want[p * n_embd + i] = acc;
+            }
+            let slice = &mut want[p * n_embd..(p + 1) * n_embd];
+            short_conv1d_4tap(slice, &post_w, &mut want_cache, n_embd);
+            for i in 0..n_embd {
+                let res = if boundary != 0 {
+                    0.0
+                } else {
+                    residual[p * n_embd + i]
+                };
+                want[p * n_embd + i] += res;
+            }
+        }
+
+        let mut d_down = DeviceBuf::alloc(down.len() * 4).unwrap();
+        let mut d_w = DeviceBuf::alloc(weights.len() * 4).unwrap();
+        let mut d_aof = DeviceBuf::alloc(assign_of.len() * 4).unwrap();
+        let mut d_res = DeviceBuf::alloc(residual.len() * 4).unwrap();
+        let mut d_pw = DeviceBuf::alloc(post_w.len() * 4).unwrap();
+        let mut d_cache = DeviceBuf::alloc(cache0.len() * 4).unwrap();
+        let d_out = DeviceBuf::alloc(want.len() * 4).unwrap();
+        d_down.copy_from_host(to_bytes(&down)).unwrap();
+        d_w.copy_from_host(to_bytes(&weights)).unwrap();
+        d_aof.copy_from_host(to_bytes(&assign_of)).unwrap();
+        d_res.copy_from_host(to_bytes(&residual)).unwrap();
+        d_pw.copy_from_host(to_bytes(&post_w)).unwrap();
+        d_cache.copy_from_host(to_bytes(&cache0)).unwrap();
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.moe_reduce_postconv_f32,
+            [(n_embd as u32).div_ceil(256), 1, 1],
+            [256, 1, 1],
+            vec![
+                ArgVal::Ptr(d_down.as_ptr()),
+                ArgVal::Ptr(d_w.as_ptr()),
+                ArgVal::Ptr(d_aof.as_ptr()),
+                ArgVal::Ptr(d_res.as_ptr()),
+                ArgVal::Ptr(d_pw.as_ptr()),
+                ArgVal::Ptr(d_cache.as_ptr()),
+                ArgVal::Ptr(d_out.as_ptr()),
+                ArgVal::U32(n_embd as u32),
+                ArgVal::U32(top_k as u32),
+                ArgVal::U32(m as u32),
+                ArgVal::U32(boundary),
+            ],
+        );
+        stream.synchronize().unwrap();
+        let mut got = vec![0f32; want.len()];
+        let mut got_cache = vec![0f32; cache0.len()];
+        d_out.copy_to_host(to_bytes_mut(&mut got)).unwrap();
+        d_cache.copy_to_host(to_bytes_mut(&mut got_cache)).unwrap();
+        for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-5 * a.abs().max(1.0),
+                "reduce_postconv (embd={n_embd}, top_k={top_k}, m={m}, boundary={boundary}) at {i}: {a} vs {b}"
+            );
+        }
+        for (i, (a, b)) in want_cache.iter().zip(&got_cache).enumerate() {
+            assert!((a - b).abs() <= 1e-6, "post-conv cache at {i}: {a} vs {b}");
+        }
+    }
+}

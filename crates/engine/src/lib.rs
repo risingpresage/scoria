@@ -101,6 +101,7 @@ define_infer_kernels! {
         mul_sigmoid_chunk_f32 => infer_names::INKLING2_MUL_SIGMOID_CHUNK_F32,
         kv_append_ring_chunk => infer_names::INKLING2_KV_APPEND_RING_CHUNK,
         block_attn_f32 => infer_names::INKLING2_BLOCK_ATTN_F32,
+        moe_reduce_postconv_f32 => infer_names::INKLING2_MOE_REDUCE_POSTCONV_F32,
         moe_gate_up_nvfp4 => infer_names::MOE_GATE_UP_NVFP4,
         moe_down_nvfp4 => infer_names::MOE_DOWN_NVFP4,
         gated_delta_net_step_f32 => infer_names::GATED_DELTA_NET_STEP_F32,
