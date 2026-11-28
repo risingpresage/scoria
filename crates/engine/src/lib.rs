@@ -117,6 +117,7 @@ define_infer_kernels! {
         moe_reduce_postconv_f32 => infer_names::INKLING2_MOE_REDUCE_POSTCONV_F32,
         attn_decode_ring_split_f32 => infer_names::INKLING2_ATTN_DECODE_RING_SPLIT_F32,
         attn_merge_f32 => infer_names::INKLING2_ATTN_MERGE_F32,
+        rmsnorm_slots_f32 => infer_names::INKLING2_RMSNORM_SLOTS_F32,
         moe_gate_up_nvfp4 => infer_names::MOE_GATE_UP_NVFP4,
         moe_down_nvfp4 => infer_names::MOE_DOWN_NVFP4,
         gated_delta_net_step_f32 => infer_names::GATED_DELTA_NET_STEP_F32,

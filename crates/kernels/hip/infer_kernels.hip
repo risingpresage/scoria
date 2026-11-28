@@ -1652,6 +1652,58 @@ extern "C" __global__ void inkling2_head_rmsnorm_f32(float* __restrict__ x,
     }
 }
 
+// The input RMSNorm for the three q/k/v streams in one launch, one block per slot.
+// `w_stride` is 0 when the layer shares one norm across the streams (sliding) and `n_embd`
+// when it does not (full layers, whose three norm vectors are concatenated).
+extern "C" __global__ void inkling2_rmsnorm_slots_f32(const float* __restrict__ x,
+                                                      const float* __restrict__ w,
+                                                      float* __restrict__ out,
+                                                      unsigned n_slots,
+                                                      unsigned n_embd,
+                                                      unsigned w_stride,
+                                                      float eps) {
+    unsigned slot = blockIdx.x;
+    if (slot >= n_slots) return;
+    unsigned tid = threadIdx.x;
+    unsigned lane = tid & (SCORIA_WAVE_SIZE - 1u);
+    unsigned wave_id = tid / SCORIA_WAVE_SIZE;
+    unsigned n_waves = blockDim.x / SCORIA_WAVE_SIZE;
+
+    const float* x_row = x + (size_t)slot * n_embd;
+    float* out_row = out + (size_t)slot * n_embd;
+    const float* w_row = w + (size_t)slot * w_stride;
+
+    float ss = 0.0f;
+    if ((n_embd & 3u) == 0u) {
+        unsigned n4 = n_embd >> 2;
+        const float4* x4 = (const float4*)x_row;
+        for (unsigned i = tid; i < n4; i += blockDim.x) {
+            float4 v = x4[i];
+            ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    } else {
+        for (unsigned i = tid; i < n_embd; i += blockDim.x) {
+            float v = x_row[i];
+            ss += v * v;
+        }
+    }
+    float wsum = scoria_wave_sum(ss);
+    __shared__ float s_sums[32];
+    __shared__ float s_inv;
+    if (lane == 0u) s_sums[wave_id] = wsum;
+    __syncthreads();
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (unsigned i = 0; i < n_waves; ++i) total += s_sums[i];
+        s_inv = rsqrtf(total / (float)n_embd + eps);
+    }
+    __syncthreads();
+    float inv = s_inv;
+    for (unsigned i = tid; i < n_embd; i += blockDim.x) {
+        out_row[i] = x_row[i] * inv * w_row[i];
+    }
+}
+
 extern "C" __global__ void inkling2_sigmoid_f32(float* __restrict__ x, unsigned n) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -6457,6 +6509,7 @@ extern "C" __global__ void inkling2_attn_decode_ring_split_f32(
 // softmax's result, because each split already normalised its own range against its own max.
 extern "C" __global__ void inkling2_attn_merge_f32(const float* __restrict__ part_ml,
                                                    const float* __restrict__ part_acc,
+                                                   const float* __restrict__ gate,
                                                    float* __restrict__ out,
                                                    unsigned n_heads,
                                                    unsigned head_dim,
@@ -6490,9 +6543,14 @@ extern "C" __global__ void inkling2_attn_merge_f32(const float* __restrict__ par
     }
     float inv = (l > 0.0f) ? 1.0f / l : 0.0f;
     float* o = out + (size_t)q_head * head_dim;
+    // The output gate (`inkling2_mul_sigmoid_f32`) folded in: the same element index, one
+    // launch fewer, and the two kernels were already per-head over the same layout.
+    const float* g = gate + (size_t)q_head * head_dim;
     #pragma unroll
     for (int e = 0; e < 4; ++e) {
         unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
-        if (d < head_dim) o[d] = acc[e] * inv;
+        if (d < head_dim) {
+            o[d] = acc[e] * inv * (1.0f / (1.0f + expf(-g[d])));
+        }
     }
 }

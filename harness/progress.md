@@ -1265,3 +1265,26 @@ the 0.55 ms visit is launch cost that a graph can only partly hide. The remainin
 fewer, fatter per-visit kernels.
 
 Quiet 3x3: decode **38.84 / 39.05 / 39.16**, prefill(c=32) **95.24** (2.44x decode).
+
+## 2026-11-28 — three launches per visit folded away: decode 39.1 → 39.7 tok/s
+
+The capture experiment showed the remaining per-visit cost is GPU-side launch ramp, so this is
+the first of the fusion passes it pointed at:
+
+| fusion | why it is legal | launches saved |
+|---|---|---|
+| `inkling2_attn_merge_f32` applies the output gate | both are per-head over the same `q_dim` layout; `sigmoid(gate)` at the same element index | 1 |
+| `inkling2_rmsnorm_slots_f32` does the three input norms | one block per slot, `w_stride = 0` for a shared norm (sliding) and `= n_embd` for the concatenated q/k/v norms (full layers) | 2 |
+
+Quiet 3x3: decode **39.56 / 39.70 / 39.74** (from 38.84 / 39.05 / 39.16), prefill(c=32) 90.34
+(unchanged — the chunk path does not use this half), 1000-replay graph soak still bit-identical
+with 0.000 MiB drift.
+
+**Verified.** `--max-visits` 1/6/18/48: 4.58e-05 / 3.91e-05 / 3.91e-05 / 4.05e-05, argmax
+agrees, greedy `" Paris."`. `adversarial_inkling2_attn_split_merge` now checks the gate (a zero
+gate halves the merged value, and 0.5 is exact) and the new
+`adversarial_inkling2_rmsnorm_slots_matches_the_host_norm` covers `n_embd` 7/24/256, shared and
+per-slot weights, and a zero vector. `./scripts/check.sh` ALL PASSED.
+
+Decode is 3.53 GB / 25.2 ms = **140 GB/s** of 561 (25%); ~44 launches per visit remain, the
+largest group being the four message gates (2 launches each) at 8 launches per loop visit.

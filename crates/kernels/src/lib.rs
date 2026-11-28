@@ -121,6 +121,7 @@ pub mod infer_names {
     pub const INKLING2_MOE_REDUCE_POSTCONV_F32: &str = "inkling2_moe_reduce_postconv_f32";
     pub const INKLING2_ATTN_DECODE_RING_SPLIT_F32: &str = "inkling2_attn_decode_ring_split_f32";
     pub const INKLING2_ATTN_MERGE_F32: &str = "inkling2_attn_merge_f32";
+    pub const INKLING2_RMSNORM_SLOTS_F32: &str = "inkling2_rmsnorm_slots_f32";
     pub const MOE_GATE_UP_NVFP4: &str = "moe_gate_up_nvfp4";
     pub const MOE_DOWN_NVFP4: &str = "moe_down_nvfp4";
     pub const GATED_DELTA_NET_STEP_F32: &str = "gated_delta_net_step_f32";
@@ -284,6 +285,7 @@ mod tests {
             "inkling2_moe_reduce_postconv_f32",
             "inkling2_attn_decode_ring_split_f32",
             "inkling2_attn_merge_f32",
+            "inkling2_rmsnorm_slots_f32",
             "moe_gate_up_nvfp4",
             "moe_down_nvfp4",
             "linear_q4_k",

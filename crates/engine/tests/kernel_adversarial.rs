@@ -4484,6 +4484,12 @@ fn adversarial_inkling2_attn_split_merge() {
                 ArgVal::U32(splits as u32),
             ],
         );
+        // The merge applies the output gate: a zero gate is sigmoid(0) = 0.5, exactly
+        // representable, so the reference is the ungated value halved.
+        let mut d_gate = DeviceBuf::alloc(q.len() * 4).unwrap();
+        d_gate
+            .copy_from_host(to_bytes(&vec![0f32; q.len()]))
+            .unwrap();
         launch(
             &ctx,
             &stream,
@@ -4493,6 +4499,7 @@ fn adversarial_inkling2_attn_split_merge() {
             vec![
                 ArgVal::Ptr(d_ml.as_ptr()),
                 ArgVal::Ptr(d_acc.as_ptr()),
+                ArgVal::Ptr(d_gate.as_ptr()),
                 ArgVal::Ptr(got_buf.as_ptr()),
                 ArgVal::U32(n_heads as u32),
                 ArgVal::U32(head_dim as u32),
@@ -4505,6 +4512,7 @@ fn adversarial_inkling2_attn_split_merge() {
         want_buf.copy_to_host(to_bytes_mut(&mut want)).unwrap();
         got_buf.copy_to_host(to_bytes_mut(&mut got)).unwrap();
         for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+            let a = a * 0.5;
             assert!(
                 (a - b).abs() <= 1e-5 * a.abs().max(1.0),
                 "split/merge (pos={pos}, cap={capacity}, win={window}, splits={splits}) at {i}: {a} vs {b}"
@@ -5366,6 +5374,76 @@ fn adversarial_moe_expert_gemv_indirect_positions() {
                 assert!(
                     (expect - actual).abs() <= 1e-4 * expect.abs().max(1.0),
                     "positions pos {pos} slot {slot} row {row}: {expect} vs {actual}"
+                );
+            }
+        }
+    }
+}
+
+/// `inkling2_rmsnorm_slots_f32` against the host `rmsnorm`: one launch for the three input
+/// streams, `w_stride = 0` when they share a norm and `= n_embd` when they do not. The
+/// adversarial shapes are an `n_embd` that is not a multiple of four (the scalar path) and a
+/// zero vector (whose inverse RMS is `1/sqrt(eps)`).
+#[test]
+fn adversarial_inkling2_rmsnorm_slots_matches_the_host_norm() {
+    let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
+    let stream = HipStream::new().expect("HipStream::new");
+    for &(n_embd, shared) in &[
+        (24usize, true),
+        (24, false),
+        (7, true),
+        (256, false),
+        (256, true),
+    ] {
+        let n_slots = 3usize;
+        let eps = 1e-6f32;
+        let mut x: Vec<f32> = (0..n_slots * n_embd)
+            .map(|i| (((i * 29 + 7) % 43) as f32 - 21.0) * 0.31)
+            .collect();
+        // A zero slot exercises the eps-only denominator.
+        for v in x.iter_mut().take(n_embd) {
+            *v = 0.0;
+        }
+        let w_stride = if shared { 0 } else { n_embd };
+        let n_w = if shared { n_embd } else { n_slots * n_embd };
+        let w: Vec<f32> = (0..n_w)
+            .map(|i| 0.5 + ((i * 11) % 17) as f32 * 0.07)
+            .collect();
+        let mut got = vec![0f32; x.len()];
+        let mut x_buf = DeviceBuf::alloc(x.len() * 4).unwrap();
+        let mut w_buf = DeviceBuf::alloc(w.len() * 4).unwrap();
+        let mut o_buf = DeviceBuf::alloc(x.len() * 4).unwrap();
+        x_buf.copy_from_host(to_bytes(&x)).unwrap();
+        w_buf.copy_from_host(to_bytes(&w)).unwrap();
+        o_buf.copy_from_host(to_bytes(&got)).unwrap();
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.rmsnorm_slots_f32,
+            [n_slots as u32, 1, 1],
+            [256, 1, 1],
+            vec![
+                ArgVal::Ptr(x_buf.as_ptr()),
+                ArgVal::Ptr(w_buf.as_ptr()),
+                ArgVal::Ptr(o_buf.as_ptr()),
+                ArgVal::U32(n_slots as u32),
+                ArgVal::U32(n_embd as u32),
+                ArgVal::U32(w_stride as u32),
+                ArgVal::F32(eps),
+            ],
+        );
+        stream.synchronize().unwrap();
+        o_buf.copy_to_host(to_bytes_mut(&mut got)).unwrap();
+        for slot in 0..n_slots {
+            let row = &x[slot * n_embd..(slot + 1) * n_embd];
+            let mean_sq = row.iter().map(|v| v * v).sum::<f32>() / n_embd as f32;
+            let inv = 1.0 / (mean_sq + eps).sqrt();
+            for d in 0..n_embd {
+                let want = row[d] * inv * w[slot * w_stride + d];
+                let actual = got[slot * n_embd + d];
+                assert!(
+                    (want - actual).abs() <= 1e-5 * want.abs().max(1.0),
+                    "rmsnorm slots (n_embd={n_embd}, shared={shared}) [{slot},{d}]: {want} vs {actual}"
                 );
             }
         }

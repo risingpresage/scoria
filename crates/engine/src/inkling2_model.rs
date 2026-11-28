@@ -797,9 +797,9 @@ struct DevAttnTables {
     log_floor: usize,
     ffn_norm: DeviceBuf,
     input_norm: Option<DeviceBuf>,
-    q_norm: Option<DeviceBuf>,
-    k_norm: Option<DeviceBuf>,
-    v_norm: Option<DeviceBuf>,
+    /// `q_norm | k_norm | v_norm` end to end, for the one-launch slot-indexed input norm of a
+    /// full-attention layer.
+    qkv_norm: Option<DeviceBuf>,
     /// `attn_res_query`, always three rows: a single-query layer is replicated so the
     /// launch that produces the q/k/v streams is the same shape for every layer.
     attn_q: Option<DeviceBuf>,
@@ -2529,15 +2529,18 @@ impl Gpu {
                     input_norm: (!lw.input_norm.is_empty())
                         .then(|| upload(&lw.input_norm))
                         .flatten(),
-                    q_norm: (!lw.q_norm.is_empty())
-                        .then(|| upload(&lw.q_norm))
-                        .flatten(),
-                    k_norm: (!lw.k_norm.is_empty())
-                        .then(|| upload(&lw.k_norm))
-                        .flatten(),
-                    v_norm: (!lw.v_norm.is_empty())
-                        .then(|| upload(&lw.v_norm))
-                        .flatten(),
+                    qkv_norm: {
+                        let (a, b, c) = (&lw.q_norm, &lw.k_norm, &lw.v_norm);
+                        if a.is_empty() || b.is_empty() || c.is_empty() {
+                            None
+                        } else {
+                            let mut flat = Vec::with_capacity(a.len() + b.len() + c.len());
+                            flat.extend_from_slice(a);
+                            flat.extend_from_slice(b);
+                            flat.extend_from_slice(c);
+                            upload(&flat)
+                        }
+                    },
                     // The attention residual query, always three rows: a layer with a single
                     // query replicates it, so the q/k/v stream launch has one shape.
                     attn_q: {
@@ -2742,13 +2745,11 @@ impl Gpu {
             self.x.as_ptr()
         };
         if ins.prenorm || ins.streams_on_card {
-            let (q_norm, k_norm, v_norm, input_norm, log_alpha, log_floor) = {
+            let (input_norm, qkv, log_alpha, log_floor) = {
                 let t = self.dev_attn.get(layer)?.as_ref()?;
                 (
-                    t.q_norm.as_ref().map(|b| b.as_ptr()),
-                    t.k_norm.as_ref().map(|b| b.as_ptr()),
-                    t.v_norm.as_ref().map(|b| b.as_ptr()),
                     t.input_norm.as_ref().map(|b| b.as_ptr()),
+                    t.qkv_norm.as_ref().map(|b| b.as_ptr()),
                     t.log_alpha,
                     t.log_floor,
                 )
@@ -2781,36 +2782,36 @@ impl Gpu {
                     self.msg_gate_launch(layer, slot, hidden_p, message_p, out_p, n_embd, eps, 1)?;
                 }
             }
-            for slot in 0..3 {
-                let w = match (input_norm, slot) {
-                    (Some(w), _) => Some(w),
-                    (None, 0) => q_norm,
-                    (None, 1) => k_norm,
-                    (None, _) => v_norm,
-                };
-                let Some(w) = w else { continue };
-                let mut x_in = unsafe {
-                    (self.streams_dev.as_ptr() as *mut u8).add(slot * n_embd * 4) as *mut c_void
-                };
-                let mut w_arg = w;
-                let mut x_out = x_in;
-                let mut n_tokens = 1u32;
+            // The three input norms in one launch: `w_stride` is 0 when the layer shares one
+            // norm across the streams (sliding) and `n_embd` when it has three (full layers).
+            let (w_ptr, w_stride) = match (input_norm, qkv) {
+                (Some(w), _) => (w, 0usize),
+                (None, Some(w)) => (w, n_embd),
+                _ => (std::ptr::null_mut(), 0usize),
+            };
+            if !w_ptr.is_null() {
+                let mut x_in = self.streams_dev.as_ptr();
+                let mut w_arg = w_ptr;
+                let mut x_out = self.streams_dev.as_ptr();
+                let mut n_slots = 3u32;
                 let mut n_embd_u = n_embd as u32;
+                let mut stride_u = w_stride as u32;
                 let mut eps_f = eps;
-                let mut args: [*mut c_void; 6] = [
+                let mut args: [*mut c_void; 7] = [
                     &mut x_in as *mut *mut c_void as *mut c_void,
                     &mut w_arg as *mut *mut c_void as *mut c_void,
                     &mut x_out as *mut *mut c_void as *mut c_void,
-                    &mut n_tokens as *mut u32 as *mut c_void,
+                    &mut n_slots as *mut u32 as *mut c_void,
                     &mut n_embd_u as *mut u32 as *mut c_void,
+                    &mut stride_u as *mut u32 as *mut c_void,
                     &mut eps_f as *mut f32 as *mut c_void,
                 ];
                 unsafe {
                     self.ctx
                         .infer_module
                         .launch_handle(
-                            self.ctx.infer.rmsnorm_f32,
-                            [1, 1, 1],
+                            self.ctx.infer.rmsnorm_slots_f32,
+                            [3, 1, 1],
                             [256, 1, 1],
                             0,
                             &self.stream,
@@ -3133,17 +3134,21 @@ impl Gpu {
                     .ok()?;
             }
         }
-        // Merge the splits into the attention output.
+        // 9b. Merge the splits and apply the output gate in one launch (they are both
+        // per-head over the same layout).
         {
             let mut arg_ml = self.part_ml.as_ptr();
             let mut arg_acc = self.part_acc.as_ptr();
+            let mut arg_gate =
+                unsafe { (self.y.as_ptr() as *mut u8).add(off[4] * 4) as *mut c_void };
             let mut arg_out = self.attn_buf.as_ptr();
             let mut n_heads_u = n_heads as u32;
             let mut head_dim_u = head_dim as u32;
             let mut splits_u = SPLITS as u32;
-            let mut args: [*mut c_void; 6] = [
+            let mut args: [*mut c_void; 7] = [
                 &mut arg_ml as *mut *mut c_void as *mut c_void,
                 &mut arg_acc as *mut *mut c_void as *mut c_void,
+                &mut arg_gate as *mut *mut c_void as *mut c_void,
                 &mut arg_out as *mut *mut c_void as *mut c_void,
                 &mut n_heads_u as *mut u32 as *mut c_void,
                 &mut head_dim_u as *mut u32 as *mut c_void,
@@ -3156,32 +3161,6 @@ impl Gpu {
                         self.ctx.infer.attn_merge_f32,
                         [n_heads as u32, 1, 1],
                         [32, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
-
-        // 10. Output gate.
-        {
-            let mut arg_attn = self.attn_buf.as_ptr();
-            let mut arg_gate =
-                unsafe { (self.y.as_ptr() as *mut u8).add(off[4] * 4) as *mut c_void };
-            let mut n_u = q_dim as u32;
-            let mut args: [*mut c_void; 3] = [
-                &mut arg_attn as *mut *mut c_void as *mut c_void,
-                &mut arg_gate as *mut *mut c_void as *mut c_void,
-                &mut n_u as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.inkling2_mul_sigmoid_f32,
-                        [(q_dim as u32).div_ceil(256), 1, 1],
-                        [256, 1, 1],
                         0,
                         &self.stream,
                         &mut args,
