@@ -647,3 +647,31 @@ Zeroing it makes the test also assert that the kernel writes nothing beyond `n_k
 projection launches into region-major device buffers, one kv-append-ring kernel, then the ten
 chain launches and a single download — ~16 launches per visit instead of ~448, which is the
 change that should finally make prefill beat decode by 2x.
+
+## 2026-11-28 — chunk attention is launch-only: prefill 54.0 tok/s, 3.1x decode
+Quiet 3x3 `measure.sh`: prefill c=32 `--logits-last-only` **0.019 s/token (54.0 tok/s)**, up
+from 0.041 (24.35); decode **0.059 s/token (16.8 tok/s)** unchanged. **Prefill is 3.21x decode**
+(the criterion asks 2x), and c=64 is 56.5 tok/s, c=128 56.1. Parity: GPU-vs-host **3.4e-05** at
+48 visits, chunk-vs-single **2.6e-05** with 32/32 argmax, greedy `" Paris."`, deterministic,
+`check.sh` ALL PASSED.
+
+**What landed.** The chunk's attention half is now the position-parallel chain: six projection
+launches with `m = chunk` into region-major device buffers, the two dynamic-tap projections
+likewise, one `inkling2_kv_append_ring_chunk` for all positions, then one launch each of
+`q_prep`, `rel_prep`, `conv4`, `head_clip`, `head_rmsnorm`, `rel_bias`, `attn_decode_ring`,
+`mul_sigmoid`, `W_o` and the post-convolution — ~17 launches per visit instead of ~448, with a
+single 295 KB download.
+
+**Two bugs, both caught by measurement rather than review.** (1)
+`inkling2_attn_decode_ring_chunk_f32` read `sink[q_head]` for every position instead of that
+position's own sink — the sink is per position, and the logits moved by 6.9 with argmax 23/32.
+The equivalence test had missed it because it passed one shared sink vector for all positions;
+it now passes one per position and would fail. (2) A leftover `dev_visits.clear()` at the top of
+`chunk_visit`, from an earlier reverted attempt, emptied the KV rings before every chunk visit,
+so the device path was never taken even though the tables and visits were resident (24/24,
+48/48). Both are the kind of thing that a "it measured the same as before" result hides.
+
+**Where decode stands.** 0.059 s/token = 48 visits x 1.23 ms. Prefill at 0.019 s/token proves
+the hardware can run 32 positions of the same 48 visits in the time decode spends on one, so the
+remaining decode cost is per-visit launch and synchronisation latency — exactly what the
+hipGraph capture (milestone C) removes.
