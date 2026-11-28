@@ -932,3 +932,25 @@ and it points at (1) or (3) rather than at the norms, whose arithmetic was verif
 
 Nothing else was changed this turn: the tree is at the committed state (`171cde2`), decode
 0.062 s/token, max|dlogit| 3.3e-05 at 48 visits, `check.sh` green.
+
+## 2026-11-28 — prenorm: projections and convolutions proven correct, the bias or the ring is left
+The probe the last note asked for was run, for **layer 11, pass 1** (the one failing visit):
+
+| stage | max abs dev-vs-host |
+|---|---|
+| six projections (q, k, v, rel, gate, sink) | **5.9e-06 / 7.9e-06 / 6.0e-06 / 8.3e-06 / 1.2e-05 / 1.6e-05** |
+| K and V after the dynamic 4-tap convolution | **3.2e-05 / 1.1e-05** |
+| the post-gate attention vector | **4.95 / 2.97 / 7.99 / 9.02 / 8.84 ... per head** |
+
+So the `x_off` slot mapping is right, the dynamic-conv stage is right, and the divergence is
+between the convolution and the attention output: the K clip, the V RMSNorm, the KV ring append,
+the relative-state prep, the bias, or the split attention itself. Every one of those is shared
+with the sliding visits (which all pass), so what remains unique to a full layer at that point is
+the *shape of its visible range*: `window = 0`, `capacity = pos_cap`, `nk_stride = kv_pos + 1`,
+`first = 0` — against the ring's `slot = kv_pos`, and the split kernel's `per = ceil(n_k / 4)`
+with a trailing empty split.
+
+That is the next place to look, and it is a small one: dump the bias array and the ring contents
+for that visit and compare against the host's `bias` row and `cache.kv`.
+
+Reverted: decode 0.062 s/token, max|dlogit| 3.3e-05 at 48 visits, `check.sh` green.
