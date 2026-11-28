@@ -719,3 +719,25 @@ The host stages that remain between launches (`attn_tail`'s residual add and blo
 query, `moe_input`'s norm on the non-fused path) are the last thing standing between the
 current code and a single captured sequence, and `inkling2_block_attn_f32`, `add_inplace_f32`
 and `rmsnorm_f32` are all in place to replace them.
+
+## 2026-11-28 — the decode position now lives in device memory
+`inkling2_rel_bias_f32` and `inkling2_attn_decode_ring_f32` take a `const unsigned* pos_in`
+instead of a host scalar and derive `first`/`n_k` from `(window, capacity)` inside the kernel —
+the same derivation the position-parallel chunk kernels already use. The engine writes the
+0-based key index into a 4-byte device buffer once per visit (an H2D, not a synchronisation).
+Parity: 1-visit 5.7e-06 against the reference, 3.6e-05 at 48 visits, argmax agrees, greedy
+`" Paris."`, deterministic, `check.sh` ALL PASSED. Decode unchanged at 0.060 s/token.
+
+**Two bugs, both in the "unbounded" encoding.** (1) `span = window ? window : capacity` made a
+cache with `capacity == 0` compute `n_k = 0`, so the attention kernel wrote nothing at all —
+`window == 0 && capacity == 0` now means unbounded, which is what the host's `visible` means
+there. (2) The device rel bias ignored a `configure_kv` window override and returned more rows
+than the host's `visible`, which surfaced as `range end index 26 out of range for slice of
+length 24` in `windowed_ring_reproduces_the_unbounded_history_exactly`; the device bias is now
+skipped whenever an override is set, so that test exercises the host path it is about.
+
+**What is left before a capture.** In a visit, the host still runs the residual add and the
+block-residual query (`attn_tail`) and the embedding row; `inkling2_block_attn_f32`,
+`add_inplace_f32` and `rmsnorm_f32` are in place to replace the first two, and the embedding
+needs a Q5_K lookup kernel. Once those are launches, the 48-visit sequence plus the head has no
+host work between launches and can be captured as one graph.
