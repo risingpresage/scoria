@@ -954,3 +954,27 @@ That is the next place to look, and it is a small one: dump the bias array and t
 for that visit and compare against the host's `bias` row and `cache.kv`.
 
 Reverted: decode 0.062 s/token, max|dlogit| 3.3e-05 at 48 visits, `check.sh` green.
+
+## 2026-11-28 — prenorm: the bias is exact and the current token's K/V are exact; the RING is wrong
+The probe the last note asked for, for layer 11 pass 1:
+
+| quantity | max abs dev-vs-host |
+|---|---|
+| bias array (24 heads x 5 visible) | **8.1e-06** |
+| the current token's K and V after the dynamic conv | 3.2e-05 / 1.1e-05 |
+| **ring slot 0 (the first token's K / V)** | **7.7 / 11.1** |
+
+So both remaining suspects are cleared as well: `rel_bias_at`'s visible-range derivation matches
+the host's (`window=0`, `capacity=pos_cap`, `first=0`, `n_k=kv_pos+1`), and the attention's
+per-token K/V are right. What is wrong is what the **ring holds for the earlier tokens**: slot 0
+differs by 7.7/11.1 while the same token's freshly computed K/V agree to 3e-05.
+
+That points at the append itself rather than at any arithmetic: a device-to-device copy
+(`kv.copy_from_device_async(dst_k, &self.y, off[1] * 4, ..)`) is either reading the wrong offset
+of `self.y`, racing a later write into `y` for that visit, or landing in a slot that disagrees
+with the host's `cache.kv.slot(t)` for a full layer. It is a two-line hypothesis now.
+
+Reverted (sixth time) — decode 0.062 s/token, max|dlogit| 3.3e-05 at 48 visits, `check.sh` ALL
+PASSED. The cost model that motivates finishing it is unchanged: the graph probe shows a visit's
+launches cost 9.6 us against 1.23 ms, so the six gate copies this path removes are the real
+decode bottleneck, not the captures.
