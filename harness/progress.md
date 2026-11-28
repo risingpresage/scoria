@@ -1288,3 +1288,21 @@ per-slot weights, and a zero vector. `./scripts/check.sh` ALL PASSED.
 
 Decode is 3.53 GB / 25.2 ms = **140 GB/s** of 561 (25%); ~44 launches per visit remain, the
 largest group being the four message gates (2 launches each) at 8 launches per loop visit.
+
+## 2026-11-28 — the four message gates are four launches, not eight: decode 39.7 → 40.7 tok/s
+
+`inkling2_msg_gate_z4_f32` / `_apply4_f32` take an array of per-slot weight addresses and select
+the slot with `grid.y`, so the three attention streams are one group (two launches) and the
+MoE's gate is the other: **four launches per loop visit instead of eight**, on 36 of the 48
+visits.
+
+The array holds the *weight* addresses; the first version held the addresses of cells holding
+them, which the kernel read as weights and faulted on (`inkling2_msg_gate_z4_f32`, page not
+present) — caught immediately by the GPU fault, then by parity.
+
+Quiet 3x3: decode **40.92 / 40.69 / 40.74** (from 39.56 / 39.70 / 39.74), prefill(c=32) 87.28.
+1000-replay graph soak still bit-identical, 0.000 MiB drift. Parity 4.58/3.91/3.91/4.05 e-05 at
+1/6/18/48, argmax agrees, greedy `" Paris."`, `check.sh` ALL PASSED with a new CPU-oracle test
+for the multi-slot gate (three slots with different weights, a zero message, ranks 1/4/7).
+
+Decode is 3.53 GB / 24.6 ms = **143 GB/s** of 561 (25.5%). ~40 launches per visit remain.

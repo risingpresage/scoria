@@ -5152,6 +5152,100 @@ extern "C" __global__ void inkling2_msg_gate_z_f32(const float* __restrict__ dow
     if (tid == 0u) z[r] = s_a[0];
 }
 
+// The same two phases with one launch per group of slots: `slot = grid.y` and the slot's
+// `down`/`forget`/`gain` come from a device array of pointers. The four loop message gates
+// were eight launches per loop visit; this makes it four (three streams, then the MoE's).
+extern "C" __global__ void inkling2_msg_gate_z4_f32(
+    const unsigned long long* __restrict__ down_ptrs,
+    const float* __restrict__ hidden,
+    const float* __restrict__ message,
+    float* __restrict__ z,
+    unsigned n_embd,
+    unsigned rank,
+    float eps,
+    unsigned n_slots) {
+    unsigned slot = blockIdx.y;
+    if (slot >= n_slots) return;
+    unsigned r = blockIdx.x;
+    if (r >= rank) return;
+    const float* down = (const float*)down_ptrs[slot];
+    hidden += (size_t)slot * n_embd;
+    message += (size_t)slot * n_embd;
+    z += (size_t)slot * rank;
+
+    __shared__ float s_h[128];
+    __shared__ float s_m[128];
+    __shared__ float s_a[128];
+    unsigned tid = threadIdx.x;
+    unsigned nthr = blockDim.x;
+
+    float ss_h = 0.0f;
+    float ss_m = 0.0f;
+    for (unsigned i = tid; i < n_embd; i += nthr) {
+        float v = hidden[i];
+        float w = message[i];
+        ss_h += v * v;
+        ss_m += w * w;
+    }
+    s_h[tid] = ss_h;
+    s_m[tid] = ss_m;
+    __syncthreads();
+    for (unsigned stride = nthr >> 1; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            s_h[tid] += s_h[tid + stride];
+            s_m[tid] += s_m[tid + stride];
+        }
+        __syncthreads();
+    }
+    float inv_h = rsqrtf(s_h[0] / (float)n_embd + eps);
+    float inv_m = rsqrtf(s_m[0] / (float)n_embd + eps);
+
+    const float* row = down + (size_t)r * 2u * n_embd;
+    float acc = 0.0f;
+    for (unsigned i = tid; i < n_embd; i += nthr) {
+        acc += row[i] * (hidden[i] * inv_h);
+        acc += row[n_embd + i] * (message[i] * inv_m);
+    }
+    s_a[tid] = acc;
+    __syncthreads();
+    for (unsigned stride = nthr >> 1; stride > 0u; stride >>= 1) {
+        if (tid < stride) s_a[tid] += s_a[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0u) z[r] = s_a[0];
+}
+
+extern "C" __global__ void inkling2_msg_gate_apply4_f32(
+    const unsigned long long* __restrict__ forget_ptrs,
+    const unsigned long long* __restrict__ gain_ptrs,
+    const float* __restrict__ z,
+    const float* __restrict__ hidden,
+    const float* __restrict__ message,
+    float* __restrict__ out,
+    unsigned n_embd,
+    unsigned rank,
+    unsigned n_slots) {
+    unsigned slot = blockIdx.y;
+    if (slot >= n_slots) return;
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_embd) return;
+    const float* forget = (const float*)forget_ptrs[slot];
+    const float* gain = (const float*)gain_ptrs[slot];
+    const float* zs = z + (size_t)slot * rank;
+    hidden += (size_t)slot * n_embd;
+    message += (size_t)slot * n_embd;
+    out += (size_t)slot * n_embd;
+    const float* fr = forget + (size_t)i * rank;
+    const float* gr = gain + (size_t)i * rank;
+    float fz = 0.0f;
+    float gz = 0.0f;
+    for (unsigned r = 0; r < rank; ++r) {
+        fz += fr[r] * zs[r];
+        gz += gr[r] * zs[r];
+    }
+    out[i] = (1.0f - tanhf(fz)) * hidden[i] + tanhf(gz) * message[i];
+}
+
 // Phase 2: `out = (1 - tanh(forget . z)) * hidden + tanh(gain . z) * message`.
 extern "C" __global__ void inkling2_msg_gate_apply_f32(const float* __restrict__ forget,
                                                        const float* __restrict__ gain,

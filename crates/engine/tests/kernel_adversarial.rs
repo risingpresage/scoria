@@ -5449,3 +5449,149 @@ fn adversarial_inkling2_rmsnorm_slots_matches_the_host_norm() {
         }
     }
 }
+
+/// The multi-slot message gate: `grid.y` selects the slot and the slot's `down`/`forget`/`gain`
+/// come from a device array of pointers. Three slots with *different* weights and ranks that
+/// are equal (the launcher's precondition), against the scalar definition, plus a zero message
+/// in one slot (whose inverse norm is `1/sqrt(eps)`).
+#[test]
+fn adversarial_inkling2_msg_gate_multi_slot_matches_the_scalar_definition() {
+    let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
+    let stream = HipStream::new().expect("HipStream::new");
+    for &(n_embd, rank, n_slots) in &[(24usize, 4usize, 3usize), (64, 1, 2), (257, 7, 3)] {
+        let eps = 1e-6f32;
+        let hidden: Vec<f32> = (0..n_slots * n_embd)
+            .map(|i| (((i * 37 + 11) % 41) as f32 - 20.0) * 0.13)
+            .collect();
+        let mut message: Vec<f32> = (0..n_slots * n_embd)
+            .map(|i| (((i * 17 + 3) % 31) as f32 - 15.0) * 0.07)
+            .collect();
+        for v in message.iter_mut().take(n_embd) {
+            *v = 0.0;
+        }
+        // Per-slot weights, distinct so a wrong slot pointer changes the result.
+        let mut down = Vec::with_capacity(n_slots * rank * 2 * n_embd);
+        let mut forget = Vec::with_capacity(n_slots * n_embd * rank);
+        let mut gain = Vec::with_capacity(n_slots * n_embd * rank);
+        for s in 0..n_slots {
+            for i in 0..rank * 2 * n_embd {
+                down.push((((i * 29 + 7 + s * 13) % 53) as f32 - 26.0) * 0.011);
+            }
+            for i in 0..n_embd * rank {
+                forget.push((((i * 13 + 5 + s * 7) % 47) as f32 - 23.0) * 0.017);
+                gain.push((((i * 19 + 9 + s * 3) % 43) as f32 - 21.0) * 0.013);
+            }
+        }
+        let mut d_bufs: Vec<DeviceBuf> = Vec::new();
+        let mut f_bufs: Vec<DeviceBuf> = Vec::new();
+        let mut g_bufs: Vec<DeviceBuf> = Vec::new();
+        for s in 0..n_slots {
+            let mut d = DeviceBuf::alloc(rank * 2 * n_embd * 4).unwrap();
+            let mut f = DeviceBuf::alloc(n_embd * rank * 4).unwrap();
+            let mut g = DeviceBuf::alloc(n_embd * rank * 4).unwrap();
+            d.copy_from_host(to_bytes(
+                &down[s * rank * 2 * n_embd..(s + 1) * rank * 2 * n_embd],
+            ))
+            .unwrap();
+            f.copy_from_host(to_bytes(
+                &forget[s * n_embd * rank..(s + 1) * n_embd * rank],
+            ))
+            .unwrap();
+            g.copy_from_host(to_bytes(&gain[s * n_embd * rank..(s + 1) * n_embd * rank]))
+                .unwrap();
+            d_bufs.push(d);
+            f_bufs.push(f);
+            g_bufs.push(g);
+        }
+        // The pointer arrays the kernel reads: [down][forget][gain], n_slots u64 each.
+        let mut ptrs = Vec::with_capacity(3 * n_slots * 8);
+        for b in d_bufs.iter().chain(&f_bufs) {
+            ptrs.extend_from_slice(&(b.as_ptr() as u64).to_le_bytes());
+        }
+        for b in g_bufs.iter() {
+            ptrs.extend_from_slice(&(b.as_ptr() as u64).to_le_bytes());
+        }
+        let mut ptr_buf = DeviceBuf::alloc(ptrs.len()).unwrap();
+        ptr_buf.copy_from_host(&ptrs).unwrap();
+        let stride = n_slots * 8;
+        let mut h_buf = DeviceBuf::alloc(hidden.len() * 4).unwrap();
+        let mut m_buf = DeviceBuf::alloc(message.len() * 4).unwrap();
+        h_buf.copy_from_host(to_bytes(&hidden)).unwrap();
+        m_buf.copy_from_host(to_bytes(&message)).unwrap();
+        let z_buf = DeviceBuf::alloc(n_slots * rank * 4).unwrap();
+        let mut o_buf = DeviceBuf::alloc(hidden.len() * 4).unwrap();
+        o_buf
+            .copy_from_host(to_bytes(&vec![0f32; hidden.len()]))
+            .unwrap();
+
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.msg_gate_z4_f32,
+            [rank as u32, n_slots as u32, 1],
+            [128, 1, 1],
+            vec![
+                ArgVal::Ptr(ptr_buf.as_ptr()),
+                ArgVal::Ptr(h_buf.as_ptr()),
+                ArgVal::Ptr(m_buf.as_ptr()),
+                ArgVal::Ptr(z_buf.as_ptr()),
+                ArgVal::U32(n_embd as u32),
+                ArgVal::U32(rank as u32),
+                ArgVal::F32(eps),
+                ArgVal::U32(n_slots as u32),
+            ],
+        );
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.msg_gate_apply4_f32,
+            [(n_embd as u32).div_ceil(256), n_slots as u32, 1],
+            [256, 1, 1],
+            vec![
+                ArgVal::Ptr(unsafe { (ptr_buf.as_ptr() as *mut u8).add(stride) as *mut c_void }),
+                ArgVal::Ptr(unsafe {
+                    (ptr_buf.as_ptr() as *mut u8).add(2 * stride) as *mut c_void
+                }),
+                ArgVal::Ptr(z_buf.as_ptr()),
+                ArgVal::Ptr(h_buf.as_ptr()),
+                ArgVal::Ptr(m_buf.as_ptr()),
+                ArgVal::Ptr(o_buf.as_ptr()),
+                ArgVal::U32(n_embd as u32),
+                ArgVal::U32(rank as u32),
+                ArgVal::U32(n_slots as u32),
+            ],
+        );
+        stream.synchronize().unwrap();
+        let mut got = vec![0f32; hidden.len()];
+        o_buf.copy_to_host(to_bytes_mut(&mut got)).unwrap();
+
+        for s in 0..n_slots {
+            let h = &hidden[s * n_embd..(s + 1) * n_embd];
+            let mm = &message[s * n_embd..(s + 1) * n_embd];
+            let inv_h = 1.0 / ((h.iter().map(|v| v * v).sum::<f32>() / n_embd as f32) + eps).sqrt();
+            let inv_m =
+                1.0 / ((mm.iter().map(|v| v * v).sum::<f32>() / n_embd as f32) + eps).sqrt();
+            let dbase = s * rank * 2 * n_embd;
+            let z: Vec<f32> = (0..rank)
+                .map(|r| {
+                    let row = &down[dbase + r * 2 * n_embd..dbase + (r + 1) * 2 * n_embd];
+                    let a: f32 = (0..n_embd).map(|i| row[i] * (h[i] * inv_h)).sum();
+                    let b: f32 = (0..n_embd).map(|i| row[n_embd + i] * (mm[i] * inv_m)).sum();
+                    a + b
+                })
+                .collect();
+            for i in 0..n_embd {
+                let fb = s * n_embd * rank + i * rank;
+                let fz: f32 = (0..rank).map(|r| forget[fb + r] * z[r]).sum();
+                let gz: f32 = (0..rank).map(|r| gain[fb + r] * z[r]).sum();
+                let want = (1.0 - fz.tanh()) * h[i] + gz.tanh() * mm[i];
+                let actual = got[s * n_embd + i];
+                assert!(
+                    (want - actual).abs() <= 1e-4 * want.abs().max(1.0),
+                    "msg gate slots (n_embd={n_embd}, rank={rank}) [{s},{i}]: {want} vs {actual}"
+                );
+            }
+        }
+        let _ = &mut down;
+    }
+}

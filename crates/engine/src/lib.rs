@@ -96,6 +96,8 @@ define_infer_kernels! {
         kv_finalize_f32 => infer_names::INKLING2_KV_FINALIZE_F32,
         inkling2_msg_gate_f32 => infer_names::INKLING2_MSG_GATE_F32,
         msg_gate_z_f32 => infer_names::INKLING2_MSG_GATE_Z_F32,
+        msg_gate_z4_f32 => infer_names::INKLING2_MSG_GATE_Z4_F32,
+        msg_gate_apply4_f32 => infer_names::INKLING2_MSG_GATE_APPLY4_F32,
         msg_gate_apply_f32 => infer_names::INKLING2_MSG_GATE_APPLY_F32,
         inkling2_q_prep_f32 => infer_names::INKLING2_Q_PREP_F32,
         inkling2_rel_prep_f32 => infer_names::INKLING2_REL_PREP_F32,

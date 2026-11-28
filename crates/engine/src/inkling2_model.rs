@@ -1398,7 +1398,12 @@ impl Gpu {
             let message_p =
                 unsafe { (self.msg_dev.as_ptr() as *mut u8).add(3 * n_embd * 4) as *mut c_void };
             let out_p = self.gate_out.as_ptr();
-            self.msg_gate_launch(layer, 3, hidden_p, message_p, out_p, n_embd, eps, 1)?;
+            if self
+                .msg_gate_launch_grp(layer, &[3], hidden_p, message_p, out_p, n_embd, eps)
+                .is_none()
+            {
+                self.msg_gate_launch(layer, 3, hidden_p, message_p, out_p, n_embd, eps, 1)?;
+            }
             out_p
         } else {
             let bytes = n_embd * 4;
@@ -2141,6 +2146,133 @@ impl Gpu {
         Some(out)
     }
 
+    /// The message gate for a *group* of slots in two launches: `grid.y` is the slot and the
+    /// slot's `down`/`forget`/`gain` come from a device array of pointers.
+    ///
+    /// The loop's four gates were eight launches per loop visit (`msg_gate_z` +
+    /// `msg_gate_apply` per slot); the three attention streams are one group and the MoE gate is
+    /// the other, so it is four. All four gates in this checkpoint share a rank, which the
+    /// caller checks; a layer whose ranks differ keeps the per-slot launches.
+    #[allow(clippy::too_many_arguments)]
+    fn msg_gate_launch_grp(
+        &mut self,
+        layer: usize,
+        slots: &[usize],
+        hidden: *mut c_void,
+        message: *mut c_void,
+        out: *mut c_void,
+        n_embd: usize,
+        eps: f32,
+    ) -> Option<()> {
+        let n_slots = slots.len();
+        if n_slots == 0 || n_slots > 4 {
+            return None;
+        }
+        let (ranks, down_ptrs, forget_ptrs, gain_ptrs) = {
+            let gs = self.gates.get(layer)?.as_ref()?;
+            let mut ranks = Vec::with_capacity(n_slots);
+            let mut down = Vec::with_capacity(n_slots);
+            let mut forget = Vec::with_capacity(n_slots);
+            let mut gain = Vec::with_capacity(n_slots);
+            for &s in slots {
+                let g = gs.get(s)?;
+                ranks.push(g.rank as u64);
+                down.push(g.down.as_ptr() as u64);
+                forget.push(g.forget.as_ptr() as u64);
+                gain.push(g.gain.as_ptr() as u64);
+            }
+            (ranks, down, forget, gain)
+        };
+        let rank = ranks[0] as usize;
+        if ranks.iter().any(|&r| r as usize != rank) || rank == 0 || rank > 256 {
+            return None;
+        }
+        // The device arrays of pointers live in `gate_in` (unused at this point in a visit):
+        // `[down][forget][gain]`, `n_slots` u64 each, followed by the pointer arrays' own
+        // addresses are what the kernel reads.
+        let base = self.gate_in.as_ptr();
+        let mut flat = Vec::with_capacity(3 * n_slots * 8);
+        for v in down_ptrs.iter().chain(&forget_ptrs).chain(&gain_ptrs) {
+            flat.extend_from_slice(&v.to_le_bytes());
+        }
+        let stride = n_slots * 8;
+        let bytes = flat.as_slice();
+        self.stage_upload(base, bytes)?;
+        let d_ptr = base;
+        let f_ptr = unsafe { (base as *mut u8).add(stride) as *mut c_void };
+        let g_ptr = unsafe { (base as *mut u8).add(2 * stride) as *mut c_void };
+        let z = self.gate_z.as_ptr();
+        {
+            let mut dp = d_ptr;
+            let mut hidden_p = hidden;
+            let mut message_p = message;
+            let mut z_p = z;
+            let mut n_embd_u = n_embd as u32;
+            let mut rank_u = rank as u32;
+            let mut eps_f = eps;
+            let mut slots_u = n_slots as u32;
+            let mut args: [*mut c_void; 8] = [
+                &mut dp as *mut *mut c_void as *mut c_void,
+                &mut hidden_p as *mut *mut c_void as *mut c_void,
+                &mut message_p as *mut *mut c_void as *mut c_void,
+                &mut z_p as *mut *mut c_void as *mut c_void,
+                &mut n_embd_u as *mut u32 as *mut c_void,
+                &mut rank_u as *mut u32 as *mut c_void,
+                &mut eps_f as *mut f32 as *mut c_void,
+                &mut slots_u as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.msg_gate_z4_f32,
+                        [rank as u32, n_slots as u32, 1],
+                        [128, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+        {
+            let mut fp = f_ptr;
+            let mut gp = g_ptr;
+            let mut z_p = z;
+            let mut hidden_p = hidden;
+            let mut message_p = message;
+            let mut out_p = out;
+            let mut n_embd_u = n_embd as u32;
+            let mut rank_u = rank as u32;
+            let mut slots_u = n_slots as u32;
+            let mut args: [*mut c_void; 9] = [
+                &mut fp as *mut *mut c_void as *mut c_void,
+                &mut gp as *mut *mut c_void as *mut c_void,
+                &mut z_p as *mut *mut c_void as *mut c_void,
+                &mut hidden_p as *mut *mut c_void as *mut c_void,
+                &mut message_p as *mut *mut c_void as *mut c_void,
+                &mut out_p as *mut *mut c_void as *mut c_void,
+                &mut n_embd_u as *mut u32 as *mut c_void,
+                &mut rank_u as *mut u32 as *mut c_void,
+                &mut slots_u as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.msg_gate_apply4_f32,
+                        [(n_embd as u32).div_ceil(256), n_slots as u32, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+        Some(())
+    }
+
     fn new(
         ctx: EngineContext,
         file: &GgufFile,
@@ -2771,15 +2903,37 @@ impl Gpu {
                     }
                     None => self.msg_dev.as_ptr(),
                 };
-                for slot in 0..3 {
-                    let hidden_p =
-                        unsafe { (hidden_base as *mut u8).add(slot * n_embd * 4) as *mut c_void };
-                    let message_p =
-                        unsafe { (msg_base as *mut u8).add(slot * n_embd * 4) as *mut c_void };
-                    let out_p = unsafe {
-                        (self.streams_dev.as_ptr() as *mut u8).add(slot * n_embd * 4) as *mut c_void
-                    };
-                    self.msg_gate_launch(layer, slot, hidden_p, message_p, out_p, n_embd, eps, 1)?;
+                let mut done = false;
+                if self
+                    .msg_gate_launch_grp(
+                        layer,
+                        &[0, 1, 2],
+                        hidden_base,
+                        msg_base,
+                        self.streams_dev.as_ptr(),
+                        n_embd,
+                        eps,
+                    )
+                    .is_some()
+                {
+                    done = true;
+                }
+                if !done {
+                    // Ranks differ across the layer's gates: fall back to one launch per slot.
+                    for slot in 0..3 {
+                        let hidden_p = unsafe {
+                            (hidden_base as *mut u8).add(slot * n_embd * 4) as *mut c_void
+                        };
+                        let message_p =
+                            unsafe { (msg_base as *mut u8).add(slot * n_embd * 4) as *mut c_void };
+                        let out_p = unsafe {
+                            (self.streams_dev.as_ptr() as *mut u8).add(slot * n_embd * 4)
+                                as *mut c_void
+                        };
+                        self.msg_gate_launch(
+                            layer, slot, hidden_p, message_p, out_p, n_embd, eps, 1,
+                        )?;
+                    }
                 }
             }
             // The three input norms in one launch: `w_stride` is 0 when the layer shares one
