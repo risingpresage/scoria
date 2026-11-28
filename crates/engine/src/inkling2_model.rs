@@ -760,6 +760,38 @@ struct GpuGate {
     rank: usize,
 }
 
+/// One layer's attention tables, resident: everything the device half reads that is not a
+/// projection.
+struct DevAttnTables {
+    q_clip: DeviceBuf,
+    rel_scale: DeviceBuf,
+    rel_proj: DeviceBuf,
+    conv_k: DeviceBuf,
+    conv_v: DeviceBuf,
+    conv_k_proj: Option<DeviceBuf>,
+    conv_v_proj: Option<DeviceBuf>,
+    post_conv: DeviceBuf,
+    n_heads: usize,
+    head_dim: usize,
+    kv_heads: usize,
+    kv_dim: usize,
+    d_rel: usize,
+    rel_extent: usize,
+    qk_clip: f32,
+    rel_clip: f32,
+    sliding: bool,
+}
+
+/// One visit's KV ring and convolution histories, resident.
+struct DevVisit {
+    /// `[capacity][kv_heads][head_dim]` keys followed by the same for values.
+    kv: DeviceBuf,
+    k_conv: DeviceBuf,
+    v_conv: DeviceBuf,
+    post_conv: DeviceBuf,
+    capacity: usize,
+}
+
 /// Scratch for the indirect MoE, sized for the largest chunk.
 struct MoeScratch {
     ids: DeviceBuf,
@@ -801,6 +833,12 @@ struct Gpu {
     /// Relative-position bias on the card: the per-layer distance bank and one bias row set.
     rel_proj: Vec<Option<DeviceBuf>>,
     bias_buf: DeviceBuf,
+    /// Device attention half: per-layer tables, per-visit KV/conv state, and its scratch.
+    dev_attn: Vec<Option<DevAttnTables>>,
+    dev_visits: Vec<Option<DevVisit>>,
+    attn_buf: DeviceBuf,
+    out_buf: DeviceBuf,
+    dyn_buf: DeviceBuf,
     /// One query position's relative state, uploaded for the bias kernel.
     rel_in: DeviceBuf,
     x: DeviceBuf,
@@ -950,6 +988,11 @@ impl Gpu {
             rel_proj,
             bias_buf: DeviceBuf::alloc(64 * 4096 * 4).expect("VRAM bias buffer"),
             rel_in: DeviceBuf::alloc(4096 * 4).expect("VRAM relative-state buffer"),
+            dev_attn: (0..layers.len()).map(|_| None).collect(),
+            dev_visits: Vec::new(),
+            attn_buf: DeviceBuf::alloc(max_out * 4).expect("VRAM attention buffer"),
+            out_buf: DeviceBuf::alloc(max_out * 4).expect("VRAM attention output buffer"),
+            dyn_buf: DeviceBuf::alloc(1024 * 4).expect("VRAM dynamic-tap buffer"),
             // Sized for a whole chunk: `apply_gate_m` uploads one (hidden, message) pair per
             // position, and a chunk has up to `CHUNK_MAX` of them.
             gate_in: DeviceBuf::alloc(CHUNK_MAX * 2 * max_in * 4).expect("VRAM gate input buffer"),
@@ -1170,6 +1213,636 @@ impl Gpu {
         )
     }
 
+    /// Upload every layer's attention tables and create the per-visit KV ring and
+    /// convolution histories. Called once, from `enable_gpu`.
+    fn init_device_attention(&mut self, layers: &[Layer], visits: &[Visit], pos_cap: usize) {
+        fn upload(data: &[f32]) -> Option<DeviceBuf> {
+            let bytes =
+                unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+            let mut b = DeviceBuf::alloc(bytes.len()).ok()?;
+            b.copy_from_host(bytes).ok()?;
+            Some(b)
+        }
+        let mut bytes_added = 0usize;
+        for lw in layers {
+            let make = || {
+                Some(DevAttnTables {
+                    q_clip: upload(&lw.q_clip)?,
+                    rel_scale: upload(&lw.rel_scale)?,
+                    rel_proj: upload(&lw.rel_proj)?,
+                    conv_k: upload(&lw.conv_k)?,
+                    conv_v: upload(&lw.conv_v)?,
+                    conv_k_proj: lw.conv_k_proj.as_deref().and_then(upload),
+                    conv_v_proj: lw.conv_v_proj.as_deref().and_then(upload),
+                    post_conv: upload(&lw.post_conv)?,
+                    n_heads: lw.n_heads,
+                    head_dim: lw.head_dim,
+                    kv_heads: lw.kv_heads,
+                    kv_dim: lw.kv_dim,
+                    d_rel: lw.d_rel,
+                    rel_extent: lw.rel_extent,
+                    qk_clip: lw.qk_clip,
+                    rel_clip: lw.rel_clip,
+                    sliding: lw.sliding,
+                })
+            };
+            let Some(t) = make() else { continue };
+            // The dynamic-tap weights must be present exactly when the layer needs them.
+            if lw.conv_k_proj.is_some() != t.conv_k_proj.is_some()
+                || lw.conv_v_proj.is_some() != t.conv_v_proj.is_some()
+            {
+                continue;
+            }
+            bytes_added += t.q_clip.bytes()
+                + t.rel_scale.bytes()
+                + t.rel_proj.bytes()
+                + t.conv_k.bytes()
+                + t.conv_v.bytes()
+                + t.post_conv.bytes();
+            self.dev_attn[lw.idx] = Some(t);
+        }
+        self.dev_visits = visits
+            .iter()
+            .map(|v| {
+                let lw = &layers[v.layer];
+                let capacity = if lw.sliding { lw.rel_extent } else { pos_cap };
+                let kv_dim = lw.kv_dim;
+                let n_embd = lw.kv_dim.max(2304);
+                let mut kv = DeviceBuf::alloc(capacity * kv_dim * 2 * 4).ok()?;
+                kv.zero_async(&self.stream).ok()?;
+                let mut k_conv = DeviceBuf::alloc(3 * kv_dim * 4).ok()?;
+                k_conv.zero_async(&self.stream).ok()?;
+                let mut v_conv = DeviceBuf::alloc(3 * kv_dim * 4).ok()?;
+                v_conv.zero_async(&self.stream).ok()?;
+                let mut post_conv = DeviceBuf::alloc(3 * n_embd * 4).ok()?;
+                post_conv.zero_async(&self.stream).ok()?;
+                bytes_added += kv.bytes() + k_conv.bytes() + v_conv.bytes() + post_conv.bytes();
+                Some(DevVisit {
+                    kv,
+                    k_conv,
+                    v_conv,
+                    post_conv,
+                    capacity,
+                })
+            })
+            .collect();
+        self.resident += bytes_added;
+    }
+
+    /// Clear every per-visit KV ring and convolution history. `Model::reset` rebuilds the
+    /// host caches and must clear these too: otherwise a reset model attends over the previous
+    /// run's keys, which showed up as non-deterministic logits on the repeat check.
+    fn reset_device_visits(&mut self) {
+        for v in self.dev_visits.iter_mut().flatten() {
+            let _ = v.kv.zero_async(&self.stream);
+            let _ = v.k_conv.zero_async(&self.stream);
+            let _ = v.v_conv.zero_async(&self.stream);
+            let _ = v.post_conv.zero_async(&self.stream);
+        }
+        let _ = self.stream.synchronize();
+    }
+
+    /// Whether this visit can run its attention half entirely on the card.
+    fn device_attn_ready(&self, layer: usize, visit: usize, pos: usize) -> bool {
+        if self.dev_attn.get(layer).is_none_or(|t| t.is_none()) {
+            return false;
+        }
+        match self.dev_visits.get(visit) {
+            Some(Some(dv)) => {
+                let sliding = self.dev_attn[layer].as_ref().is_some_and(|t| t.sliding);
+                sliding || pos < dv.capacity
+            }
+            _ => false,
+        }
+    }
+
+    /// The attention half of one visit, launch-only: the six projections (outputs left in the
+    /// device buffer), the Q preparation, the static and dynamic 4-tap convolutions, the
+    /// per-head clip and RMSNorm, the relative-position bias, ring decode attention, the
+    /// output gate, `W_o` and the post-convolution. Only the final 2304 values come back.
+    ///
+    /// Returns the post-convolution output; the caller applies the residual, the block
+    /// boundary and `block_attention`, exactly as it does for the host path.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_finish_device(
+        &mut self,
+        layer: usize,
+        visit: usize,
+        ins: &AttnInputs,
+        pos: usize,
+        n_embd: usize,
+        eps: f32,
+    ) -> Option<Vec<f32>> {
+        if !self.device_attn_ready(layer, visit, pos.saturating_sub(1)) {
+            return None;
+        }
+        let (n_heads, head_dim, kv_heads, kv_dim, d_rel, rel_extent, qk_clip, sliding) = {
+            let t = self.dev_attn.get(layer)?.as_ref()?;
+            (
+                t.n_heads,
+                t.head_dim,
+                t.kv_heads,
+                t.kv_dim,
+                t.d_rel,
+                t.rel_extent,
+                t.qk_clip,
+                t.sliding,
+            )
+        };
+        let capacity = self.dev_visits.get(visit)?.as_ref()?.capacity;
+        let q_dim = n_heads * head_dim;
+        let waves_per_wg = 256u32 / self.wave_size.max(1);
+        // `ins.tau` uses the 1-based token position; the KV ring and the bias use the
+        // 0-based key index, which is `self.pos - 1` for the position being appended. The
+        // host path makes the same distinction (`kv_pos = cache.kv.count`).
+        let kv_pos = pos.saturating_sub(1);
+        let first = if sliding {
+            (kv_pos + 1).saturating_sub(rel_extent.min(capacity))
+        } else {
+            0
+        };
+        let n_k = kv_pos + 1 - first;
+        if n_k == 0 || n_k > 4096 {
+            return None;
+        }
+        // Offsets of the six projection outputs inside `self.y`.
+        // q, k, v, rel, gate, sink, laid end to end in `self.y`. The sink follows the gate
+        // (both are `q_dim` wide up to the sink's `n_heads`), so its offset is the gate's plus
+        // `q_dim`; using `2 * n_heads * d_rel` here instead overlapped the sink with the
+        // gate's middle and clobbered the output gate.
+        let off = [
+            0usize,
+            q_dim,
+            q_dim + kv_dim,
+            q_dim + 2 * kv_dim,
+            q_dim + 2 * kv_dim + n_heads * d_rel,
+            q_dim + 2 * kv_dim + n_heads * d_rel + q_dim,
+        ];
+
+        // 1. Inputs: qn, kn, vn contiguous.
+        {
+            let mut flat = Vec::with_capacity(3 * n_embd);
+            flat.extend_from_slice(&ins.qn);
+            flat.extend_from_slice(&ins.kn);
+            flat.extend_from_slice(&ins.vn);
+            let bytes =
+                unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4) };
+            self.x.copy_from_host(bytes).ok()?;
+        }
+
+        // 2. The six projections into `self.y`.
+        let refs = self.layers[layer].refs();
+        let weights = [refs.q, refs.k, refs.v, refs.rel, refs.gate, refs.sink];
+        let dims = [q_dim, kv_dim, kv_dim, n_heads * d_rel, q_dim, n_heads];
+        let x_off = [0usize, n_embd, 2 * n_embd, 0usize, 0usize, 0usize];
+        for i in 0..6 {
+            let mut arg_w = weights[i].ptr;
+            let mut arg_x =
+                unsafe { (self.x.as_ptr() as *mut u8).add(x_off[i] * 4) as *mut c_void };
+            let mut arg_bias: *mut c_void = std::ptr::null_mut();
+            let mut arg_y = unsafe { (self.y.as_ptr() as *mut u8).add(off[i] * 4) as *mut c_void };
+            let mut arg_m = 1u32;
+            let mut arg_n = dims[i] as u32;
+            let mut arg_k = n_embd as u32;
+            let mut args: [*mut c_void; 7] = [
+                &mut arg_w as *mut *mut c_void as *mut c_void,
+                &mut arg_x as *mut *mut c_void as *mut c_void,
+                &mut arg_bias as *mut *mut c_void as *mut c_void,
+                &mut arg_y as *mut *mut c_void as *mut c_void,
+                &mut arg_m as *mut u32 as *mut c_void,
+                &mut arg_n as *mut u32 as *mut c_void,
+                &mut arg_k as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        weights[i].handle,
+                        [(dims[i] as u32).div_ceil(waves_per_wg), 1, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+
+        let _ = &self.y;
+        // 3. Q preparation: learned per-dimension scale, L2 clip, log-scale.
+        {
+            let tables = self.dev_attn.get(layer)?.as_ref()?;
+            let mut arg_q = unsafe { (self.y.as_ptr() as *mut u8).add(off[0] * 4) as *mut c_void };
+            let mut arg_s = tables.q_clip.as_ptr();
+            let mut n_heads_u = n_heads as u32;
+            let mut head_dim_u = head_dim as u32;
+            let mut clip = qk_clip;
+            let mut tau = ins.tau;
+            let mut args: [*mut c_void; 6] = [
+                &mut arg_q as *mut *mut c_void as *mut c_void,
+                &mut arg_s as *mut *mut c_void as *mut c_void,
+                &mut n_heads_u as *mut u32 as *mut c_void,
+                &mut head_dim_u as *mut u32 as *mut c_void,
+                &mut clip as *mut f32 as *mut c_void,
+                &mut tau as *mut f32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.inkling2_q_prep_f32,
+                        [n_heads as u32, 1, 1],
+                        [32, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+
+        // 4. The dynamic tap projections for full-attention layers.
+        let has_dyn = self.dev_attn.get(layer)?.as_ref()?.conv_k_proj.is_some();
+        if has_dyn {
+            let (wk, wv) = {
+                let tables = self.dev_attn.get(layer)?.as_ref()?;
+                (
+                    tables.conv_k_proj.as_ref()?.as_ptr(),
+                    tables.conv_v_proj.as_ref()?.as_ptr(),
+                )
+            };
+            for (i, w) in [(0usize, wk), (1usize, wv)] {
+                let mut arg_w = w;
+                let mut arg_x = unsafe {
+                    (self.x.as_ptr() as *mut u8).add((i + 1) * n_embd * 4) as *mut c_void
+                };
+                let mut arg_bias: *mut c_void = std::ptr::null_mut();
+                let mut arg_y = unsafe {
+                    (self.dyn_buf.as_ptr() as *mut u8).add(i * kv_heads * 4 * 4) as *mut c_void
+                };
+                let mut arg_m = 1u32;
+                let mut arg_n = (kv_heads * 4) as u32;
+                let mut arg_k = n_embd as u32;
+                let mut args: [*mut c_void; 7] = [
+                    &mut arg_w as *mut *mut c_void as *mut c_void,
+                    &mut arg_x as *mut *mut c_void as *mut c_void,
+                    &mut arg_bias as *mut *mut c_void as *mut c_void,
+                    &mut arg_y as *mut *mut c_void as *mut c_void,
+                    &mut arg_m as *mut u32 as *mut c_void,
+                    &mut arg_n as *mut u32 as *mut c_void,
+                    &mut arg_k as *mut u32 as *mut c_void,
+                ];
+                unsafe {
+                    self.ctx
+                        .infer_module
+                        .launch_handle(
+                            self.ctx.infer.linear_f32,
+                            [((kv_heads * 4) as u32).div_ceil(waves_per_wg), 1, 1],
+                            [256, 1, 1],
+                            0,
+                            &self.stream,
+                            &mut args,
+                        )
+                        .ok()?;
+                }
+            }
+        }
+
+        // 5. The K and V 4-tap convolutions.
+        for (i, is_v) in [(0usize, false), (1usize, true)] {
+            let mut arg_x = unsafe {
+                (self.y.as_ptr() as *mut u8).add((off[1] + i * kv_dim) * 4) as *mut c_void
+            };
+            let (static_ptr, cache_ptr) = {
+                let tables = self.dev_attn.get(layer)?.as_ref()?;
+                let dv = self.dev_visits.get(visit)?.as_ref()?;
+                if is_v {
+                    (tables.conv_v.as_ptr(), dv.v_conv.as_ptr())
+                } else {
+                    (tables.conv_k.as_ptr(), dv.k_conv.as_ptr())
+                }
+            };
+            let mut arg_static = static_ptr;
+            let mut arg_cache = cache_ptr;
+            let mut arg_dyn = unsafe {
+                (self.dyn_buf.as_ptr() as *mut u8).add(i * kv_heads * 4 * 4) as *mut c_void
+            };
+            let mut channels = kv_dim as u32;
+            let mut head_dim_u = head_dim as u32;
+            let grid = [(kv_dim as u32).div_ceil(256), 1, 1];
+            unsafe {
+                if has_dyn {
+                    let mut args: [*mut c_void; 6] = [
+                        &mut arg_x as *mut *mut c_void as *mut c_void,
+                        &mut arg_static as *mut *mut c_void as *mut c_void,
+                        &mut arg_dyn as *mut *mut c_void as *mut c_void,
+                        &mut arg_cache as *mut *mut c_void as *mut c_void,
+                        &mut channels as *mut u32 as *mut c_void,
+                        &mut head_dim_u as *mut u32 as *mut c_void,
+                    ];
+                    self.ctx
+                        .infer_module
+                        .launch_handle(
+                            self.ctx.infer.inkling2_conv4_dyn_f32,
+                            grid,
+                            [256, 1, 1],
+                            0,
+                            &self.stream,
+                            &mut args,
+                        )
+                        .ok()?;
+                } else {
+                    let mut args: [*mut c_void; 4] = [
+                        &mut arg_x as *mut *mut c_void as *mut c_void,
+                        &mut arg_static as *mut *mut c_void as *mut c_void,
+                        &mut arg_cache as *mut *mut c_void as *mut c_void,
+                        &mut channels as *mut u32 as *mut c_void,
+                    ];
+                    self.ctx
+                        .infer_module
+                        .launch_handle(
+                            self.ctx.infer.inkling2_conv4_f32,
+                            grid,
+                            [256, 1, 1],
+                            0,
+                            &self.stream,
+                            &mut args,
+                        )
+                        .ok()?;
+                }
+            }
+        }
+
+        // 6. K clip and V RMSNorm.
+        {
+            let mut arg_k = unsafe { (self.y.as_ptr() as *mut u8).add(off[1] * 4) as *mut c_void };
+            let mut arg_null: *mut c_void = std::ptr::null_mut();
+            let mut n_kv_u = kv_heads as u32;
+            let mut head_dim_u = head_dim as u32;
+            let mut clip = qk_clip;
+            let mut args: [*mut c_void; 5] = [
+                &mut arg_k as *mut *mut c_void as *mut c_void,
+                &mut arg_null as *mut *mut c_void as *mut c_void,
+                &mut n_kv_u as *mut u32 as *mut c_void,
+                &mut head_dim_u as *mut u32 as *mut c_void,
+                &mut clip as *mut f32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.inkling2_head_clip_f32,
+                        [kv_heads as u32, 1, 1],
+                        [32, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+            let mut arg_v =
+                unsafe { (self.y.as_ptr() as *mut u8).add((off[1] + kv_dim) * 4) as *mut c_void };
+            let mut eps_f = eps;
+            let mut args: [*mut c_void; 4] = [
+                &mut arg_v as *mut *mut c_void as *mut c_void,
+                &mut n_kv_u as *mut u32 as *mut c_void,
+                &mut head_dim_u as *mut u32 as *mut c_void,
+                &mut eps_f as *mut f32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.inkling2_head_rmsnorm_f32,
+                        [kv_heads as u32, 1, 1],
+                        [32, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+
+        // 7. Append K and V to this visit's ring.
+        let slot = if sliding { kv_pos % capacity } else { kv_pos };
+        {
+            let kv_bytes = kv_dim * 4;
+            let dst_k = slot * kv_dim * 4;
+            let dst_v = (capacity * kv_dim + slot * kv_dim) * 4;
+            let dv = self.dev_visits.get_mut(visit)?.as_mut()?;
+            dv.kv
+                .copy_from_device_async(dst_k, &self.y, off[1] * 4, kv_bytes, &self.stream)
+                .ok()?;
+            dv.kv
+                .copy_from_device_async(
+                    dst_v,
+                    &self.y,
+                    (off[1] + kv_dim) * 4,
+                    kv_bytes,
+                    &self.stream,
+                )
+                .ok()?;
+        }
+
+        // 8. Relative-state preparation: learned per-head scale, L2 clip, log-scale. The host
+        // does this before the bias; skipping it leaves the bias unscaled and is worth 2.6 in
+        // the logits.
+        {
+            let tables = self.dev_attn.get(layer)?.as_ref()?;
+            let mut arg_rel =
+                unsafe { (self.y.as_ptr() as *mut u8).add(off[3] * 4) as *mut c_void };
+            let mut arg_s = tables.rel_scale.as_ptr();
+            let mut n_heads_u = n_heads as u32;
+            let mut d_rel_u = d_rel as u32;
+            let mut clip_arg = tables.rel_clip;
+            let mut tau = ins.tau;
+            let mut args: [*mut c_void; 6] = [
+                &mut arg_rel as *mut *mut c_void as *mut c_void,
+                &mut arg_s as *mut *mut c_void as *mut c_void,
+                &mut n_heads_u as *mut u32 as *mut c_void,
+                &mut d_rel_u as *mut u32 as *mut c_void,
+                &mut clip_arg as *mut f32 as *mut c_void,
+                &mut tau as *mut f32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.inkling2_rel_prep_f32,
+                        [n_heads as u32, 1, 1],
+                        [32, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+
+        // 9. Relative-position bias, from the resident relative state.
+        let bias = {
+            let rel_ptr = unsafe { (self.y.as_ptr() as *mut u8).add(off[3] * 4) as *mut c_void };
+            self.rel_bias_at(
+                layer, rel_ptr, n_heads, d_rel, rel_extent, kv_pos, first, n_k,
+            )?
+        };
+        if bias.len() != n_heads * n_k {
+            return None;
+        }
+
+        // 9. Ring decode attention.
+        {
+            let (kv_ptr, cap) = {
+                let dv = self.dev_visits.get(visit)?.as_ref()?;
+                (dv.kv.as_ptr(), dv.capacity)
+            };
+            let mut arg_q = unsafe { (self.y.as_ptr() as *mut u8).add(off[0] * 4) as *mut c_void };
+            let mut arg_k = kv_ptr;
+            let mut arg_v = unsafe { (kv_ptr as *mut u8).add(cap * kv_dim * 4) as *mut c_void };
+            let mut arg_bias = self.bias_buf.as_ptr();
+            let mut arg_sink =
+                unsafe { (self.y.as_ptr() as *mut u8).add(off[5] * 4) as *mut c_void };
+            let mut arg_out = self.attn_buf.as_ptr();
+            let mut pos_u = kv_pos as u32;
+            let mut n_heads_u = n_heads as u32;
+            let mut n_kv_u = kv_heads as u32;
+            let mut head_dim_u = head_dim as u32;
+            let mut window = if sliding { rel_extent as u32 } else { 0u32 };
+            let mut cap_u = cap as u32;
+            let mut first_u = first as u32;
+            let mut nk_u = n_k as u32;
+            let mut args: [*mut c_void; 14] = [
+                &mut arg_q as *mut *mut c_void as *mut c_void,
+                &mut arg_k as *mut *mut c_void as *mut c_void,
+                &mut arg_v as *mut *mut c_void as *mut c_void,
+                &mut arg_bias as *mut *mut c_void as *mut c_void,
+                &mut arg_sink as *mut *mut c_void as *mut c_void,
+                &mut arg_out as *mut *mut c_void as *mut c_void,
+                &mut pos_u as *mut u32 as *mut c_void,
+                &mut n_heads_u as *mut u32 as *mut c_void,
+                &mut n_kv_u as *mut u32 as *mut c_void,
+                &mut head_dim_u as *mut u32 as *mut c_void,
+                &mut window as *mut u32 as *mut c_void,
+                &mut cap_u as *mut u32 as *mut c_void,
+                &mut first_u as *mut u32 as *mut c_void,
+                &mut nk_u as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.inkling2_attn_decode_ring_f32,
+                        [n_heads as u32, 1, 1],
+                        [32, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+
+        // 10. Output gate.
+        {
+            let mut arg_attn = self.attn_buf.as_ptr();
+            let mut arg_gate =
+                unsafe { (self.y.as_ptr() as *mut u8).add(off[4] * 4) as *mut c_void };
+            let mut n_u = q_dim as u32;
+            let mut args: [*mut c_void; 3] = [
+                &mut arg_attn as *mut *mut c_void as *mut c_void,
+                &mut arg_gate as *mut *mut c_void as *mut c_void,
+                &mut n_u as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.inkling2_mul_sigmoid_f32,
+                        [(q_dim as u32).div_ceil(256), 1, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+
+        // 11. `W_o` into the output buffer.
+        {
+            let refs = self.layers[layer].refs();
+            let mut arg_w = refs.o.ptr;
+            let mut arg_x = self.attn_buf.as_ptr();
+            let mut arg_bias: *mut c_void = std::ptr::null_mut();
+            let mut arg_y = self.out_buf.as_ptr();
+            let mut arg_m = 1u32;
+            let mut arg_n = n_embd as u32;
+            let mut arg_k = q_dim as u32;
+            let mut args: [*mut c_void; 7] = [
+                &mut arg_w as *mut *mut c_void as *mut c_void,
+                &mut arg_x as *mut *mut c_void as *mut c_void,
+                &mut arg_bias as *mut *mut c_void as *mut c_void,
+                &mut arg_y as *mut *mut c_void as *mut c_void,
+                &mut arg_m as *mut u32 as *mut c_void,
+                &mut arg_n as *mut u32 as *mut c_void,
+                &mut arg_k as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        refs.o.handle,
+                        [(n_embd as u32).div_ceil(waves_per_wg), 1, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+
+        // 12. Post-convolution, then the single download.
+        {
+            let (w, cache) = {
+                let tables = self.dev_attn.get(layer)?.as_ref()?;
+                let dv = self.dev_visits.get(visit)?.as_ref()?;
+                (tables.post_conv.as_ptr(), dv.post_conv.as_ptr())
+            };
+            let mut arg_x = self.out_buf.as_ptr();
+            let mut arg_w = w;
+            let mut arg_cache = cache;
+            let mut channels = n_embd as u32;
+            let mut args: [*mut c_void; 4] = [
+                &mut arg_x as *mut *mut c_void as *mut c_void,
+                &mut arg_w as *mut *mut c_void as *mut c_void,
+                &mut arg_cache as *mut *mut c_void as *mut c_void,
+                &mut channels as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.inkling2_conv4_f32,
+                        [(n_embd as u32).div_ceil(256), 1, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
+            }
+        }
+        self.stream.synchronize().ok()?;
+        let mut out = vec![0f32; n_embd];
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n_embd * 4) };
+        self.out_buf.copy_to_host(dst).ok()?;
+        let _ = &bias;
+        Some(out)
+    }
+
     /// The relative-position bias for one query position, on the card.
     ///
     /// The host version costs 6 ms/token: 24 heads x `visible` distances, each a 16-element
@@ -1196,7 +1869,28 @@ impl Gpu {
                 std::slice::from_raw_parts(rel.as_ptr() as *const u8, rel.len() * 4)
             })
             .ok()?;
-        let mut arg_rel = self.rel_in.as_ptr();
+        let rel_ptr = self.rel_in.as_ptr();
+        self.rel_bias_at(layer, rel_ptr, n_heads, d_rel, rel_extent, pos, first, n_k)
+    }
+
+    /// The bias launch reading the relative state straight out of the device buffer that
+    /// already holds it (the projection output during a device visit).
+    #[allow(clippy::too_many_arguments)]
+    fn rel_bias_at(
+        &mut self,
+        layer: usize,
+        rel_ptr: *mut c_void,
+        n_heads: usize,
+        d_rel: usize,
+        rel_extent: usize,
+        pos: usize,
+        first: usize,
+        n_k: usize,
+    ) -> Option<Vec<f32>> {
+        if n_k == 0 || n_k > 4096 || n_heads * n_k * 4 > self.bias_buf.bytes() {
+            return None;
+        }
+        let mut arg_rel = rel_ptr;
         let mut arg_proj = self.rel_proj.get(layer)?.as_ref()?.as_ptr();
         let mut arg_bias = self.bias_buf.as_ptr();
         let mut n_heads_u = n_heads as u32;
@@ -2251,6 +2945,10 @@ impl Model {
         // The head is the last large tensor and the first thing that silently falls back to
         // the host, so whether it landed is reported by `gpu_head_active`.
         gpu.upload_head(&self.file, self.head.vocab, self.cfg.n_embd);
+        // The KV ring holds a window's worth for sliding visits and up to `pos_cap` absolute
+        // positions for the ones that keep full history; beyond that the visit falls back to
+        // the host path rather than wrapping a ring it does not have.
+        gpu.init_device_attention(&self.layers, &self.visits, 2048);
         let resident = gpu.resident;
         self.gpu = Some(gpu);
         self.drop_host_projections();
@@ -2419,6 +3117,9 @@ impl Model {
         self.block_states.clear();
         self.pos = 0;
         self.last_report = None;
+        if let Some(g) = self.gpu.as_mut() {
+            g.reset_device_visits();
+        }
     }
 
     pub fn visits(&self) -> &[Visit] {
@@ -2480,6 +3181,21 @@ impl Model {
                 *w = Vec::new();
             }
         }
+    }
+
+    /// The attention half of one visit on the card, if this visit can run there.
+    fn attn_finish_device(
+        &mut self,
+        layer: usize,
+        visit: usize,
+        ins: &AttnInputs,
+        pos: usize,
+        n_embd: usize,
+        eps: f32,
+    ) -> Option<Vec<f32>> {
+        self.gpu
+            .as_mut()?
+            .attn_finish_device(layer, visit, ins, pos, n_embd, eps)
     }
 
     /// Whether the unembedding is resident and the head runs on the card.
@@ -2922,11 +3638,11 @@ impl Model {
         let head_dim = lw.head_dim;
         let kv_dim = lw.kv_dim;
         let group = n_heads / lw.kv_heads;
-        let block_residual = ins.block_residual.clone();
         let tau = ins.tau;
         let kn: &[f32] = &ins.kn;
         let vn: &[f32] = &ins.vn;
         let [mut q, mut k, mut v, mut rel, mut gate, sink] = proj;
+
         let gpu_ptrs = self.gpu.as_ref().map(|g| g.layers[layer].refs());
         for hh in 0..n_heads {
             scaled_l2_clip(
@@ -3101,6 +3817,7 @@ impl Model {
         self.profile.traces += t_trace.elapsed().as_secs_f64();
 
         let gated: Vec<f32> = attn.iter().zip(&gate).map(|(a, g)| a * g).collect();
+
         let mut out = match gpu_ptrs {
             Some(ptrs) => {
                 let t = std::time::Instant::now();
@@ -3112,20 +3829,31 @@ impl Model {
             None => matvec(&lw.w_o, &gated, n_embd, n_heads * head_dim),
         };
         short_conv1d_4tap(&mut out, &lw.post_conv, &mut cache.post_conv, n_embd);
+        let block_residual = ins.block_residual.clone();
+        self.attn_tail(layer, h, block_residual, out, blocks)
+    }
 
+    /// The shared tail of an attention half: the block boundary, the residual add and the
+    /// `ffn_res_query`. The ffn message gate and the MoE input norm are `moe_input`'s job.
+    fn attn_tail(
+        &mut self,
+        layer: usize,
+        h: &[f32],
+        block_residual: Vec<f32>,
+        out: Vec<f32>,
+        blocks: &mut Vec<Vec<f32>>,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let eps = self.cfg.rms_eps;
+        let lw = &self.layers[layer];
         let residual = if lw.boundary {
             blocks.push(block_residual);
             out
         } else {
             h.iter().zip(&out).map(|(a, b)| a + b).collect()
         };
-
         let t_tail = std::time::Instant::now();
         let ffn_in = block_attention(&lw.ffn_res_query, 1, blocks, &residual, eps).remove(0);
         self.profile.attn_in += t_tail.elapsed().as_secs_f64();
-        // The ffn message gate and the MoE input norm are `moe_input`'s job: keeping a second
-        // copy here applied the gate and the norm twice (the gate is not idempotent), which
-        // moved the logits by up to 6.7 and flipped the greedy token.
         (residual, ffn_in)
     }
 
@@ -3252,6 +3980,18 @@ impl Model {
         let t_in = std::time::Instant::now();
         let ins = self.attn_inputs(layer, h, blocks, msg);
         self.profile.attn_in += t_in.elapsed().as_secs_f64();
+        let n_embd = self.cfg.n_embd;
+        let eps = self.cfg.rms_eps;
+        let pos = self.pos;
+        if self.kv_window_override.is_none()
+            && let Some(out) = self.attn_finish_device(layer, visit, &ins, pos, n_embd, eps)
+        {
+            let t = std::time::Instant::now();
+            let block_residual = h.to_vec();
+            let tail = self.attn_tail(layer, h, block_residual, out, blocks);
+            self.profile.gpu_proj += t.elapsed().as_secs_f64();
+            return tail;
+        }
         let proj = self.project_position(layer, &ins);
         self.attn_finish(layer, h, &ins, proj, blocks, visit, msg)
     }
@@ -3590,6 +4330,13 @@ impl Model {
         let n = h.len();
         let t_visit = std::time::Instant::now();
         self.profile.visits += n;
+        // A chunk advances the *host* KV caches, so the device rings no longer describe the
+        // sequence. Drop them: every later visit falls back to the host attention half, which
+        // is what keeps a prefill followed by a decode correct. The pure decode path never
+        // takes this branch.
+        if let Some(g) = self.gpu.as_mut() {
+            g.dev_visits.clear();
+        }
         let mut residuals: Vec<Vec<f32>> = Vec::with_capacity(n);
         let mut moe_ins: Vec<Vec<f32>> = Vec::with_capacity(n);
         let mut msgs: Vec<Option<Vec<Vec<f32>>>> = Vec::with_capacity(n);

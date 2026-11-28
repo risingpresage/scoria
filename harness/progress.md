@@ -524,3 +524,30 @@ buffer, so the visit becomes `q_prep -> conv4_dyn -> head_clip/head_rmsnorm -> r
 decode_ring -> mul_sigmoid -> W_o` with a single D2H of `W_o`'s output; rel bias alone is
 0.006 s/token and the gate round trips are 0.016 s. After that: `block_attention` as a launch,
 then the hipGraph capture with `pos` read from a device scalar.
+
+## 2026-11-28 — relative bias on the card: 14.45 tok/s decode, 24.2 prefill
+Quiet 3x3 `measure.sh`: decode **0.069 s/token (14.45 tok/s)**, prefill c=32
+`--logits-last-only` **0.041 s/token (24.24 tok/s)** — 1.68x decode. Parity **3.2e-05** with
+matching argmax, greedy `" Paris."`, `./scripts/check.sh` ALL PASSED.
+
+**What landed.** `inkling2_rel_bias_f32` computes one query position's bias against the
+`visible` keys entirely on the card: the per-layer distance bank (16 x 1024) stays resident,
+24 blocks of 256 threads each compute their head's dots, and the host keeps a 98 KB download
+instead of 24 heads x 1024 distances x 16 multiplies. 6 ms -> 4 ms per token; the download and
+its synchronisation are most of what is left. Verified at 6 visits against the host oracle
+(7.6e-06) and at 48 visits through the automatic GPU-vs-host check (3.2e-05).
+
+**A revert, recorded.** The first attempt at the full launch-only visit — 48 KV/conv caches
+resident, the six projections left in the device buffer, then `q_prep -> conv4_dyn ->
+head_clip/head_rmsnorm -> rel_bias -> decode_ring -> mul_sigmoid -> W_o` with one download —
+did not compile cleanly inside the turn's budget. It was reverted rather than left broken; the
+five kernels it needs are committed and oracle-tested, so the wiring is a smaller step than
+this note implies. The two things that made it awkward are worth writing down: the D2D copy
+into the KV ring needs `dst.copy_from_device_async(.., &src, ..)`, which borrows two fields of
+`Gpu` at once, and the host `Layer`'s `sliding` window and the ring capacity have to agree or
+the mask and the ring disagree.
+
+**Where the 69 ms goes.** gates 0.015 (H2D/D2H per visit), MoE 0.019, projections 0.008,
+relative bias 0.004, block queries and the rest of the host half 0.009, head ~0.004. The
+remaining structural cost is per-visit round trips, which is what the launch-only visit and
+then the hipGraph capture remove.

@@ -84,6 +84,7 @@ define_infer_kernels! {
         inkling2_moe_reduce_f32 => infer_names::INKLING2_MOE_REDUCE_F32,
         inkling2_msg_gate_f32 => infer_names::INKLING2_MSG_GATE_F32,
         inkling2_q_prep_f32 => infer_names::INKLING2_Q_PREP_F32,
+        inkling2_rel_prep_f32 => infer_names::INKLING2_REL_PREP_F32,
         inkling2_conv4_dyn_f32 => infer_names::INKLING2_CONV4_DYN_F32,
         inkling2_rel_bias_f32 => infer_names::INKLING2_REL_BIAS_F32,
         inkling2_attn_decode_ring_f32 => infer_names::INKLING2_ATTN_DECODE_RING_F32,

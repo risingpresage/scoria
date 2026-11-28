@@ -5166,3 +5166,27 @@ extern "C" __global__ void inkling2_mul_sigmoid_f32(float* __restrict__ attn,
     if (i >= n) return;
     attn[i] *= 1.0f / (1.0f + expf(-gate[i]));
 }
+
+// `scaled_l2_clip(rel * scale, threshold) * tau`: the relative-state preparation. Same shape
+// as `inkling2_q_prep_f32` but per head there are `d_rel` values (16 in this checkpoint), not
+// `head_dim`, so one lane owns one element and the rest of the wave is idle by construction.
+extern "C" __global__ void inkling2_rel_prep_f32(float* __restrict__ rel,
+                                                  const float* __restrict__ scale,
+                                                  unsigned n_heads,
+                                                  unsigned d_rel,
+                                                  float threshold,
+                                                  float tau) {
+    unsigned h = blockIdx.x;
+    if (h >= n_heads) return;
+    unsigned lane = threadIdx.x;
+    float* vec = rel + (size_t)h * d_rel;
+    // Every lane must reach the wave reduction: returning early for `lane >= d_rel` leaves
+    // the shuffle with inactive participants and the norm comes out wrong (this cost 0.9 in
+    // the logits). Out-of-range lanes contribute zero and write nothing.
+    bool active = lane < d_rel;
+    float v = active ? vec[lane] : 0.0f;
+    if (active && scale != nullptr) v *= scale[(size_t)h * d_rel + lane];
+    float norm = sqrtf(scoria_wave_sum(v * v));
+    float factor = fminf(threshold / (norm + 1e-6f), 1.0f) * tau;
+    if (active) vec[lane] = v * factor;
+}
