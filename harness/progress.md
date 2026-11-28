@@ -1388,3 +1388,33 @@ which is the next concrete change and is worth ~6 ms/token by the table above if
 This also closes the loop on three earlier guesses: launches 18 %, projection bandwidth and host
 copies are each measured and rejected; the experts were hiding in the "MoE" bucket that no
 previous probe split.
+
+## 2026-11-28 — concurrency was the missing lever: two streams on the projections, decode 43.0 → 45.7
+
+Four throughput attempts failed because the visit is a ~28-deep dependency chain on **one**
+stream: each kernel's ramp and drain cannot overlap the next one's. The six attention
+projections are mutually independent (disjoint outputs in `self.y`, one shared input), so they
+are now split across two streams with a fork/join pair:
+
+```
+ev_fork.record(main);      stream2.wait(ev_fork);
+i < 3  -> main stream      i >= 3 -> stream2
+ev_join.record(stream2);   main.wait(ev_join);
+```
+
+Measured with `--generate 16 --trials 3`, same binary, same run:
+
+| | ms/token |
+|---|---|
+| one stream (`SCORIA_ONE_STREAM=1`) | 23.17 |
+| **two streams** | **21.91** (−5.4 %) |
+
+Quiet 3x3: decode **45.73 / 45.62 / 45.38 tok/s**; the graph soak still reproduces the direct
+run bit-for-bit (0.000 MiB drift) and replay is now 1.10x direct (20.86 → 19.00 ms). Parity
+4.58/4.10/4.10/4.15 e-05 at 1/6/18/48, argmax agrees, greedy `" Paris."`, `check.sh` ALL PASSED.
+
+This is the first change in five attempts that moves the token, and it says the remaining cost
+is **serialization**, not throughput: `rel_bias` and the prepare chain are also independent of
+each other (the bias reads `y[rel]`, the prepare chain reads `y[q/k/v]`), so the same fork/join
+can overlap them; after that the visit is a true chain (projections → prepare → attention →
+`W_o` → tail → MoE) unless two *visits* are pipelined, which the loop's data dependency forbids.

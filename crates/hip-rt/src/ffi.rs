@@ -109,6 +109,8 @@ pub struct HipApi {
     pub hipModuleUnload: unsafe extern "C" fn(module: hipModule_t) -> hipError_t,
 
     pub hipStreamBeginCapture: unsafe extern "C" fn(stream: hipStream_t, mode: c_int) -> hipError_t,
+    pub hipStreamWaitEvent:
+        unsafe extern "C" fn(stream: hipStream_t, event: hipEvent_t, flags: c_uint) -> hipError_t,
     pub hipStreamEndCapture:
         unsafe extern "C" fn(stream: hipStream_t, graph: *mut hipGraph_t) -> hipError_t,
     pub hipGraphInstantiate: unsafe extern "C" fn(
@@ -202,6 +204,7 @@ unsafe fn load_hip_api() -> Result<HipApi, String> {
             hipModuleLaunchKernel: load_sym(handle, "hipModuleLaunchKernel")?,
             hipModuleUnload: load_sym(handle, "hipModuleUnload")?,
             hipStreamBeginCapture: load_sym(handle, "hipStreamBeginCapture")?,
+            hipStreamWaitEvent: load_sym(handle, "hipStreamWaitEvent")?,
             hipStreamEndCapture: load_sym(handle, "hipStreamEndCapture")?,
             hipGraphInstantiate: load_sym(handle, "hipGraphInstantiate")?,
             hipGraphLaunch: load_sym(handle, "hipGraphLaunch")?,

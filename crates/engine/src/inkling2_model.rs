@@ -867,6 +867,12 @@ impl GpuExperts {
 struct Gpu {
     ctx: EngineContext,
     stream: HipStream,
+    /// A second stream for the independent projection group: the six attention projections
+    /// share no output and no dependency, so two streams can overlap their ramp and drain.
+    stream2: HipStream,
+    /// Fork/join between the two streams.
+    ev_fork: scoria_hip_rt::HipEvent,
+    ev_join: scoria_hip_rt::HipEvent,
     layers: Vec<GpuLayer>,
     experts: Vec<Option<GpuExperts>>,
     head: Option<GpuHead>,
@@ -2322,6 +2328,9 @@ impl Gpu {
     ) -> Self {
         let wave_size = ctx.wave_size;
         let stream = HipStream::new().expect("HIP stream");
+        let stream2 = HipStream::new().expect("HIP stream 2");
+        let ev_fork = scoria_hip_rt::HipEvent::new().expect("fork event");
+        let ev_join = scoria_hip_rt::HipEvent::new().expect("join event");
         let mut resident = 0;
         let mut out = Vec::with_capacity(layers.len());
         let mut gates: Vec<Option<[GpuGate; 4]>> = (0..layers.len()).map(|_| None).collect();
@@ -2431,6 +2440,9 @@ impl Gpu {
                 .expect("VRAM output buffer"),
             ctx,
             stream,
+            stream2,
+            ev_fork,
+            ev_join,
             layers: out,
             wave_size,
             h_dev: DeviceBuf::alloc(max_in * 4).expect("VRAM hidden state"),
@@ -3023,10 +3035,23 @@ impl Gpu {
         let weights = [refs.q, refs.k, refs.v, refs.rel, refs.gate, refs.sink];
         let dims = [q_dim, kv_dim, kv_dim, n_heads * d_rel, q_dim, n_heads];
         let x_off = [0usize, n_embd, 2 * n_embd, 0usize, 0usize, 0usize];
+        // The six projections are independent (disjoint outputs, one shared input), so the
+        // first three go on the main stream and the last three on a second one: a fork/join
+        // pair lets their ramp and drain overlap.
+        let split = std::env::var_os("SCORIA_ONE_STREAM").is_none();
+        if split {
+            self.ev_fork.record(&self.stream).ok()?;
+            self.stream2.wait_event(&self.ev_fork).ok()?;
+        }
         for i in 0..6 {
             if skip_stage("proj") {
                 continue;
             }
+            let stream = if split && i >= 3 {
+                &self.stream2
+            } else {
+                &self.stream
+            };
             let mut arg_w = weights[i].ptr;
             let mut arg_x = unsafe { (x_base as *mut u8).add(x_off[i] * 4) as *mut c_void };
             let mut arg_bias: *mut c_void = std::ptr::null_mut();
@@ -3050,7 +3075,7 @@ impl Gpu {
                             [((dims[i] as u32).div_ceil(rows)), 1, 1],
                             [128, 1, 1],
                             0,
-                            &self.stream,
+                            stream,
                             &mut args,
                         )
                         .ok()?;
@@ -3075,11 +3100,16 @@ impl Gpu {
                         [(dims[i] as u32).div_ceil(waves_per_wg), 1, 1],
                         [256, 1, 1],
                         0,
-                        &self.stream,
+                        stream,
                         &mut args,
                     )
                     .ok()?;
             }
+        }
+
+        if split {
+            self.ev_join.record(&self.stream2).ok()?;
+            self.stream.wait_event(&self.ev_join).ok()?;
         }
 
         let _ = &self.y;

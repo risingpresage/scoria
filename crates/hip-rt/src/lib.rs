@@ -474,6 +474,17 @@ impl HipStream {
         )
     }
 
+    /// Waits for `event` on this stream: the fork/join primitive for running independent
+    /// launches on two streams. Inside a capture this records a graph dependency.
+    pub fn wait_event(&self, event: &HipEvent) -> HipResult<()> {
+        let hip = get_api("hipStreamWaitEvent")?;
+        check(
+            hip,
+            unsafe { (hip.hipStreamWaitEvent)(self.raw, event.raw, 0) },
+            "hipStreamWaitEvent",
+        )
+    }
+
     /// Begins stream capture. Everything submitted to this stream until
     /// [`HipStream::end_capture`] becomes a replayable [`HipGraph`].
     pub fn begin_capture(&self) -> HipResult<()> {
