@@ -775,3 +775,21 @@ position-parallel chain, the indirect MoE with a device input, and this epilogue
 change is one unit: keep `h`, the block snapshots and the residual in VRAM, drive `attn_inputs`
 and `attn_tail` from `inkling2_block_attn_f32`, and let the MoE read and write VRAM directly.
 That is what makes the 48-visit sequence capturable as a single graph.
+
+## 2026-11-28 — split-T decode attention: 17.2 tok/s
+`inkling2_attn_decode_ring_split_f32` divides the visible key range into 4 contiguous chunks per
+query head (`grid.y`), each running the same online softmax and writing `(m, l, acc)`;
+`inkling2_attn_merge_f32` combines them as `max` plus a weighted sum, which is exactly the
+single-pass result. With 24 heads that is 96 waves in flight instead of 24 — the serial
+one-wave-per-head form was latency-bound by construction. Equivalence checked against the
+single-pass kernel for `splits` 1/2/4/8 at `pos=10` unbounded, `pos=40` with a 16-slot ring and
+`pos=33` with a 64-slot ring under a 32-key window.
+
+Quiet 3x3: decode **0.058 s/token (17.16-17.27 tok/s)**, up from 16.7; 1-visit parity 3.8e-06,
+48-visit 3.3e-05, greedy `" Paris."`, deterministic, `check.sh` ALL PASSED.
+
+**The honest reading of the 0.002 s.** The attention kernel was *not* the dominant term: with
+the splits in place the visit still spends 0.015 s of the token in gate round trips and 0.030 s
+in the MoE, over ~1.2 ms per visit of launches, copies and synchronisations. That confirms the
+earlier diagnostic — decode is bounded by the per-visit launch sequence, not by any kernel's
+latency — and that a captured graph is the only remaining lever for it.
