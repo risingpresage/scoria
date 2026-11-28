@@ -1030,3 +1030,41 @@ in LDS with more rows per workgroup is the obvious fix.
 That is a property of the device path that predates this turn: the *committed* tree reports the
 same 8.904e-02 on the same 40 tokens (checked with `git stash`), and the short-context numbers
 are identical to it.
+
+## 2026-11-28 — the prepare chain is one launch now, and the target is arithmetic
+
+Nine launches and two device-to-device copies per visit became three launches:
+
+| stage | before | after |
+|---|---|---|
+| query prep, relative-state prep, dynamic tap projections | 4 launches | `inkling2_prep_f32` (one launch, `blockIdx.x` selects the arm) |
+| K and V 4-tap convolutions | 2 launches | `inkling2_conv4_kv_f32` (`grid.y` selects the arm) |
+| K clip, V RMSNorm, ring append | 2 launches + 2 D2D copies | `inkling2_kv_finalize_f32` |
+
+`adversarial_inkling2_device_prepare_kernels_match_the_host_arithmetic` checks all three against
+the host arithmetic at `head_dim` 8/32/128, `d_rel` 4/16, `has_dyn` both ways, a zero head for
+the clip and for the RMSNorm, and a ring large enough that a wrong offset lands on a guard value.
+Parity is unchanged at every depth: **19 visits 3.9e-05, 24 visits 4.1e-05, 48 visits 3.4e-05**.
+
+Measured, quiet 3x3: decode **24.39 tok/s** (0.041 s/token) against 23.96 before, prefill(c=32)
+54.4. So the fusion is neutral in time — which is itself the finding.
+
+### Why fewer launches did not help: the bandwidth is per-visit, and the arithmetic
+
+A decode token moves **3.53 GB** of weights. The objective asks for 60 tok/s, i.e. **16.7 ms**,
+i.e. **211 GB/s** sustained. The projection GEMVs already sustain that when they are queued:
+measured projection stage 6 ms for 1.25 GB = **208 GB/s**, and a lone 7.2 MiB Q8_0 GEMV costs
+96 us (78 GB/s) while the same launch repeated back-to-back costs 36 us (210 GB/s) and a 68 MiB
+GEMV reaches 435 GB/s at depth. Today a whole token runs at 3.53 GB / 41 ms = **86 GB/s**.
+
+So the gap to 60 tok/s is not the kernels and not the launch count: it is the **48 synchronise-
+and-download round trips per token**, each of which drains the queue, so every visit restarts the
+memory pipeline from cold. 42 ms - 16.7 ms = 25 ms, i.e. ~0.52 ms lost per visit, which is the
+same number the earlier `--graph-probe` found for the eight copies it could see.
+
+That makes the device-resident loop the whole remaining job, and it is now a list rather than a
+direction: keep `h`, the block snapshots and the four `msg` vectors in VRAM, compute
+`attn_res_query`/`ffn_res_query`/`msg_query` with `inkling2_block_attn_f32` (already written),
+feed the MoE from `ffn_in_dev`, and let `inkling2_moe_reduce_postconv_f32` (already written, 25
+VGRPs, 0 spills) write the next visit's `h`. Then the only synchronisation left in a token is the
+logits download, and the queue never breaks.

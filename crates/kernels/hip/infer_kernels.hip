@@ -5355,6 +5355,151 @@ extern "C" __global__ void inkling2_rel_prep_f32(float* __restrict__ rel,
 }
 
 // ---------------------------------------------------------------------------------------
+// The independent half of a device visit's preparation in one launch: the per-head query
+// preparation, the per-head relative-state preparation, and (for full-attention layers) the
+// two dynamic 4-tap tap projections. They were four launches and a visit is a dependent chain,
+// where a lone launch of this size costs more than the arithmetic it performs.
+//
+// `blockIdx.x` selects the arm and the head/row; one wave per block.
+// ---------------------------------------------------------------------------------------
+__device__ __forceinline__ void scoria_scaled_clip_tau(float* vec,
+                                                       const float* scale,
+                                                       unsigned n,
+                                                       float threshold,
+                                                       float tau) {
+    unsigned lane = threadIdx.x;
+    float ss = 0.0f;
+    for (unsigned d = lane; d < n; d += SCORIA_WAVE_SIZE) {
+        float v = scale ? vec[d] * scale[d] : vec[d];
+        ss += v * v;
+    }
+    float norm = sqrtf(scoria_wave_sum(ss));
+    float factor = fminf(threshold / (norm + 1e-6f), 1.0f) * tau;
+    for (unsigned d = lane; d < n; d += SCORIA_WAVE_SIZE) {
+        float v = scale ? vec[d] * scale[d] : vec[d];
+        vec[d] = v * factor;
+    }
+}
+
+extern "C" __global__ void inkling2_prep_f32(float* __restrict__ q,
+                                             const float* __restrict__ q_scale,
+                                             float* __restrict__ rel,
+                                             const float* __restrict__ rel_scale,
+                                             const float* __restrict__ dyn_k_w,
+                                             const float* __restrict__ dyn_v_w,
+                                             const float* __restrict__ x_streams,
+                                             float* __restrict__ dyn_out,
+                                             unsigned n_heads,
+                                             unsigned d_rel,
+                                             float q_clip,
+                                             float rel_clip,
+                                             float tau,
+                                             unsigned n_embd,
+                                             unsigned n_tap,
+                                             unsigned head_dim) {
+    unsigned b = blockIdx.x;
+    unsigned lane = threadIdx.x;
+    if (b < n_heads) {
+        scoria_scaled_clip_tau(q + (size_t)b * head_dim, q_scale ? q_scale + (size_t)b * head_dim
+                                                                  : nullptr,
+                               head_dim, q_clip, tau);
+        return;
+    }
+    b -= n_heads;
+    if (b < n_heads) {
+        scoria_scaled_clip_tau(rel + (size_t)b * d_rel,
+                               rel_scale ? rel_scale + (size_t)b * d_rel : nullptr, d_rel,
+                               rel_clip, tau);
+        return;
+    }
+    b -= n_heads;
+    if (b >= 2u * n_tap) return;
+    unsigned is_v = b >= n_tap;
+    unsigned r = b - is_v * n_tap;
+    const float* w = is_v ? dyn_v_w : dyn_k_w;
+    if (w == nullptr) return;
+    const float* x = x_streams + (size_t)(1u + is_v) * n_embd;
+    const float* row = w + (size_t)r * n_embd;
+    float acc = 0.0f;
+    for (unsigned i = lane; i < n_embd; i += SCORIA_WAVE_SIZE) acc += row[i] * x[i];
+    acc = scoria_wave_sum(acc);
+    if (lane == 0u) dyn_out[r + is_v * n_tap] = acc;
+}
+
+// The K and V 4-tap convolutions in one launch: `grid.y` selects the arm, the two ring caches
+// are separate buffers so each arm gets its own weight, cache and dynamic-tap pointers.
+extern "C" __global__ void inkling2_conv4_kv_f32(float* __restrict__ x,
+                                                 const float* __restrict__ static_k,
+                                                 const float* __restrict__ static_v,
+                                                 const float* __restrict__ dyn_k,
+                                                 const float* __restrict__ dyn_v,
+                                                 float* __restrict__ cache_k,
+                                                 float* __restrict__ cache_v,
+                                                 unsigned channels,
+                                                 unsigned head_dim,
+                                                 unsigned has_dyn) {
+    unsigned arm = blockIdx.y;
+    unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    float* vec = x + (size_t)arm * channels;
+    const float* s = (arm ? static_v : static_k) + (size_t)c * 4u;
+    float* cache = arm ? cache_v : cache_k;
+    float current = vec[c];
+    float lag1 = cache[c];
+    float lag2 = cache[channels + c];
+    float lag3 = cache[2u * channels + c];
+    float acc;
+    float scale;
+    if (has_dyn) {
+        const float* d = (arm ? dyn_v : dyn_k) + (size_t)(c / head_dim) * 4u;
+        acc = (s[0] + d[0]) * lag3 + (s[1] + d[1]) * lag2 + (s[2] + d[2]) * lag1 +
+              (s[3] + d[3]) * current;
+        // 1/sqrt(2*kernel+1) = 1/3 for the dynamic form.
+        scale = 0.3333333333333333f;
+    } else {
+        acc = s[0] * lag3 + s[1] * lag2 + s[2] * lag1 + s[3] * current;
+        scale = 0.447213595499958f;  // 1/sqrt(5)
+    }
+    cache[2u * channels + c] = lag2;
+    cache[channels + c] = lag1;
+    cache[c] = current;
+    vec[c] = (acc + current) * scale;
+}
+
+// Post-convolution K clip and V RMSNorm, plus the append into this visit's KV ring, in one
+// launch: `grid.y` selects K (L2 clip) or V (RMSNorm). The append was two device-to-device
+// `hipMemcpyAsync` calls, each of which costs a full launch.
+extern "C" __global__ void inkling2_kv_finalize_f32(float* __restrict__ x,
+                                                    unsigned n_kv,
+                                                    unsigned head_dim,
+                                                    float clip,
+                                                    float eps,
+                                                    float* __restrict__ ring,
+                                                    unsigned k_off,
+                                                    unsigned v_off) {
+    unsigned h = blockIdx.x;
+    if (h >= n_kv) return;
+    unsigned arm = blockIdx.y;
+    unsigned lane = threadIdx.x;
+    float* vec = x + (size_t)arm * (size_t)n_kv * head_dim + (size_t)h * head_dim;
+    float ss = 0.0f;
+    for (unsigned d = lane; d < head_dim; d += SCORIA_WAVE_SIZE) {
+        float v = vec[d];
+        ss += v * v;
+    }
+    float sum = scoria_wave_sum(ss);
+    if (arm == 0u) {
+        float factor = fminf(clip / (sqrtf(sum) + 1e-6f), 1.0f);
+        for (unsigned d = lane; d < head_dim; d += SCORIA_WAVE_SIZE) vec[d] *= factor;
+    } else {
+        float inv = 1.0f / sqrtf(sum / (float)head_dim + eps);
+        for (unsigned d = lane; d < head_dim; d += SCORIA_WAVE_SIZE) vec[d] *= inv;
+    }
+    float* dst = ring + (size_t)(arm ? v_off : k_off) + (size_t)h * head_dim;
+    for (unsigned d = lane; d < head_dim; d += SCORIA_WAVE_SIZE) dst[d] = vec[d];
+}
+
+// ---------------------------------------------------------------------------------------
 // Position-parallel forms of the attention chain: `grid.y` selects a position, so a chunk
 // runs one launch per stage instead of one per position. Each is the same arithmetic as its
 // single-position counterpart (`inkling2_*`), which stays the decode path and the oracle.

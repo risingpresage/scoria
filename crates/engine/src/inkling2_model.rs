@@ -1749,247 +1749,148 @@ impl Gpu {
         }
 
         let _ = &self.y;
-        // 3. Q preparation: learned per-dimension scale, L2 clip, log-scale.
+        // 3-7. The independent preparation as one launch, then the two dependent stages:
+        // `prep` (query prep, relative-state prep, and the dynamic tap projections for a full
+        // layer), `conv4_kv` (both 4-tap convolutions), `kv_finalize` (K clip, V RMSNorm and
+        // the append into this visit's ring). Nine launches and two device-to-device copies
+        // become three launches; a lone launch of this size costs more than its arithmetic
+        // because a visit is a dependent chain.
+        let has_dyn = self.dev_attn.get(layer)?.as_ref()?.conv_k_proj.is_some();
+        let n_tap = kv_heads * 4;
         {
             let tables = self.dev_attn.get(layer)?.as_ref()?;
-            let mut arg_q = unsafe { (self.y.as_ptr() as *mut u8).add(off[0] * 4) as *mut c_void };
-            let mut arg_s = tables.q_clip.as_ptr();
-            let mut n_heads_u = n_heads as u32;
-            let mut head_dim_u = head_dim as u32;
-            let mut clip = qk_clip;
-            let mut tau = tau_local;
-            let mut args: [*mut c_void; 6] = [
-                &mut arg_q as *mut *mut c_void as *mut c_void,
-                &mut arg_s as *mut *mut c_void as *mut c_void,
-                &mut n_heads_u as *mut u32 as *mut c_void,
-                &mut head_dim_u as *mut u32 as *mut c_void,
-                &mut clip as *mut f32 as *mut c_void,
-                &mut tau as *mut f32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.inkling2_q_prep_f32,
-                        [n_heads as u32, 1, 1],
-                        [32, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
-
-        // 4. The dynamic tap projections for full-attention layers.
-        let has_dyn = self.dev_attn.get(layer)?.as_ref()?.conv_k_proj.is_some();
-        if has_dyn {
-            let (wk, wv) = {
-                let tables = self.dev_attn.get(layer)?.as_ref()?;
+            let (dyn_k, dyn_v) = if has_dyn {
                 (
                     tables.conv_k_proj.as_ref()?.as_ptr(),
                     tables.conv_v_proj.as_ref()?.as_ptr(),
                 )
+            } else {
+                (std::ptr::null_mut(), std::ptr::null_mut())
             };
-            for (i, w) in [(0usize, wk), (1usize, wv)] {
-                let mut arg_w = w;
-                let mut arg_x =
-                    unsafe { (x_base as *mut u8).add((i + 1) * n_embd * 4) as *mut c_void };
-                let mut arg_bias: *mut c_void = std::ptr::null_mut();
-                let mut arg_y = unsafe {
-                    (self.dyn_buf.as_ptr() as *mut u8).add(i * kv_heads * 4 * 4) as *mut c_void
-                };
-                let mut arg_m = 1u32;
-                let mut arg_n = (kv_heads * 4) as u32;
-                let mut arg_k = n_embd as u32;
-                let mut args: [*mut c_void; 7] = [
-                    &mut arg_w as *mut *mut c_void as *mut c_void,
-                    &mut arg_x as *mut *mut c_void as *mut c_void,
-                    &mut arg_bias as *mut *mut c_void as *mut c_void,
-                    &mut arg_y as *mut *mut c_void as *mut c_void,
-                    &mut arg_m as *mut u32 as *mut c_void,
-                    &mut arg_n as *mut u32 as *mut c_void,
-                    &mut arg_k as *mut u32 as *mut c_void,
-                ];
-                unsafe {
-                    self.ctx
-                        .infer_module
-                        .launch_handle(
-                            self.ctx.infer.linear_f32,
-                            [((kv_heads * 4) as u32).div_ceil(waves_per_wg), 1, 1],
-                            [256, 1, 1],
-                            0,
-                            &self.stream,
-                            &mut args,
-                        )
-                        .ok()?;
-                }
+            let mut arg_q = unsafe { (self.y.as_ptr() as *mut u8).add(off[0] * 4) as *mut c_void };
+            let mut arg_qs = tables.q_clip.as_ptr();
+            let mut arg_rel =
+                unsafe { (self.y.as_ptr() as *mut u8).add(off[3] * 4) as *mut c_void };
+            let mut arg_rs = tables.rel_scale.as_ptr();
+            let mut arg_dk = dyn_k;
+            let mut arg_dv = dyn_v;
+            let mut arg_x = x_base;
+            let mut arg_dout = self.dyn_buf.as_ptr();
+            let mut n_heads_u = n_heads as u32;
+            let mut d_rel_u = d_rel as u32;
+            let mut q_clip_f = qk_clip;
+            let mut rel_clip_f = tables.rel_clip;
+            let mut tau = tau_local;
+            let mut n_embd_u = n_embd as u32;
+            let mut n_tap_u = if has_dyn { n_tap as u32 } else { 0u32 };
+            let mut head_dim_u = head_dim as u32;
+            let mut args: [*mut c_void; 16] = [
+                &mut arg_q as *mut *mut c_void as *mut c_void,
+                &mut arg_qs as *mut *mut c_void as *mut c_void,
+                &mut arg_rel as *mut *mut c_void as *mut c_void,
+                &mut arg_rs as *mut *mut c_void as *mut c_void,
+                &mut arg_dk as *mut *mut c_void as *mut c_void,
+                &mut arg_dv as *mut *mut c_void as *mut c_void,
+                &mut arg_x as *mut *mut c_void as *mut c_void,
+                &mut arg_dout as *mut *mut c_void as *mut c_void,
+                &mut n_heads_u as *mut u32 as *mut c_void,
+                &mut d_rel_u as *mut u32 as *mut c_void,
+                &mut q_clip_f as *mut f32 as *mut c_void,
+                &mut rel_clip_f as *mut f32 as *mut c_void,
+                &mut tau as *mut f32 as *mut c_void,
+                &mut n_embd_u as *mut u32 as *mut c_void,
+                &mut n_tap_u as *mut u32 as *mut c_void,
+                &mut head_dim_u as *mut u32 as *mut c_void,
+            ];
+            let blocks = 2 * n_heads as u32 + 2 * n_tap_u;
+            unsafe {
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.prep_f32,
+                        [blocks, 1, 1],
+                        [32, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
             }
         }
 
-        // 5. The K and V 4-tap convolutions.
-        for (i, is_v) in [(0usize, false), (1usize, true)] {
-            let mut arg_x = unsafe {
-                (self.y.as_ptr() as *mut u8).add((off[1] + i * kv_dim) * 4) as *mut c_void
-            };
-            let (static_ptr, cache_ptr) = {
-                let tables = self.dev_attn.get(layer)?.as_ref()?;
-                let dv = self.dev_visits.get(visit)?.as_ref()?;
-                if is_v {
-                    (tables.conv_v.as_ptr(), dv.v_conv.as_ptr())
-                } else {
-                    (tables.conv_k.as_ptr(), dv.k_conv.as_ptr())
-                }
-            };
-            let mut arg_static = static_ptr;
-            let mut arg_cache = cache_ptr;
-            let mut arg_dyn = unsafe {
-                (self.dyn_buf.as_ptr() as *mut u8).add(i * kv_heads * 4 * 4) as *mut c_void
-            };
+        // Both 4-tap convolutions, one launch.
+        {
+            let tables = self.dev_attn.get(layer)?.as_ref()?;
+            let dv = self.dev_visits.get(visit)?.as_ref()?;
+            let mut arg_x = unsafe { (self.y.as_ptr() as *mut u8).add(off[1] * 4) as *mut c_void };
+            let mut arg_sk = tables.conv_k.as_ptr();
+            let mut arg_sv = tables.conv_v.as_ptr();
+            // The *projected* taps (`dyn_buf`), not the projection weights: `prep` wrote the
+            // K rows at [0, n_tap) and the V rows at [n_tap, 2*n_tap).
+            let mut arg_dk = self.dyn_buf.as_ptr();
+            let mut arg_dv =
+                unsafe { (self.dyn_buf.as_ptr() as *mut u8).add(n_tap * 4) as *mut c_void };
+            let mut arg_ck = dv.k_conv.as_ptr();
+            let mut arg_cv = dv.v_conv.as_ptr();
             let mut channels = kv_dim as u32;
             let mut head_dim_u = head_dim as u32;
-            let grid = [(kv_dim as u32).div_ceil(256), 1, 1];
+            let mut has_dyn_u = u32::from(has_dyn);
+            let mut args: [*mut c_void; 10] = [
+                &mut arg_x as *mut *mut c_void as *mut c_void,
+                &mut arg_sk as *mut *mut c_void as *mut c_void,
+                &mut arg_sv as *mut *mut c_void as *mut c_void,
+                &mut arg_dk as *mut *mut c_void as *mut c_void,
+                &mut arg_dv as *mut *mut c_void as *mut c_void,
+                &mut arg_ck as *mut *mut c_void as *mut c_void,
+                &mut arg_cv as *mut *mut c_void as *mut c_void,
+                &mut channels as *mut u32 as *mut c_void,
+                &mut head_dim_u as *mut u32 as *mut c_void,
+                &mut has_dyn_u as *mut u32 as *mut c_void,
+            ];
+            let _ = (&tables, has_dyn, &n_tap);
             unsafe {
-                if has_dyn {
-                    let mut args: [*mut c_void; 6] = [
-                        &mut arg_x as *mut *mut c_void as *mut c_void,
-                        &mut arg_static as *mut *mut c_void as *mut c_void,
-                        &mut arg_dyn as *mut *mut c_void as *mut c_void,
-                        &mut arg_cache as *mut *mut c_void as *mut c_void,
-                        &mut channels as *mut u32 as *mut c_void,
-                        &mut head_dim_u as *mut u32 as *mut c_void,
-                    ];
-                    self.ctx
-                        .infer_module
-                        .launch_handle(
-                            self.ctx.infer.inkling2_conv4_dyn_f32,
-                            grid,
-                            [256, 1, 1],
-                            0,
-                            &self.stream,
-                            &mut args,
-                        )
-                        .ok()?;
-                } else {
-                    let mut args: [*mut c_void; 4] = [
-                        &mut arg_x as *mut *mut c_void as *mut c_void,
-                        &mut arg_static as *mut *mut c_void as *mut c_void,
-                        &mut arg_cache as *mut *mut c_void as *mut c_void,
-                        &mut channels as *mut u32 as *mut c_void,
-                    ];
-                    self.ctx
-                        .infer_module
-                        .launch_handle(
-                            self.ctx.infer.inkling2_conv4_f32,
-                            grid,
-                            [256, 1, 1],
-                            0,
-                            &self.stream,
-                            &mut args,
-                        )
-                        .ok()?;
-                }
+                self.ctx
+                    .infer_module
+                    .launch_handle(
+                        self.ctx.infer.conv4_kv_f32,
+                        [(kv_dim as u32).div_ceil(256), 2, 1],
+                        [256, 1, 1],
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                    .ok()?;
             }
         }
 
-        // 6. K clip and V RMSNorm.
+        // K clip, V RMSNorm, and the ring append, one launch.
+        let slot = if sliding { kv_pos % capacity } else { kv_pos };
         {
-            let mut arg_k = unsafe { (self.y.as_ptr() as *mut u8).add(off[1] * 4) as *mut c_void };
-            let mut arg_null: *mut c_void = std::ptr::null_mut();
+            let dv = self.dev_visits.get(visit)?.as_ref()?;
+            let mut arg_x = unsafe { (self.y.as_ptr() as *mut u8).add(off[1] * 4) as *mut c_void };
             let mut n_kv_u = kv_heads as u32;
             let mut head_dim_u = head_dim as u32;
             let mut clip = qk_clip;
-            let mut args: [*mut c_void; 5] = [
-                &mut arg_k as *mut *mut c_void as *mut c_void,
-                &mut arg_null as *mut *mut c_void as *mut c_void,
+            let mut eps_f = eps;
+            let mut ring = dv.kv.as_ptr();
+            let mut k_off = (slot * kv_dim) as u32;
+            let mut v_off = (dv.capacity * kv_dim + slot * kv_dim) as u32;
+            let mut args: [*mut c_void; 8] = [
+                &mut arg_x as *mut *mut c_void as *mut c_void,
                 &mut n_kv_u as *mut u32 as *mut c_void,
                 &mut head_dim_u as *mut u32 as *mut c_void,
                 &mut clip as *mut f32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.inkling2_head_clip_f32,
-                        [kv_heads as u32, 1, 1],
-                        [32, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-            let mut arg_v =
-                unsafe { (self.y.as_ptr() as *mut u8).add((off[1] + kv_dim) * 4) as *mut c_void };
-            let mut eps_f = eps;
-            let mut args: [*mut c_void; 4] = [
-                &mut arg_v as *mut *mut c_void as *mut c_void,
-                &mut n_kv_u as *mut u32 as *mut c_void,
-                &mut head_dim_u as *mut u32 as *mut c_void,
                 &mut eps_f as *mut f32 as *mut c_void,
+                &mut ring as *mut *mut c_void as *mut c_void,
+                &mut k_off as *mut u32 as *mut c_void,
+                &mut v_off as *mut u32 as *mut c_void,
             ];
             unsafe {
                 self.ctx
                     .infer_module
                     .launch_handle(
-                        self.ctx.infer.inkling2_head_rmsnorm_f32,
-                        [kv_heads as u32, 1, 1],
-                        [32, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
-
-        // 7. Append K and V to this visit's ring.
-        let slot = if sliding { kv_pos % capacity } else { kv_pos };
-        {
-            let kv_bytes = kv_dim * 4;
-            let dst_k = slot * kv_dim * 4;
-            let dst_v = (capacity * kv_dim + slot * kv_dim) * 4;
-            let dv = self.dev_visits.get_mut(visit)?.as_mut()?;
-            dv.kv
-                .copy_from_device_async(dst_k, &self.y, off[1] * 4, kv_bytes, &self.stream)
-                .ok()?;
-            dv.kv
-                .copy_from_device_async(
-                    dst_v,
-                    &self.y,
-                    (off[1] + kv_dim) * 4,
-                    kv_bytes,
-                    &self.stream,
-                )
-                .ok()?;
-        }
-
-        // 8. Relative-state preparation: learned per-head scale, L2 clip, log-scale. The host
-        // does this before the bias; skipping it leaves the bias unscaled and is worth 2.6 in
-        // the logits.
-        {
-            let tables = self.dev_attn.get(layer)?.as_ref()?;
-            let mut arg_rel =
-                unsafe { (self.y.as_ptr() as *mut u8).add(off[3] * 4) as *mut c_void };
-            let mut arg_s = tables.rel_scale.as_ptr();
-            let mut n_heads_u = n_heads as u32;
-            let mut d_rel_u = d_rel as u32;
-            let mut clip_arg = tables.rel_clip;
-            let mut tau = tau_local;
-            let mut args: [*mut c_void; 6] = [
-                &mut arg_rel as *mut *mut c_void as *mut c_void,
-                &mut arg_s as *mut *mut c_void as *mut c_void,
-                &mut n_heads_u as *mut u32 as *mut c_void,
-                &mut d_rel_u as *mut u32 as *mut c_void,
-                &mut clip_arg as *mut f32 as *mut c_void,
-                &mut tau as *mut f32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.inkling2_rel_prep_f32,
-                        [n_heads as u32, 1, 1],
+                        self.ctx.infer.kv_finalize_f32,
+                        [kv_heads as u32, 2, 1],
                         [32, 1, 1],
                         0,
                         &self.stream,

@@ -4641,3 +4641,365 @@ fn adversarial_inkling2_msg_gate_two_phase_matches_the_scalar_definition() {
         }
     }
 }
+
+/// The three fused preparation kernels against the scalar definitions they replace, which are
+/// the host path's own arithmetic:
+///
+/// * `inkling2_prep_f32` — `scaled_l2_clip(x * scale, clip) * tau` per head for Q and for the
+///   relative state, plus the two dynamic tap projections `w[r] . x_stream` for K and V;
+/// * `inkling2_conv4_kv_f32` — the static and dynamic 4-tap causal convolutions over both K and
+///   V, including the tap-cache shift (`lag3 <- lag2 <- lag1 <- current`);
+/// * `inkling2_kv_finalize_f32` — `l2_clip` for K, `unweighted_rmsnorm` for V, and the append
+///   into the ring at the slot the host computed.
+///
+/// Adversarial shapes: `head_dim` below, equal to and above one wave; `d_rel` not a multiple of
+/// the wave; a zero head for both the clip and the RMSNorm; `has_dyn` both ways; a ring that is
+/// larger than the appended row so a wrong offset writes somewhere visible.
+#[test]
+fn adversarial_inkling2_device_prepare_kernels_match_the_host_arithmetic() {
+    let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
+    let stream = HipStream::new().expect("HipStream::new");
+
+    // ---- prep: Q, relative state, dynamic taps -------------------------------------------
+    for &(n_heads, head_dim, d_rel, n_embd, n_tap) in &[
+        (2usize, 8usize, 4usize, 24usize, 2usize),
+        (3, 32, 16, 32, 1),
+        (1, 128, 16, 40, 2),
+    ] {
+        let q_clip = 0.7f32;
+        let rel_clip = 0.5f32;
+        let tau = 1.15f32;
+        let q_scale: Vec<f32> = (0..n_heads * head_dim)
+            .map(|i| 0.5 + ((i * 7) % 11) as f32 * 0.05)
+            .collect();
+        let rel_scale: Vec<f32> = (0..n_heads * d_rel)
+            .map(|i| 0.6 + ((i * 5) % 9) as f32 * 0.04)
+            .collect();
+        let q: Vec<f32> = (0..n_heads * head_dim)
+            .map(|i| (((i * 13 + 3) % 29) as f32 - 14.0) * 0.21)
+            .collect();
+        let rel: Vec<f32> = (0..n_heads * d_rel)
+            .map(|i| (((i * 17 + 5) % 31) as f32 - 15.0) * 0.19)
+            .collect();
+        let streams: Vec<f32> = (0..3 * n_embd)
+            .map(|i| (((i * 11 + 1) % 23) as f32 - 11.0) * 0.07)
+            .collect();
+        let dyn_k: Vec<f32> = (0..n_tap * n_embd)
+            .map(|i| (((i * 19 + 7) % 37) as f32 - 18.0) * 0.013)
+            .collect();
+        let dyn_v: Vec<f32> = (0..n_tap * n_embd)
+            .map(|i| (((i * 23 + 2) % 41) as f32 - 20.0) * 0.011)
+            .collect();
+
+        let mut q_buf = DeviceBuf::alloc(q.len() * 4).unwrap();
+        let mut qs_buf = DeviceBuf::alloc(q_scale.len() * 4).unwrap();
+        let mut rel_buf = DeviceBuf::alloc(rel.len() * 4).unwrap();
+        let mut rs_buf = DeviceBuf::alloc(rel_scale.len() * 4).unwrap();
+        let mut dk_buf = DeviceBuf::alloc(dyn_k.len() * 4).unwrap();
+        let mut dv_buf = DeviceBuf::alloc(dyn_v.len() * 4).unwrap();
+        let mut x_buf = DeviceBuf::alloc(streams.len() * 4).unwrap();
+        let out_buf = DeviceBuf::alloc(2 * n_tap * 4).unwrap();
+        q_buf.copy_from_host(to_bytes(&q)).unwrap();
+        qs_buf.copy_from_host(to_bytes(&q_scale)).unwrap();
+        rel_buf.copy_from_host(to_bytes(&rel)).unwrap();
+        rs_buf.copy_from_host(to_bytes(&rel_scale)).unwrap();
+        dk_buf.copy_from_host(to_bytes(&dyn_k)).unwrap();
+        dv_buf.copy_from_host(to_bytes(&dyn_v)).unwrap();
+        x_buf.copy_from_host(to_bytes(&streams)).unwrap();
+
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.prep_f32,
+            [(2 * n_heads + 2 * n_tap) as u32, 1, 1],
+            [32, 1, 1],
+            vec![
+                ArgVal::Ptr(q_buf.as_ptr()),
+                ArgVal::Ptr(qs_buf.as_ptr()),
+                ArgVal::Ptr(rel_buf.as_ptr()),
+                ArgVal::Ptr(rs_buf.as_ptr()),
+                ArgVal::Ptr(dk_buf.as_ptr()),
+                ArgVal::Ptr(dv_buf.as_ptr()),
+                ArgVal::Ptr(x_buf.as_ptr()),
+                ArgVal::Ptr(out_buf.as_ptr()),
+                ArgVal::U32(n_heads as u32),
+                ArgVal::U32(d_rel as u32),
+                ArgVal::F32(q_clip),
+                ArgVal::F32(rel_clip),
+                ArgVal::F32(tau),
+                ArgVal::U32(n_embd as u32),
+                ArgVal::U32(n_tap as u32),
+                ArgVal::U32(head_dim as u32),
+            ],
+        );
+        stream.synchronize().unwrap();
+
+        let mut got_q = vec![0f32; q.len()];
+        let mut got_rel = vec![0f32; rel.len()];
+        let mut got_taps = vec![0f32; 2 * n_tap];
+        q_buf.copy_to_host(to_bytes_mut(&mut got_q)).unwrap();
+        rel_buf.copy_to_host(to_bytes_mut(&mut got_rel)).unwrap();
+        out_buf.copy_to_host(to_bytes_mut(&mut got_taps)).unwrap();
+
+        let clipped = |src: &[f32], scale: &[f32], n: usize, clip: f32| -> Vec<f32> {
+            let mut v: Vec<f32> = (0..n).map(|d| src[d] * scale[d]).collect();
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let factor = (clip / (norm + 1e-6_f32)).min(1.0) * tau;
+            for x in v.iter_mut() {
+                *x *= factor;
+            }
+            v
+        };
+        for h in 0..n_heads {
+            let want = clipped(
+                &q[h * head_dim..(h + 1) * head_dim],
+                &q_scale[h * head_dim..(h + 1) * head_dim],
+                head_dim,
+                q_clip,
+            );
+            for d in 0..head_dim {
+                let got = got_q[h * head_dim + d];
+                assert!(
+                    (want[d] - got).abs() <= 1e-5 * want[d].abs().max(1.0),
+                    "prep q (n_heads={n_heads}, head_dim={head_dim}) at [{h},{d}]: {} vs {got}",
+                    want[d]
+                );
+            }
+            let want = clipped(
+                &rel[h * d_rel..(h + 1) * d_rel],
+                &rel_scale[h * d_rel..(h + 1) * d_rel],
+                d_rel,
+                rel_clip,
+            );
+            for d in 0..d_rel {
+                let got = got_rel[h * d_rel + d];
+                assert!(
+                    (want[d] - got).abs() <= 1e-5 * want[d].abs().max(1.0),
+                    "prep rel (n_heads={n_heads}, d_rel={d_rel}) at [{h},{d}]: {} vs {got}",
+                    want[d]
+                );
+            }
+        }
+        for is_v in 0..2usize {
+            let w = if is_v == 1 { &dyn_v } else { &dyn_k };
+            let x = &streams[(1 + is_v) * n_embd..(2 + is_v) * n_embd];
+            for r in 0..n_tap {
+                let want: f32 = (0..n_embd).map(|i| w[r * n_embd + i] * x[i]).sum();
+                let got = got_taps[r + is_v * n_tap];
+                assert!(
+                    (want - got).abs() <= 1e-5 * want.abs().max(1.0),
+                    "prep dyn tap (is_v={is_v}, r={r}): {want} vs {got}"
+                );
+            }
+        }
+    }
+
+    // ---- conv4_kv: static and dynamic taps, both arms, cache shift ------------------------
+    for &(channels, head_dim, has_dyn) in
+        &[(8usize, 4usize, 0u32), (8, 4, 1), (5, 8, 1), (16, 32, 0)]
+    {
+        let x: Vec<f32> = (0..2 * channels)
+            .map(|i| (((i * 7 + 3) % 17) as f32 - 8.0) * 0.3)
+            .collect();
+        let sk: Vec<f32> = (0..channels * 4)
+            .map(|i| (((i * 5 + 1) % 13) as f32 - 6.0) * 0.05)
+            .collect();
+        let sv: Vec<f32> = (0..channels * 4)
+            .map(|i| (((i * 3 + 2) % 11) as f32 - 5.0) * 0.06)
+            .collect();
+        let n_tap = (channels.div_ceil(head_dim)) * 4;
+        let dk: Vec<f32> = (0..n_tap)
+            .map(|i| (((i * 9 + 4) % 19) as f32 - 9.0) * 0.03)
+            .collect();
+        let dv: Vec<f32> = (0..n_tap)
+            .map(|i| (((i * 11 + 6) % 23) as f32 - 11.0) * 0.02)
+            .collect();
+        let cache0: Vec<f32> = (0..3 * channels)
+            .map(|i| (((i * 13 + 5) % 29) as f32 - 14.0) * 0.1)
+            .collect();
+
+        let mut x_buf = DeviceBuf::alloc(2 * channels * 4).unwrap();
+        let mut sk_buf = DeviceBuf::alloc(sk.len() * 4).unwrap();
+        let mut sv_buf = DeviceBuf::alloc(sv.len() * 4).unwrap();
+        let mut dk_buf = DeviceBuf::alloc(dk.len() * 4).unwrap();
+        let mut dv_buf = DeviceBuf::alloc(dv.len() * 4).unwrap();
+        let mut ck_buf = DeviceBuf::alloc(3 * channels * 4).unwrap();
+        let mut cv_buf = DeviceBuf::alloc(3 * channels * 4).unwrap();
+        x_buf.copy_from_host(to_bytes(&x)).unwrap();
+        sk_buf.copy_from_host(to_bytes(&sk)).unwrap();
+        sv_buf.copy_from_host(to_bytes(&sv)).unwrap();
+        dk_buf.copy_from_host(to_bytes(&dk)).unwrap();
+        dv_buf.copy_from_host(to_bytes(&dv)).unwrap();
+        ck_buf.copy_from_host(to_bytes(&cache0)).unwrap();
+        cv_buf.copy_from_host(to_bytes(&cache0)).unwrap();
+
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.conv4_kv_f32,
+            [(channels as u32).div_ceil(256), 2, 1],
+            [256, 1, 1],
+            vec![
+                ArgVal::Ptr(x_buf.as_ptr()),
+                ArgVal::Ptr(sk_buf.as_ptr()),
+                ArgVal::Ptr(sv_buf.as_ptr()),
+                ArgVal::Ptr(dk_buf.as_ptr()),
+                ArgVal::Ptr(dv_buf.as_ptr()),
+                ArgVal::Ptr(ck_buf.as_ptr()),
+                ArgVal::Ptr(cv_buf.as_ptr()),
+                ArgVal::U32(channels as u32),
+                ArgVal::U32(head_dim as u32),
+                ArgVal::U32(has_dyn),
+            ],
+        );
+        stream.synchronize().unwrap();
+
+        let mut got_x = vec![0f32; 2 * channels];
+        let mut got_ck = vec![0f32; 3 * channels];
+        let mut got_cv = vec![0f32; 3 * channels];
+        x_buf.copy_to_host(to_bytes_mut(&mut got_x)).unwrap();
+        ck_buf.copy_to_host(to_bytes_mut(&mut got_ck)).unwrap();
+        cv_buf.copy_to_host(to_bytes_mut(&mut got_cv)).unwrap();
+
+        for arm in 0..2usize {
+            let w = if arm == 1 { &sv } else { &sk };
+            let d = if arm == 1 { &dv } else { &dk };
+            let scale = if has_dyn == 1 {
+                1.0 / 3.0
+            } else {
+                1.0f32 / 5.0f32.sqrt()
+            };
+            let cache = &cache0;
+            for c in 0..channels {
+                let current = x[arm * channels + c];
+                let lag1 = cache[c];
+                let lag2 = cache[channels + c];
+                let lag3 = cache[2 * channels + c];
+                let tap = |t: usize| {
+                    w[c * 4 + t]
+                        + if has_dyn == 1 {
+                            d[(c / head_dim) * 4 + t]
+                        } else {
+                            0.0
+                        }
+                };
+                let acc = tap(0) * lag3 + tap(1) * lag2 + tap(2) * lag1 + tap(3) * current;
+                let want = (acc + current) * scale;
+                let got = got_x[arm * channels + c];
+                assert!(
+                    (want - got).abs() <= 1e-5 * want.abs().max(1.0),
+                    "conv4_kv (channels={channels}, head_dim={head_dim}, has_dyn={has_dyn}, arm={arm}) at {c}: {want} vs {got}"
+                );
+            }
+        }
+        // Both caches shift identically and land the current value in slot 0.
+        for c in 0..channels {
+            assert_eq!(got_ck[c], x[c], "K cache slot 0 after {c}");
+            assert_eq!(got_ck[channels + c], cache0[c], "K cache lag1 after {c}");
+            assert_eq!(
+                got_ck[2 * channels + c],
+                cache0[channels + c],
+                "K cache lag2 after {c}"
+            );
+            assert_eq!(got_cv[c], x[channels + c], "V cache slot 0 after {c}");
+        }
+    }
+
+    // ---- kv_finalize: K clip, V RMSNorm, ring append --------------------------------------
+    for &(n_kv, head_dim, zero_head) in &[(2usize, 8usize, 0usize), (3, 32, 1), (1, 128, 0)] {
+        let clip = 0.6f32;
+        let eps = 1e-6f32;
+        let kv_dim = n_kv * head_dim;
+        let mut x: Vec<f32> = (0..2 * kv_dim)
+            .map(|i| (((i * 7 + 2) % 31) as f32 - 15.0) * 0.25)
+            .collect();
+        if zero_head > 0 {
+            for v in x.iter_mut().take(head_dim) {
+                *v = 0.0;
+            }
+            for v in x.iter_mut().skip(kv_dim).take(head_dim) {
+                *v = 0.0;
+            }
+        }
+        let capacity = 4usize;
+        let slot = 2usize;
+        let k_off = slot * kv_dim;
+        let v_off = capacity * kv_dim + slot * kv_dim;
+        let ring_len = 2 * capacity * kv_dim;
+        let ring0: Vec<f32> = vec![-7.0; ring_len];
+
+        let mut x_buf = DeviceBuf::alloc(2 * kv_dim * 4).unwrap();
+        let mut ring_buf = DeviceBuf::alloc(ring_len * 4).unwrap();
+        x_buf.copy_from_host(to_bytes(&x)).unwrap();
+        ring_buf.copy_from_host(to_bytes(&ring0)).unwrap();
+
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.kv_finalize_f32,
+            [n_kv as u32, 2, 1],
+            [32, 1, 1],
+            vec![
+                ArgVal::Ptr(x_buf.as_ptr()),
+                ArgVal::U32(n_kv as u32),
+                ArgVal::U32(head_dim as u32),
+                ArgVal::F32(clip),
+                ArgVal::F32(eps),
+                ArgVal::Ptr(ring_buf.as_ptr()),
+                ArgVal::U32(k_off as u32),
+                ArgVal::U32(v_off as u32),
+            ],
+        );
+        stream.synchronize().unwrap();
+
+        let mut got_x = vec![0f32; 2 * kv_dim];
+        let mut got_ring = vec![0f32; ring_len];
+        x_buf.copy_to_host(to_bytes_mut(&mut got_x)).unwrap();
+        ring_buf.copy_to_host(to_bytes_mut(&mut got_ring)).unwrap();
+
+        for h in 0..n_kv {
+            let k = &x[h * head_dim..(h + 1) * head_dim];
+            let norm = k.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let factor = (clip / (norm + 1e-6_f32)).min(1.0);
+            for d in 0..head_dim {
+                let want = k[d] * factor;
+                let got = got_x[h * head_dim + d];
+                assert!(
+                    (want - got).abs() <= 1e-5 * want.abs().max(1.0),
+                    "K clip (n_kv={n_kv}, head_dim={head_dim}) at [{h},{d}]: {want} vs {got}"
+                );
+                assert_eq!(
+                    got_ring[k_off + h * head_dim + d],
+                    got,
+                    "K append [{h},{d}]"
+                );
+            }
+            let v = &x[kv_dim + h * head_dim..kv_dim + (h + 1) * head_dim];
+            let inv = 1.0 / ((v.iter().map(|x| x * x).sum::<f32>() / head_dim as f32) + eps).sqrt();
+            for d in 0..head_dim {
+                let want = v[d] * inv;
+                let got = got_x[kv_dim + h * head_dim + d];
+                assert!(
+                    (want - got).abs() <= 1e-5 * want.abs().max(1.0),
+                    "V rmsnorm (n_kv={n_kv}, head_dim={head_dim}) at [{h},{d}]: {want} vs {got}"
+                );
+                assert_eq!(
+                    got_ring[v_off + h * head_dim + d],
+                    got,
+                    "V append [{h},{d}]"
+                );
+            }
+        }
+        // Nothing outside the two appended rows may move.
+        for (i, value) in got_ring.iter().enumerate() {
+            let in_k = i >= k_off && i < k_off + kv_dim;
+            let in_v = i >= v_off && i < v_off + kv_dim;
+            if !in_k && !in_v {
+                assert_eq!(
+                    *value, -7.0,
+                    "ring byte {i} outside the appended rows changed"
+                );
+            }
+        }
+    }
+}
