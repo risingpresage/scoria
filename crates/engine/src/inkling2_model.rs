@@ -906,6 +906,10 @@ struct Gpu {
     head_q_dev: DeviceBuf,
     /// The chunk MoE's epilogue output, `[CHUNK_MAX][n_embd]`.
     chunk_out: DeviceBuf,
+    /// A pinned staging buffer for the chunk-sized MoE uploads (`2 * CHUNK_MAX * n_embd`),
+    /// which do not fit the per-visit ring. Written once per visit, read by an async copy, and
+    /// not touched again until the visit's synchronisation.
+    chunk_stage: scoria_hip_rt::PinnedBuf,
     /// Block snapshots currently in `blocks_dev` (mirrored on the host, which needs only
     /// the count to decide when a visit opens a new one).
     n_blocks: usize,
@@ -1010,12 +1014,17 @@ fn upload_f32(ctx: &EngineContext, data: &[f32]) -> ProjTensor {
     }
 }
 
-/// One pinned staging slot. The largest uploads are a chunk's MoE inputs and residuals
-/// (`32 * 2304 * 4 = 294 KiB` each), so 512 KiB covers every caller.
-const STAGE_BYTES: usize = 1 << 19;
+/// One pinned staging slot. The widest per-visit upload is the three q/k/v streams,
+/// `3 * 2304 * 4 = 27.6 KiB`, so 64 KiB covers every caller.
+///
+/// The ring depth is a correctness bound, not a tuning knob: the host writes a slot and the
+/// async copy reads it later, so a slot must not be reused until its copy has run. There is no
+/// synchronisation inside a loop pass (~36 uploads), and 32 slots was shallow enough to
+/// corrupt the decode (max |dlogit| 4.0e-03 against the host); 128 is clear of it.
+const STAGE_BYTES: usize = 1 << 16;
 /// Ring depth: the host can only run a couple of visits ahead (each visit ends in a
 /// download and a synchronisation), so 128 slots is far more than the in-flight window.
-const STAGE_SLOTS: usize = 32;
+const STAGE_SLOTS: usize = 128;
 
 impl Gpu {
     /// Uploads `src` on `self.stream` through the pinned ring, without a device-wide sync.
@@ -1706,8 +1715,31 @@ impl Gpu {
             unsafe { std::slice::from_raw_parts(x_flat.as_ptr() as *const u8, x_flat.len() * 4) };
         let rb =
             unsafe { std::slice::from_raw_parts(r_flat.as_ptr() as *const u8, r_flat.len() * 4) };
-        self.stage_upload(x_dev, xb)?;
-        self.stage_upload(r_dev, rb)?;
+        // Chunk-sized (294 KiB each), so they bypass the per-visit ring and go through a
+        // pinned buffer of their own. A synchronous copy here would drain the stream; the
+        // buffer is not rewritten until this visit's synchronisation.
+        let need = 2 * m * n_embd * 4;
+        if need > self.chunk_stage.bytes() {
+            return None;
+        }
+        {
+            let stage = self.chunk_stage.as_mut_slice();
+            stage[..x_flat.len() * 4].copy_from_slice(xb);
+            let off = m * n_embd * 4;
+            stage[off..off + r_flat.len() * 4].copy_from_slice(rb);
+        }
+        let base = self.chunk_stage.as_ptr();
+        unsafe {
+            scoria_hip_rt::DeviceBuf::h2d_async(x_dev, base, x_flat.len() * 4, &self.stream)
+                .ok()?;
+            scoria_hip_rt::DeviceBuf::h2d_async(
+                r_dev,
+                base.add(m * n_embd * 4),
+                r_flat.len() * 4,
+                &self.stream,
+            )
+            .ok()?;
+        }
         let out_dev = self.chunk_out.as_ptr();
         for i in 0..m {
             let xp = unsafe { (x_dev as *mut u8).add(i * n_embd * 4) as *mut c_void };
@@ -1849,6 +1881,8 @@ impl Gpu {
             msg_dev: DeviceBuf::alloc(4 * max_in * 4).expect("VRAM message vectors"),
             head_q_dev: DeviceBuf::alloc(max_in * 4).expect("VRAM head query"),
             chunk_out: DeviceBuf::alloc(CHUNK_MAX * max_in * 4).expect("VRAM chunk output"),
+            chunk_stage: scoria_hip_rt::PinnedBuf::alloc(2 * CHUNK_MAX * max_in * 4)
+                .expect("pinned chunk upload buffer"),
             n_blocks: 0,
             stage: scoria_hip_rt::PinnedBuf::alloc(STAGE_BYTES * STAGE_SLOTS)
                 .expect("pinned upload ring"),

@@ -1180,3 +1180,13 @@ weights per instruction. It is the single change that lifts prefill, and it is a
 
 **Verified.** Prefill logits vs the per-token decode path at the same position: argmax 150591
 both, 26.1234 vs 26.1235. Decode parity unchanged (4.2e-05 at 48 visits), `check.sh` ALL PASSED.
+
+**Correction, found by the parity check and fixed.** Changing the pinned ring from 128 x 64 KiB
+to 32 x 512 KiB to fit the chunk uploads broke the decode: the ring is written by the host and
+read by an async copy, so its depth bounds how far the host may run ahead, and there is no
+synchronisation inside a loop pass (~36 uploads). At 32 slots the reuse raced the copies and
+`gpu-vs-host` went from **4.2e-05 to 3.98e-03** with the argmax still agreeing. The ring is back
+to 128 x 64 KiB (with a comment recording that the depth is a correctness bound), and the
+chunk-sized uploads use a pinned buffer of their own — synchronously they cost ~4 tok/s
+(58.6 -> 54.4), async they do not. Re-verified: `gpu-vs-host` 4.2e-05, 48 visits 4.196e-05,
+prefill 58.32 tok/s with the same argmax as the decode path.
