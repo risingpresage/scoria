@@ -758,3 +758,20 @@ in between — against `dequant_row`, bit-exact to 1e-6 relative. `check.sh` ALL
 2. `moe_tail_device` still takes its input as a host slice; it should read the device residual.
 3. Then the 48-visit + head sequence is launch-only: capture, replay 1000x, check <=16 MiB
    drift, re-verify parity and perplexity, and take the quiet 3x3 measure.
+
+## 2026-11-28 — the MoE epilogue is one kernel
+`inkling2_moe_reduce_postconv_f32` (25 VGPR, 0 spills) does the slot-ordered weighted reduce, the
+`ffn_post_conv` 4-tap convolution over the whole chunk with its tap cache carried in registers,
+and the residual add — three launches become one, and the result is written where the next visit
+reads its input. `adversarial_inkling2_moe_reduce_postconv` checks it against those three host
+steps for `m=1/top_k=3` (identity mapping), `m=5/top_k=4` (bucketed permutation) and
+`m=3/top_k=8` with `boundary=1`, comparing the post-conv cache image as well as the output.
+
+**Not wired yet, and the reason is the same one that has blocked every per-stage change since
+the chunk work:** without a device-resident `h`, using this kernel means an H2D of the residual
+and a D2H of the result, which cancels the two launches it saves. The kernels are now all in
+place — `embed_lookup_q5_k`, `inkling2_block_attn_f32`, `add_inplace_f32`, `rmsnorm_f32`, the
+position-parallel chain, the indirect MoE with a device input, and this epilogue — so the next
+change is one unit: keep `h`, the block snapshots and the residual in VRAM, drive `attn_inputs`
+and `attn_tail` from `inkling2_block_attn_f32`, and let the MoE read and write VRAM directly.
+That is what makes the 48-visit sequence capturable as a single graph.
