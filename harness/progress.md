@@ -1306,3 +1306,31 @@ Quiet 3x3: decode **40.92 / 40.69 / 40.74** (from 39.56 / 39.70 / 39.74), prefil
 for the multi-slot gate (three slots with different weights, a zero message, ranks 1/4/7).
 
 Decode is 3.53 GB / 24.6 ms = **143 GB/s** of 561 (25.5%). ~40 launches per visit remain.
+
+## 2026-11-28 — the launches were not the cost: a dependent kernel is 3.2 us, the GEMVs are latency-bound
+
+Before another fusion pass I measured the two quantities the last two turns were reasoning
+about, and one of them is wrong.
+
+**A tiny dependent kernel costs 3.23 us**, measured by launching `inkling2_sigmoid_f32` on 2304
+floats 2000 times back to back on one stream (each launch depends on the previous one through
+the same buffer). At ~28 launches per visit that is **~90 us of the 510 us visit (18 %)**, which
+matches what the last two fusion passes bought: 3 launches → +1.7 %, 4 launches → +2.1 %.
+
+**The projections are not bandwidth-bound either — they are DRAM-latency/ILP-bound.** The
+earlier bench that showed 283 GB/s for a 7.2 MiB Q8_0 GEMV at 100 repetitions was reading the
+*same* weights 100 times, i.e. from the 64 MiB Infinity Cache. One-shot from DRAM the same
+kernel gets ~78 GB/s (96 us), and the model's whole token runs at 3.53 GB / 24.6 ms =
+**143 GB/s of 561**. The gap is not launches (90 us) and not DRAM peak: it is that each lane
+issues a long chain of 1-byte weight loads with one accumulator, so the kernel cannot keep
+enough bytes in flight — ~200 KB across 96 CUs against the ~390 KB the 700 ns latency needs.
+
+So the remaining lever is the one milestone B has listed all along: the **vectorized
+multi-row GEMV** (Q8_0 first, 241 of 288 attention tensors). One lane per 32-element sub-block
+with `uint4` weight loads and `float4` x loads, several rows per workgroup, x staged in LDS.
+That is a kernel rewrite with a CPU oracle, not another launch fusion, and it is the only thing
+that moves the 143 GB/s number the objective is actually gated on.
+
+Landed this turn: the measurement, the per-stage profiler (`SCORIA_STAGE_PROF`, cached flag so
+it costs nothing when off), and removal of the temporary bench. Decode 40.69 / 40.76 / 40.78
+(unchanged), parity 4.58/3.91/3.91/4.05 e-05, `check.sh` ALL PASSED.

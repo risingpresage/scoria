@@ -1279,6 +1279,20 @@ impl Gpu {
         msg: Option<&[Vec<f32>]>,
         msg_on_card: bool,
     ) -> Option<()> {
+        static STAGE_PROF: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("SCORIA_STAGE_PROF").is_some());
+        let stage_prof = *STAGE_PROF && visit <= 2;
+        let mut t_stage = std::time::Instant::now();
+        macro_rules! mark {
+            ($($name:literal),* $(,)?) => {
+                if stage_prof {
+                    self.stream.synchronize().ok()?;
+                    eprintln!("[stage] visit {visit} {}: {:.1} us", $($name),*, t_stage.elapsed().as_secs_f64() * 1e6);
+                    t_stage = std::time::Instant::now();
+                }
+                let _ = &t_stage;
+            };
+        }
         let (attn_q, ffn_q, boundary, ffn_post_conv) = {
             let t = self.dev_attn.get(layer)?.as_ref()?;
             (
@@ -1323,6 +1337,7 @@ impl Gpu {
             }
         }
 
+        mark!("uploads+streams");
         // 2. Gates, norms, projections, prepare chain, bias, attention, `W_o`, post-conv.
         let ins = AttnInputs {
             block_residual: Vec::new(),
@@ -1338,6 +1353,7 @@ impl Gpu {
             return None;
         }
 
+        mark!("attn half (gates norms proj prep attn Wo postconv)");
         // 3. The attention residual, the block boundary and the MoE input.
         let resid = {
             let out_ptr = self.out_buf.as_ptr();
@@ -1389,6 +1405,7 @@ impl Gpu {
 
         // 3b. A layer whose experts are not NVFP4 cannot run the indirect kernels: hand the
         //     MoE input and the residual to the host rather than falling back for the token.
+        mark!("tail (add + ffn block attn)");
         // 4. The MoE: gate (slot 3) and input norm into `gate_out`, then the experts and the
         //    fused reduce + `ffn_post_conv` + residual epilogue that writes `h_dev`.
         let ffn_norm = self.dev_attn.get(layer)?.as_ref()?.ffn_norm.as_ptr();
@@ -1468,7 +1485,9 @@ impl Gpu {
             out: self.h_dev.as_ptr(),
             boundary: false,
         };
+        mark!("moe gate+norm+experts+epilogue");
         self.run_moe_indirect_at(layer, &[], Some(x_dev), 1, n_embd, Some(epilogue))?;
+        mark!("nvfp4 fused moe");
         Some(())
     }
 
