@@ -3534,204 +3534,44 @@ fn adversarial_moe_indirect_nvfp4_matches_cpu() {
     );
 }
 
-/// The device attention half against the CPU references in `inkling2_attn`, which are the
-/// documented transcription of the reference implementation. Four kernels, one test: the
-/// Q preparation (`scaled_l2_clip` + log-scale), the dynamic 4-tap convolution, the
-/// relative-position bias, and ring decode attention including the sink and the window.
+/// The relative-position bias kernel against `inkling2_attn::relative_bias`: full history,
+/// a ring, and distances past the relative extent (where the bias is zero). The position is
+/// read from device memory, which is what lets a captured graph replay the same launch.
 #[test]
-fn adversarial_inkling2_device_attention_half() {
-    use scoria_engine::inkling2_attn::{
-        decode_head_in_cache, l2_clip, relative_bias, scaled_l2_clip, short_conv1d_4tap_dynamic,
-    };
+fn adversarial_inkling2_rel_bias_matches_the_host_reference() {
+    use scoria_engine::inkling2_attn::relative_bias;
     let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
     let stream = HipStream::new().expect("HipStream::new");
-    let eps = 1e-6f32;
-
-    // 1. Q preparation: scale, L2 clip, log-scale multiply.
-    for &(n_heads, head_dim) in &[(4usize, 128usize), (24, 128)] {
-        let q0: Vec<f32> = (0..n_heads * head_dim)
-            .map(|i| (((i * 17 + 3) % 101) as f32 - 50.0) * 0.02)
-            .collect();
-        let scale: Vec<f32> = (0..n_heads * head_dim)
-            .map(|i| 0.5 + ((i * 7) % 13) as f32 * 0.1)
-            .collect();
-        let (clip, tau) = (22.0f32, 1.375f32);
-        let mut want = q0.clone();
-        for h in 0..n_heads {
-            scaled_l2_clip(
-                &mut want[h * head_dim..(h + 1) * head_dim],
-                &scale[h * head_dim..(h + 1) * head_dim],
-                clip,
-            );
-        }
-        for v in want.iter_mut() {
-            *v *= tau;
-        }
-        let mut d_q = DeviceBuf::alloc(q0.len() * 4).unwrap();
-        let mut d_s = DeviceBuf::alloc(scale.len() * 4).unwrap();
-        d_q.copy_from_host(to_bytes(&q0)).unwrap();
-        d_s.copy_from_host(to_bytes(&scale)).unwrap();
-        launch(
-            &ctx,
-            &stream,
-            ctx.infer.inkling2_q_prep_f32,
-            [n_heads as u32, 1, 1],
-            [32, 1, 1],
-            vec![
-                ArgVal::Ptr(d_q.as_ptr()),
-                ArgVal::Ptr(d_s.as_ptr()),
-                ArgVal::U32(n_heads as u32),
-                ArgVal::U32(head_dim as u32),
-                ArgVal::F32(clip),
-                ArgVal::F32(tau),
-            ],
-        );
-        stream.synchronize().unwrap();
-        let mut got = vec![0f32; q0.len()];
-        d_q.copy_to_host(to_bytes_mut(&mut got)).unwrap();
-        for (i, (a, b)) in want.iter().zip(&got).enumerate() {
-            assert!((a - b).abs() <= 1e-5, "q_prep at {i}: {a} vs {b}");
-        }
-    }
-
-    // 2. Dynamic 4-tap convolution, including the cache update and the 1/3 scale.
-    for &(channels, head_dim) in &[(1024usize, 128usize), (512, 128)] {
-        let x0: Vec<f32> = (0..channels)
-            .map(|i| (((i * 13 + 5) % 37) as f32 - 18.0) * 0.03)
-            .collect();
-        let sw: Vec<f32> = (0..channels * 4)
-            .map(|i| (((i * 7 + 1) % 19) as f32 - 9.0) * 0.01)
-            .collect();
-        let kv_heads = channels / head_dim;
-        let dyn_w: Vec<f32> = (0..kv_heads * 4)
-            .map(|i| (((i * 11 + 2) % 23) as f32 - 11.0) * 0.02)
-            .collect();
-        let cache0: Vec<f32> = (0..3 * channels)
-            .map(|i| (((i * 5 + 3) % 17) as f32 - 8.0) * 0.04)
-            .collect();
-        let mut want = x0.clone();
-        let mut want_cache = cache0.clone();
-        short_conv1d_4tap_dynamic(&mut want, &sw, &dyn_w, &mut want_cache, channels, head_dim);
-
-        let mut d_x = DeviceBuf::alloc(channels * 4).unwrap();
-        let mut d_sw = DeviceBuf::alloc(sw.len() * 4).unwrap();
-        let mut d_dyn = DeviceBuf::alloc(dyn_w.len() * 4).unwrap();
-        let mut d_cache = DeviceBuf::alloc(cache0.len() * 4).unwrap();
-        d_x.copy_from_host(to_bytes(&x0)).unwrap();
-        d_sw.copy_from_host(to_bytes(&sw)).unwrap();
-        d_dyn.copy_from_host(to_bytes(&dyn_w)).unwrap();
-        d_cache.copy_from_host(to_bytes(&cache0)).unwrap();
-        launch(
-            &ctx,
-            &stream,
-            ctx.infer.inkling2_conv4_dyn_f32,
-            [(channels as u32).div_ceil(256), 1, 1],
-            [256, 1, 1],
-            vec![
-                ArgVal::Ptr(d_x.as_ptr()),
-                ArgVal::Ptr(d_sw.as_ptr()),
-                ArgVal::Ptr(d_dyn.as_ptr()),
-                ArgVal::Ptr(d_cache.as_ptr()),
-                ArgVal::U32(channels as u32),
-                ArgVal::U32(head_dim as u32),
-            ],
-        );
-        stream.synchronize().unwrap();
-        let mut got = vec![0f32; channels];
-        let mut got_cache = vec![0f32; cache0.len()];
-        d_x.copy_to_host(to_bytes_mut(&mut got)).unwrap();
-        d_cache.copy_to_host(to_bytes_mut(&mut got_cache)).unwrap();
-        for (i, (a, b)) in want.iter().zip(&got).enumerate() {
-            assert!((a - b).abs() <= 1e-5, "conv4_dyn x at {i}: {a} vs {b}");
-        }
-        for (i, (a, b)) in want_cache.iter().zip(&got_cache).enumerate() {
-            assert_eq!(a, b, "conv4_dyn cache at {i}");
-        }
-    }
-
-    // 3 + 4. Relative bias and ring decode attention, against the host pair.
-    for &(n_heads, n_kv_heads, head_dim, pos, visible, capacity) in &[
-        (4usize, 2usize, 128usize, 10usize, 11usize, 0usize),
-        (4, 2, 128, 40, 16, 16),
-        (24, 8, 128, 7, 8, 0),
+    for &(n_heads, pos, visible, capacity) in &[
+        (4usize, 10usize, 11usize, 0usize),
+        (4, 40, 16, 16),
+        (24, 7, 8, 0),
+        (4, 1100, 1101, 0),
     ] {
         let d_rel = 16usize;
         let rel_extent = 1024usize;
         let first = pos + 1 - visible;
-        let kv_dim = n_kv_heads * head_dim;
-        let slots_total = if capacity == 0 { pos + 1 } else { capacity };
-
-        // KV ring contents keyed by absolute position.
-        let mut k_cache = vec![0f32; slots_total * kv_dim];
-        let mut v_cache = vec![0f32; slots_total * kv_dim];
-        for t in 0..=pos {
-            let slot = if capacity == 0 { t } else { t % capacity };
-            for i in 0..kv_dim {
-                k_cache[slot * kv_dim + i] = (((t * 31 + i * 7 + 3) % 53) as f32 - 26.0) * 0.02;
-                v_cache[slot * kv_dim + i] = (((t * 17 + i * 11 + 5) % 41) as f32 - 20.0) * 0.03;
-            }
-        }
         let rel: Vec<f32> = (0..n_heads * d_rel)
             .map(|i| (((i * 29 + 7) % 43) as f32 - 21.0) * 0.02)
             .collect();
         let proj: Vec<f32> = (0..rel_extent * d_rel)
             .map(|i| (((i * 13 + 9) % 31) as f32 - 15.0) * 0.01)
             .collect();
-        let sink: Vec<f32> = (0..n_heads).map(|i| (i as f32 - 2.0) * 0.3).collect();
-        let q: Vec<f32> = (0..n_heads * head_dim)
-            .map(|i| (((i * 19 + 3) % 37) as f32 - 18.0) * 0.02)
-            .collect();
 
-        // Host reference: bias via `relative_bias`, attention via `decode_head_in_cache`.
         let pos_k: Vec<usize> = (first..=pos).collect();
-        let mut want_bias = vec![0f32; n_heads * visible];
+        let mut want = vec![0f32; n_heads * visible];
         relative_bias(
-            &rel,
-            n_heads,
-            d_rel,
-            &proj,
-            rel_extent,
-            pos,
-            &pos_k,
-            &mut want_bias,
+            &rel, n_heads, d_rel, &proj, rel_extent, pos, &pos_k, &mut want,
         );
-        let slots: Vec<usize> = pos_k
-            .iter()
-            .map(|&t| if capacity == 0 { t } else { t % capacity })
-            .collect();
-        let mut want = vec![0f32; n_heads * head_dim];
-        for h in 0..n_heads {
-            let kvh = h / (n_heads / n_kv_heads);
-            let out = decode_head_in_cache(
-                &q[h * head_dim..(h + 1) * head_dim],
-                &k_cache,
-                &v_cache,
-                &slots,
-                n_kv_heads,
-                kvh,
-                &want_bias[h * visible..(h + 1) * visible],
-                sink[h],
-            );
-            want[h * head_dim..(h + 1) * head_dim].copy_from_slice(&out);
-        }
 
         let mut d_rel_v = DeviceBuf::alloc(rel.len() * 4).unwrap();
         let mut d_proj = DeviceBuf::alloc(proj.len() * 4).unwrap();
         let d_bias = DeviceBuf::alloc(n_heads * visible * 4).unwrap();
-        let mut d_k = DeviceBuf::alloc(k_cache.len() * 4).unwrap();
-        let mut d_v = DeviceBuf::alloc(v_cache.len() * 4).unwrap();
-        let mut d_q = DeviceBuf::alloc(q.len() * 4).unwrap();
-        let mut d_sink = DeviceBuf::alloc(sink.len() * 4).unwrap();
-        let d_out = DeviceBuf::alloc(want.len() * 4).unwrap();
         // The position is read from device memory now.
         let mut d_pos = DeviceBuf::alloc(4).unwrap();
-        d_pos.copy_from_host(to_bytes(&[pos as u32])).unwrap();
         d_rel_v.copy_from_host(to_bytes(&rel)).unwrap();
         d_proj.copy_from_host(to_bytes(&proj)).unwrap();
-        d_k.copy_from_host(to_bytes(&k_cache)).unwrap();
-        d_v.copy_from_host(to_bytes(&v_cache)).unwrap();
-        d_q.copy_from_host(to_bytes(&q)).unwrap();
-        d_sink.copy_from_host(to_bytes(&sink)).unwrap();
+        d_pos.copy_from_host(to_bytes(&[pos as u32])).unwrap();
         launch(
             &ctx,
             &stream,
@@ -3751,53 +3591,21 @@ fn adversarial_inkling2_device_attention_half() {
                 ArgVal::U32(visible as u32),
             ],
         );
-        launch(
-            &ctx,
-            &stream,
-            ctx.infer.inkling2_attn_decode_ring_f32,
-            [n_heads as u32, 1, 1],
-            [32, 1, 1],
-            vec![
-                ArgVal::Ptr(d_q.as_ptr()),
-                ArgVal::Ptr(d_k.as_ptr()),
-                ArgVal::Ptr(d_v.as_ptr()),
-                ArgVal::Ptr(d_bias.as_ptr()),
-                ArgVal::Ptr(d_sink.as_ptr()),
-                ArgVal::Ptr(d_out.as_ptr()),
-                ArgVal::Ptr(d_pos.as_ptr()),
-                ArgVal::U32(n_heads as u32),
-                ArgVal::U32(n_kv_heads as u32),
-                ArgVal::U32(head_dim as u32),
-                ArgVal::U32(0),
-                ArgVal::U32(capacity as u32),
-                ArgVal::U32(visible as u32),
-            ],
-        );
         stream.synchronize().unwrap();
-        let mut got_bias = vec![0f32; n_heads * visible];
-        d_bias.copy_to_host(to_bytes_mut(&mut got_bias)).unwrap();
-        for (i, (a, b)) in want_bias.iter().zip(&got_bias).enumerate() {
-            assert!((a - b).abs() <= 1e-5, "rel_bias at {i}: {a} vs {b}");
-        }
-        let mut got = vec![0f32; want.len()];
-        d_out.copy_to_host(to_bytes_mut(&mut got)).unwrap();
+        let mut got = vec![0f32; n_heads * visible];
+        d_bias.copy_to_host(to_bytes_mut(&mut got)).unwrap();
         for (i, (a, b)) in want.iter().zip(&got).enumerate() {
             assert!(
-                (a - b).abs() <= 1e-5 * a.abs().max(1.0),
-                "decode_ring at {i} (pos={pos}, cap={capacity}, visible={visible}): want {a} got {b}; want[0..3]={:?} got[0..3]={:?}",
-                &want[0..3.min(want.len())],
-                &got[0..3.min(got.len())]
+                (a - b).abs() <= 1e-5,
+                "rel_bias at {i} (pos={pos}, cap={capacity}, visible={visible}): {a} vs {b}"
             );
         }
-        let _ = l2_clip;
-        let _ = eps;
     }
 }
 
-/// The position-parallel (`grid.y = position`) attention chain against the per-position
-/// kernels it replaces. Those are already oracle-checked against the host references, so this
-/// is an equivalence check: a chunk of `m` positions must produce exactly what `m` sequential
-/// single-position launches produce, including the convolution cache carried across them.
+/// The position-parallel (`grid.y = position`) attention chain against the host references:
+/// a chunk of `m` positions must produce what `m` sequential CPU steps produce, including the
+/// convolution cache carried across them.
 #[test]
 fn adversarial_inkling2_chunk_attention_kernels() {
     use scoria_engine::inkling2_attn::{
@@ -4384,9 +4192,9 @@ fn adversarial_inkling2_moe_reduce_postconv() {
     }
 }
 
-/// Split-T decode attention + its merge against the single-pass kernel (the oracle). The split
-/// form must reproduce the same online softmax however the visible range is divided, including
-/// when it wraps a ring.
+/// Split-T decode attention + its merge against `inkling2_attn::decode_head_in_cache`, the CPU
+/// reference. The split form must reproduce the same online softmax however the visible range
+/// is divided, including when it wraps a ring.
 #[test]
 fn adversarial_inkling2_attn_split_merge() {
     let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
@@ -4425,7 +4233,6 @@ fn adversarial_inkling2_attn_split_merge() {
         let mut d_sink = DeviceBuf::alloc(sink.len() * 4).unwrap();
         let mut d_bias = DeviceBuf::alloc(bias.len() * 4).unwrap();
         let mut d_pos = DeviceBuf::alloc(4).unwrap();
-        let want_buf = DeviceBuf::alloc(q.len() * 4).unwrap();
         let got_buf = DeviceBuf::alloc(q.len() * 4).unwrap();
         let d_ml = DeviceBuf::alloc(splits * n_heads * 2 * 4).unwrap();
         let d_acc = DeviceBuf::alloc(splits * n_heads * head_dim * 4).unwrap();
@@ -4436,29 +4243,34 @@ fn adversarial_inkling2_attn_split_merge() {
         d_bias.copy_from_host(to_bytes(&bias)).unwrap();
         d_pos.copy_from_host(to_bytes(&[pos as u32])).unwrap();
 
-        // Oracle: the single-pass kernel.
-        launch(
-            &ctx,
-            &stream,
-            ctx.infer.inkling2_attn_decode_ring_f32,
-            [n_heads as u32, 1, 1],
-            [32, 1, 1],
-            vec![
-                ArgVal::Ptr(d_q.as_ptr()),
-                ArgVal::Ptr(d_k.as_ptr()),
-                ArgVal::Ptr(d_v.as_ptr()),
-                ArgVal::Ptr(d_bias.as_ptr()),
-                ArgVal::Ptr(d_sink.as_ptr()),
-                ArgVal::Ptr(want_buf.as_ptr()),
-                ArgVal::Ptr(d_pos.as_ptr()),
-                ArgVal::U32(n_heads as u32),
-                ArgVal::U32(kv_heads as u32),
-                ArgVal::U32(head_dim as u32),
-                ArgVal::U32(window),
-                ArgVal::U32(capacity as u32),
-                ArgVal::U32(nk_stride as u32),
-            ],
-        );
+        // Oracle: the CPU reference the kernel is a transcription of.
+        let span = if window != 0 {
+            window as usize
+        } else if capacity != 0 {
+            capacity
+        } else {
+            usize::MAX
+        };
+        let first = (pos + 1).saturating_sub(span);
+        let n_k = (pos + 1 - first).min(nk_stride);
+        let slots: Vec<usize> = (first..first + n_k)
+            .map(|t| if capacity != 0 { t % capacity } else { t })
+            .collect();
+        let mut want = vec![0f32; q.len()];
+        for h in 0..n_heads {
+            let kvh = h / (n_heads / kv_heads);
+            let out = scoria_engine::inkling2_attn::decode_head_in_cache(
+                &q[h * head_dim..(h + 1) * head_dim],
+                &k_cache,
+                &v_cache,
+                &slots,
+                kv_heads,
+                kvh,
+                &bias[h * nk_stride..h * nk_stride + n_k],
+                sink[h],
+            );
+            want[h * head_dim..(h + 1) * head_dim].copy_from_slice(&out);
+        }
         // Split + merge.
         launch(
             &ctx,
@@ -4507,9 +4319,7 @@ fn adversarial_inkling2_attn_split_merge() {
             ],
         );
         stream.synchronize().unwrap();
-        let mut want = vec![0f32; q.len()];
         let mut got = vec![0f32; q.len()];
-        want_buf.copy_to_host(to_bytes_mut(&mut want)).unwrap();
         got_buf.copy_to_host(to_bytes_mut(&mut got)).unwrap();
         for (i, (a, b)) in want.iter().zip(&got).enumerate() {
             let a = a * 0.5;
@@ -4923,7 +4733,11 @@ fn adversarial_inkling2_device_prepare_kernels_match_the_host_arithmetic() {
     }
 
     // ---- kv_finalize: K clip, V RMSNorm, ring append --------------------------------------
-    for &(n_kv, head_dim, zero_head) in &[(2usize, 8usize, 0usize), (3, 32, 1), (1, 128, 0)] {
+    for &(n_kv, head_dim, zero_head, pos_val, sliding_val) in &[
+        (2usize, 8usize, 0usize, 2u32, 0u32),
+        (3, 32, 1, 2, 0),
+        (1, 128, 0, 6, 1), // wrap-around: pos=6, capacity=4 -> slot 2
+    ] {
         let clip = 0.6f32;
         let eps = 1e-6f32;
         let kv_dim = n_kv * head_dim;
@@ -4939,7 +4753,11 @@ fn adversarial_inkling2_device_prepare_kernels_match_the_host_arithmetic() {
             }
         }
         let capacity = 4usize;
-        let slot = 2usize;
+        let slot = if sliding_val != 0 {
+            (pos_val as usize) % capacity
+        } else {
+            pos_val as usize
+        };
         let k_off = slot * kv_dim;
         let v_off = capacity * kv_dim + slot * kv_dim;
         let ring_len = 2 * capacity * kv_dim;
@@ -4947,8 +4765,10 @@ fn adversarial_inkling2_device_prepare_kernels_match_the_host_arithmetic() {
 
         let mut x_buf = DeviceBuf::alloc(2 * kv_dim * 4).unwrap();
         let mut ring_buf = DeviceBuf::alloc(ring_len * 4).unwrap();
+        let mut pos_buf = DeviceBuf::alloc(4).unwrap();
         x_buf.copy_from_host(to_bytes(&x)).unwrap();
         ring_buf.copy_from_host(to_bytes(&ring0)).unwrap();
+        pos_buf.copy_from_host(&pos_val.to_le_bytes()).unwrap();
 
         launch(
             &ctx,
@@ -4963,8 +4783,9 @@ fn adversarial_inkling2_device_prepare_kernels_match_the_host_arithmetic() {
                 ArgVal::F32(clip),
                 ArgVal::F32(eps),
                 ArgVal::Ptr(ring_buf.as_ptr()),
-                ArgVal::U32(k_off as u32),
-                ArgVal::U32(v_off as u32),
+                ArgVal::Ptr(pos_buf.as_ptr()),
+                ArgVal::U32(capacity as u32),
+                ArgVal::U32(sliding_val),
             ],
         );
         stream.synchronize().unwrap();
@@ -5723,5 +5544,363 @@ fn adversarial_gemv_q8_0_matches_the_host_quantised_dot() {
             s * 1e6,
             bytes as f64 / s / 1e9
         );
+    }
+}
+
+#[test]
+fn adversarial_moe_nvfp4_decode_matches_cpu() {
+    let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
+    let stream = HipStream::new().expect("HipStream::new");
+    let n_experts = 4usize;
+    let top_k = 3usize;
+    let gate_cap = 4.0f32;
+    let up_cap = 25.0f32;
+
+    for &(ff, k) in &[
+        (1usize, 64usize),
+        (15, 64),
+        (16, 128),
+        (17, 128),
+        (31, 64),
+        (33, 64),
+        (64, 2304),
+    ] {
+        let mut gu = synth_nvfp4(n_experts, 2 * ff, k);
+        // Zero/NaN-encoded scale test on expert 2, row 0, sub-block 1.
+        let gu_row_bytes = (k / 64) * 36;
+        gu[2 * (2 * ff) * gu_row_bytes + 1] = 0x7F;
+        gu[2 * (2 * ff) * gu_row_bytes + 2] = 0x00;
+
+        let n_out = if k == 2304 { 33 } else { k };
+        let dn = synth_nvfp4(n_experts, n_out, (ff + 63) & !63);
+        let dn_k = (ff + 63) & !63;
+
+        let gu_outer: Vec<f32> = (0..n_experts).map(|e| 0.4 + 0.3 * e as f32).collect();
+        let dn_outer: Vec<f32> = (0..n_experts).map(|e| 1.2 - 0.15 * e as f32).collect();
+        let ids: Vec<u32> = vec![2, 0, 3];
+        let x: Vec<f32> = (0..k)
+            .map(|i| (((i * 23 + 5) % 47) as f32 - 23.0) * 0.03)
+            .collect();
+
+        // CPU reference for gate_up decode.
+        let mut cpu_act = vec![0f32; top_k * ff];
+        let mut deq_row = vec![0f32; k];
+        for (slot, &exp) in ids.iter().enumerate() {
+            let e_off = exp as usize * (2 * ff) * gu_row_bytes;
+            let sc = gu_outer[exp as usize];
+            for r in 0..ff {
+                let g_start = e_off + r * gu_row_bytes;
+                dequant_row(
+                    GgmlType::NVFP4,
+                    &gu[g_start..g_start + gu_row_bytes],
+                    &mut deq_row,
+                )
+                .unwrap();
+                let g_dot: f32 = deq_row.iter().zip(&x).map(|(a, b)| a * b).sum::<f32>() * sc;
+                let u_start = e_off + (ff + r) * gu_row_bytes;
+                dequant_row(
+                    GgmlType::NVFP4,
+                    &gu[u_start..u_start + gu_row_bytes],
+                    &mut deq_row,
+                )
+                .unwrap();
+                let u_dot: f32 = deq_row.iter().zip(&x).map(|(a, b)| a * b).sum::<f32>() * sc;
+                let gc = (g_dot / gate_cap).tanh() * gate_cap;
+                let uc = (u_dot / up_cap).tanh() * up_cap;
+                cpu_act[slot * ff + r] = gc * (1.0 / (1.0 + (-g_dot).exp())) * uc;
+            }
+        }
+
+        let mut d_gu = DeviceBuf::alloc(gu.len()).unwrap();
+        let mut d_x = DeviceBuf::alloc(k * 4).unwrap();
+        let mut d_ids = DeviceBuf::alloc(top_k * 4).unwrap();
+        let mut d_gu_outer = DeviceBuf::alloc(n_experts * 4).unwrap();
+        let d_act = DeviceBuf::alloc(top_k * ff * 4).unwrap();
+        d_gu.copy_from_host(&gu).unwrap();
+        d_x.copy_from_host(to_bytes(&x)).unwrap();
+        d_ids.copy_from_host(to_bytes(&ids)).unwrap();
+        d_gu_outer.copy_from_host(to_bytes(&gu_outer)).unwrap();
+
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.moe_gate_up_nvfp4_decode,
+            [(ff as u32).div_ceil(16), 1, top_k as u32],
+            [128, 1, 1],
+            vec![
+                ArgVal::Ptr(d_gu.as_ptr()),
+                ArgVal::Ptr(d_x.as_ptr()),
+                ArgVal::Ptr(d_ids.as_ptr()),
+                ArgVal::Ptr(d_gu_outer.as_ptr()),
+                ArgVal::Ptr(d_act.as_ptr()),
+                ArgVal::U32(ff as u32),
+                ArgVal::U32(k as u32),
+                ArgVal::F32(gate_cap),
+                ArgVal::F32(up_cap),
+                ArgVal::U32(top_k as u32),
+            ],
+        );
+        stream.synchronize().unwrap();
+        let mut gpu_act = vec![0f32; top_k * ff];
+        d_act.copy_to_host(to_bytes_mut(&mut gpu_act)).unwrap();
+        for i in 0..cpu_act.len() {
+            assert!(
+                (cpu_act[i] - gpu_act[i]).abs() <= 1e-4 * cpu_act[i].abs().max(1.0),
+                "moe_gate_up_nvfp4_decode mismatch (ff={ff}, k={k}) at {i}: {} vs {}",
+                cpu_act[i],
+                gpu_act[i]
+            );
+        }
+
+        // Now test moe_down_nvfp4_decode over `dn_k >= 64` (padded from `ff` or `dn_k == ff`).
+        if dn_k == ff {
+            let dn_row_bytes = (dn_k / 64) * 36;
+            let mut cpu_dn = vec![0f32; top_k * n_out];
+            let mut deq_dn = vec![0f32; dn_k];
+            for (slot, &exp) in ids.iter().enumerate() {
+                let e_off = exp as usize * n_out * dn_row_bytes;
+                let sc = dn_outer[exp as usize];
+                for r in 0..n_out {
+                    let start = e_off + r * dn_row_bytes;
+                    dequant_row(
+                        GgmlType::NVFP4,
+                        &dn[start..start + dn_row_bytes],
+                        &mut deq_dn,
+                    )
+                    .unwrap();
+                    let dot: f32 = deq_dn
+                        .iter()
+                        .zip(&cpu_act[slot * ff..(slot + 1) * ff])
+                        .map(|(a, b)| a * b)
+                        .sum();
+                    cpu_dn[slot * n_out + r] = dot * sc;
+                }
+            }
+            let mut d_dn = DeviceBuf::alloc(dn.len()).unwrap();
+            let mut d_dn_outer = DeviceBuf::alloc(n_experts * 4).unwrap();
+            let d_down = DeviceBuf::alloc(top_k * n_out * 4).unwrap();
+            d_dn.copy_from_host(&dn).unwrap();
+            d_dn_outer.copy_from_host(to_bytes(&dn_outer)).unwrap();
+            launch(
+                &ctx,
+                &stream,
+                ctx.infer.moe_down_nvfp4_decode,
+                [(n_out as u32).div_ceil(32), 1, top_k as u32],
+                [128, 1, 1],
+                vec![
+                    ArgVal::Ptr(d_dn.as_ptr()),
+                    ArgVal::Ptr(d_act.as_ptr()),
+                    ArgVal::Ptr(d_ids.as_ptr()),
+                    ArgVal::Ptr(d_dn_outer.as_ptr()),
+                    ArgVal::Ptr(d_down.as_ptr()),
+                    ArgVal::U32(n_out as u32),
+                    ArgVal::U32(dn_k as u32),
+                    ArgVal::U32(top_k as u32),
+                ],
+            );
+            stream.synchronize().unwrap();
+            let mut gpu_dn = vec![0f32; top_k * n_out];
+            d_down.copy_to_host(to_bytes_mut(&mut gpu_dn)).unwrap();
+            for i in 0..cpu_dn.len() {
+                assert!(
+                    (cpu_dn[i] - gpu_dn[i]).abs() <= 1e-4 * cpu_dn[i].abs().max(1.0),
+                    "moe_down_nvfp4_decode mismatch (n_out={n_out}, k={dn_k}) at {i}: {} vs {}",
+                    cpu_dn[i],
+                    gpu_dn[i]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn adversarial_gemv_q5_k_matches_cpu() {
+    let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
+    let stream = HipStream::new().expect("HipStream::new");
+
+    for &(n, k, use_bias) in &[
+        (1usize, 256usize, false),
+        (2, 256, true),
+        (31, 512, false),
+        (32, 512, true),
+        (33, 2304, true),
+        (65, 2304, false),
+    ] {
+        let nb = k / 256;
+        let row_bytes = nb * 176;
+        let mut raw = vec![0u8; n * row_bytes];
+        for r in 0..n {
+            for b in 0..nb {
+                let off = (r * nb + b) * 176;
+                if r == 0 && b == 0 && n > 1 {
+                    continue; // all-zero super-block
+                }
+                let d = if r % 2 == 0 { 0.031_f32 } else { -0.019 };
+                let dmin = if b % 2 == 0 { 0.023_f32 } else { -0.011 };
+                raw[off..off + 2].copy_from_slice(&f32_to_f16_bits(d).to_le_bytes());
+                raw[off + 2..off + 4].copy_from_slice(&f32_to_f16_bits(dmin).to_le_bytes());
+                for s in 0..12 {
+                    raw[off + 4 + s] = ((r * 37 + b * 17 + s * 11) & 0xFF) as u8;
+                }
+                for s in 0..32 {
+                    raw[off + 16 + s] = if r == n - 1 {
+                        0xFF
+                    } else if r % 3 == 1 {
+                        0x00
+                    } else {
+                        ((r * 53 + b * 29 + s * 7) & 0xFF) as u8
+                    };
+                }
+                for s in 0..128 {
+                    raw[off + 48 + s] = ((r * 71 + b * 41 + s * 13) & 0xFF) as u8;
+                }
+            }
+        }
+        let mut deq_w = vec![0.0f32; n * k];
+        for r in 0..n {
+            dequant_row(
+                GgmlType::Q5K,
+                &raw[r * row_bytes..(r + 1) * row_bytes],
+                &mut deq_w[r * k..(r + 1) * k],
+            )
+            .unwrap();
+        }
+        let x: Vec<f32> = (0..k)
+            .map(|i| (((i * 29 + 11) % 37) as f32 - 18.0) * 0.02)
+            .collect();
+        let bias: Vec<f32> = (0..n).map(|i| (i as f32 - 3.0) * 0.05).collect();
+        let mut d_w = DeviceBuf::alloc(raw.len()).unwrap();
+        let mut d_x = DeviceBuf::alloc(k * 4).unwrap();
+        let mut d_b = DeviceBuf::alloc(n * 4).unwrap();
+        let d_y = DeviceBuf::alloc(n * 4).unwrap();
+        d_w.copy_from_host(&raw).unwrap();
+        d_x.copy_from_host(to_bytes(&x)).unwrap();
+        if use_bias {
+            d_b.copy_from_host(to_bytes(&bias)).unwrap();
+        }
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.gemv_q5_k_f32,
+            [(n as u32).div_ceil(32), 1, 1],
+            [128, 1, 1],
+            vec![
+                ArgVal::Ptr(d_w.as_ptr()),
+                ArgVal::Ptr(d_x.as_ptr()),
+                ArgVal::Ptr(if use_bias {
+                    d_b.as_ptr()
+                } else {
+                    ptr::null_mut()
+                }),
+                ArgVal::Ptr(d_y.as_ptr()),
+                ArgVal::U32(n as u32),
+                ArgVal::U32(k as u32),
+            ],
+        );
+        stream.synchronize().unwrap();
+        let mut gpu_y = vec![0.0f32; n];
+        d_y.copy_to_host(to_bytes_mut(&mut gpu_y)).unwrap();
+        for r in 0..n {
+            let mut want = if use_bias { bias[r] } else { 0.0 };
+            for c in 0..k {
+                want += deq_w[r * k + c] * x[c];
+            }
+            assert!(
+                (want - gpu_y[r]).abs() <= 1e-3 * want.abs().max(1.0),
+                "gemv_q5_k_f32 mismatch (n={n}, k={k}, bias={use_bias}) row {r}: {want} vs {}",
+                gpu_y[r]
+            );
+        }
+    }
+}
+
+#[test]
+fn adversarial_gemv_q8_0_r2_matches_cpu() {
+    let ctx = EngineContext::init(0).expect("EngineContext::init(0)");
+    let stream = HipStream::new().expect("HipStream::new");
+    let rows_per_wg = 2 * (128 / ctx.wave_size);
+
+    for &(n, k, use_bias) in &[
+        (1usize, 32usize, false),
+        (2, 64, true),
+        (7, 64, false),
+        (8, 2304, true),
+        (9, 2304, false),
+        (64, 2304, true),
+    ] {
+        let nb = k / 32;
+        let row_bytes = nb * 34;
+        let mut raw = vec![0u8; n * row_bytes];
+        for r in 0..n {
+            for b in 0..nb {
+                let off = (r * nb + b) * 34;
+                let d = if r == 0 && b == 0 {
+                    0.0_f32
+                } else if (r + b) % 2 == 0 {
+                    0.025
+                } else {
+                    -0.017
+                };
+                raw[off..off + 2].copy_from_slice(&f32_to_f16_bits(d).to_le_bytes());
+                for j in 0..32 {
+                    raw[off + 2 + j] = (((r * 19 + b * 11 + j * 7) % 251) as i32 - 125) as i8 as u8;
+                }
+            }
+        }
+        let mut deq_w = vec![0.0f32; n * k];
+        for r in 0..n {
+            dequant_row(
+                GgmlType::Q8_0,
+                &raw[r * row_bytes..(r + 1) * row_bytes],
+                &mut deq_w[r * k..(r + 1) * k],
+            )
+            .unwrap();
+        }
+        let x: Vec<f32> = (0..k)
+            .map(|i| (((i * 13 + 5) % 29) as f32 - 14.0) * 0.031)
+            .collect();
+        let bias: Vec<f32> = (0..n).map(|i| (i as f32 - 2.0) * 0.04).collect();
+        let mut d_w = DeviceBuf::alloc(raw.len()).unwrap();
+        let mut d_x = DeviceBuf::alloc(k * 4).unwrap();
+        let mut d_b = DeviceBuf::alloc(n * 4).unwrap();
+        let d_y = DeviceBuf::alloc(n * 4).unwrap();
+        d_w.copy_from_host(&raw).unwrap();
+        d_x.copy_from_host(to_bytes(&x)).unwrap();
+        if use_bias {
+            d_b.copy_from_host(to_bytes(&bias)).unwrap();
+        }
+        launch(
+            &ctx,
+            &stream,
+            ctx.infer.gemv_q8_0_r2_f32,
+            [(n as u32).div_ceil(rows_per_wg), 1, 1],
+            [128, 1, 1],
+            vec![
+                ArgVal::Ptr(d_w.as_ptr()),
+                ArgVal::Ptr(d_x.as_ptr()),
+                ArgVal::Ptr(if use_bias {
+                    d_b.as_ptr()
+                } else {
+                    ptr::null_mut()
+                }),
+                ArgVal::Ptr(d_y.as_ptr()),
+                ArgVal::U32(n as u32),
+                ArgVal::U32(k as u32),
+            ],
+        );
+        stream.synchronize().unwrap();
+        let mut gpu_y = vec![0.0f32; n];
+        d_y.copy_to_host(to_bytes_mut(&mut gpu_y)).unwrap();
+        for r in 0..n {
+            let mut want = if use_bias { bias[r] } else { 0.0 };
+            for c in 0..k {
+                want += deq_w[r * k + c] * x[c];
+            }
+            assert!(
+                (want - gpu_y[r]).abs() <= 1e-3 * want.abs().max(1.0),
+                "gemv_q8_0_r2_f32 mismatch (n={n}, k={k}, bias={use_bias}) row {r}: {want} vs {}",
+                gpu_y[r]
+            );
+        }
     }
 }

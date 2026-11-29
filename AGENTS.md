@@ -5,6 +5,7 @@ RDNA 4 (`gfx1201`) AMD-native LLM inference engine in Rust + standalone `.hip` k
 ## Commands
 - Env check: `./scripts/init.sh`
 - Full verification gate (must pass before claiming done): `./scripts/check.sh`
+- Nix hermetic checks & build: `nix flake check -L`, `nix build -L`, `nix run .#check-gpu -L`
 - Hardware gate benchmark: `cargo run --release -p scoria-cli -- gate`
 
 ## Hard Constraints
@@ -54,6 +55,7 @@ This rule exists because it was violated once and had to be fixed twice.
 - Workflows: [kernel-authoring](.agents/skills/kernel-authoring/SKILL.md), [parity-bench](.agents/skills/parity-bench/SKILL.md)
 - Attention family (MLA / DSA / NSA / LSA) and the long-context plan: [ATTENTION.md](specs/ATTENTION.md)
 - Capability parity vs llama.cpp and the order to close it: [PARITY.md](harness/PARITY.md)
+- Milestone roadmap (parity to beyond llama.cpp): [ROADMAP.md](specs/ROADMAP.md)
 - Strata (weight paging), Inkling 2 Mini budgeting: [STRATA.md](specs/STRATA.md)
 
 ## Mistakes Log

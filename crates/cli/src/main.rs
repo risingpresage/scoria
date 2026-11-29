@@ -1,3 +1,5 @@
+mod cmd_ask;
+mod cmd_serve;
 mod gate;
 mod uring;
 
@@ -12,11 +14,49 @@ use scoria_engine::EngineContext;
 use scoria_engine::qwen2::{LayerTap, Qwen2Model, top_k_logits};
 use scoria_gguf::{BpeTokenizer, GgufFile, ModelConfig};
 
+const HELP_TEXT: &str = "\
+scoria — AMD RDNA4 (gfx1201) LLM inference engine
+
+Use:
+  scoria ask [<model.gguf>] [prompt...]    Ask or chat interactively (--chat, stdin pipe)
+  scoria serve [<model.gguf>] [options]    OpenAI API + bundled web UI (TCP & Unix sockets)
+  scoria inspect <model.gguf>              Inspect GGUF config, tokenizer, and tensor types
+
+Bench & Diagnostics:
+  scoria gate [--quick]                    Run gfx1201 hardware gate benchmarks
+  scoria run <model.gguf> [options]        Raw token-id Qwen2/3 runner & profiler
+  scoria logits <model.gguf> [options]     Inkling2 parity, perplexity, & throughput harness
+  scoria graph-soak <model.gguf> [options] hipGraph capture replay drift test
+  scoria plan <model.gguf> [options]       VRAM/Strata placement plan
+  scoria strata <model.gguf> [options]     Strata tiered NVMe prefetch benchmark
+  scoria arch-check <model.gguf> [options] Model metadata & dequant smoke check
+  scoria layer0 <model.gguf> [options]     Single-layer inspection
+  scoria tokenize <model.gguf> <prompt>    Encode & round-trip check
+
+Run `scoria ask --help` or `scoria serve --help` for detailed flags.";
+
 fn usage() -> ! {
-    eprintln!(
-        "Usage:\n  scoria gate [--quick]\n  scoria inspect <model.gguf>\n  scoria tokenize <model.gguf> <prompt> [--no-bos]\n  scoria run <model.gguf> (--prompt <text> | --tokens <csv>) [--max-tokens <N>] [--max-seq <N>] [--no-bos] [--ignore-eos] [--warmup <N>] [--kv-f16] [--dump-logits <path>] [--tap-layer <L>] [--profile]\n  scoria graph-soak <model.gguf> [--replays <N>] [--tokens <csv>]\n  scoria plan <model.gguf> [--vram-mib <N>] [--ctx <N>]\n  scoria strata <model.gguf> [--top-k <N>] [--tokens <N>] [--qd <N>]\n  scoria arch-check <model.gguf> [--dequant-smoke]\n  scoria layer0 <model.gguf> [--tokens <csv>] [--moe] [--router-softmax]\n  scoria logits <model.gguf> [--length <N>] [--tokens <csv>] [--top <N>] [--prompt <text>] [--perp <text>] [--generate <N>] [--threads <N>] [--no-gpu] [--max-visits <N>] [--logits-last-only] [--dump-logits <path>] [--trials <N>] [--no-expert-residency] [--skip-parity-check]"
-    );
+    eprintln!("{HELP_TEXT}");
     process::exit(2);
+}
+
+pub(crate) fn resolve_model_and_rest(
+    explicit: Option<PathBuf>,
+    positionals: &[String],
+) -> Result<(PathBuf, Vec<String>), Box<dyn std::error::Error>> {
+    if let Some(p) = explicit {
+        return Ok((p, positionals.to_vec()));
+    }
+    if let Some(first) = positionals.first() {
+        let p = PathBuf::from(first);
+        if first.ends_with(".gguf") || p.is_file() {
+            return Ok((p, positionals[1..].to_vec()));
+        }
+    }
+    if let Some(env_path) = env::var_os("SCORIA_MODEL").filter(|v| !v.is_empty()) {
+        return Ok((PathBuf::from(env_path), positionals.to_vec()));
+    }
+    Err("no model specified (pass -m <model.gguf>, <model.gguf> first, or set SCORIA_MODEL)".into())
 }
 
 fn cmd_inspect(path: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -1009,23 +1049,6 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    if rest.iter().any(|a| a == "--proj-selftest") {
-        let mut model = Model::open_with_router(path, router)?;
-        if !rest.iter().any(|a| a == "--no-gpu") {
-            model.enable_gpu().map_err(|e| format!("gpu: {e}"))?;
-        }
-        let m = arg_val(rest, "--proj-m")
-            .map(|v| v.parse::<usize>().unwrap_or(8))
-            .unwrap_or(8);
-        for (layer, worst) in model.projection_selftest(m) {
-            println!(
-                "layer {layer:>2} (m={m}): q {:.5} k {:.5} v {:.5} rel {:.5} gate {:.5} sink {:.5}",
-                worst[0], worst[1], worst[2], worst[3], worst[4], worst[5]
-            );
-        }
-        return Ok(());
-    }
-
     if bench {
         // Pure host measurement: no VRAM, so it cannot collide with anything else.
         report_dequant(&model);
@@ -1056,11 +1079,6 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if route_stats > 0 {
         report_routing(&mut model, route_stats);
         return Ok(());
-    }
-    if std::env::var_os("SCORIA_ATTN_SELFTEST").is_some() {
-        for (layer, worst) in model.attn_selftest(tokens[0]).iter().enumerate() {
-            println!("attn selftest layer {layer:>2}: max |split - inline| = {worst:.3e}");
-        }
     }
     let load = started.elapsed();
     println!(
@@ -1355,23 +1373,6 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         println!("--- generated ---\n{decoded}\n-----------------");
     }
 
-    if rest.iter().any(|a| a == "--graph-probe") {
-        let replays = arg_val(rest, "--replays")
-            .map(|v| v.parse::<usize>().unwrap_or(1000))
-            .unwrap_or(1000);
-        match model.graph_probe(replays) {
-            Some((direct, replay, drift, matches)) => {
-                println!(
-                    "graph probe: direct {direct:.1} us/visit, replay {replay:.1} us/visit ({:.2}x), drift over {replays} replays {:.2} MiB, output matches: {matches}",
-                    direct / replay,
-                    drift as f64 / (1u64 << 20) as f64
-                );
-            }
-            None => println!("graph probe: unavailable"),
-        }
-        return Ok(());
-    }
-
     if let Some(path) = &dump_logits {
         // Raw f32 LE of the final position's logits: the GPU-vs-host parity check needs the
         // whole vector, not the printed top-k.
@@ -1573,6 +1574,12 @@ fn cmd_layer0(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let res = match args.first().map(|s| s.as_str()) {
+        Some("-h" | "--help" | "help") => {
+            println!("{HELP_TEXT}");
+            Ok(())
+        }
+        Some("ask") => cmd_ask::run(&args[1..]),
+        Some("serve") => cmd_serve::run(&args[1..]),
         Some("gate") => {
             let quick = args.iter().any(|a| a == "--quick");
             gate::run(quick)

@@ -37,7 +37,7 @@ __device__ __forceinline__ void scoria_wait_loads() {
 }
 
 __device__ __forceinline__ unsigned scoria_lut16(unsigned lut_bits, unsigned nib) {
-    return __builtin_amdgcn_permlane16_var(0u, lut_bits, nib, false, false);
+    return __builtin_amdgcn_permlane16_var(0u, lut_bits, nib, true, false);
 }
 
 #elif defined(__gfx942__) || defined(__gfx950__) || defined(__gfx90a__)
@@ -136,6 +136,23 @@ __device__ __forceinline__ float scoria_wave_sum(float v) {
     for (int offset = SCORIA_WAVE_SIZE >> 1; offset > 0; offset >>= 1) {
         v += __shfl_xor(v, offset, SCORIA_WAVE_SIZE);
     }
+    return v;
+#endif
+}
+
+__device__ __forceinline__ float scoria_sub8_sum(float v) {
+#ifdef SCORIA_RDNA4
+    unsigned u = __float_as_uint(v);
+    v += __uint_as_float(__builtin_amdgcn_mov_dpp(u, 0xB1, 0xf, 0xf, true));
+    u = __float_as_uint(v);
+    v += __uint_as_float(__builtin_amdgcn_mov_dpp(u, 0x4E, 0xf, 0xf, true));
+    u = __float_as_uint(v);
+    v += __uint_as_float(__builtin_amdgcn_mov_dpp(u, 0x141, 0xf, 0xf, true));
+    return v;
+#else
+    v += __shfl_xor(v, 1, SCORIA_WAVE_SIZE);
+    v += __shfl_xor(v, 2, SCORIA_WAVE_SIZE);
+    v += __shfl_xor(v, 4, SCORIA_WAVE_SIZE);
     return v;
 #endif
 }

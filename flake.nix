@@ -30,8 +30,6 @@
             overlays = [ (import rust-overlay) ];
           };
 
-          # Latest stable. `rust-toolchain.toml` pins an exact release for non-Nix
-          # checkouts; the flake is the "always current stable" path.
           rust = pkgs.rust-bin.stable.latest.default.override {
             extensions = [
               "clippy"
@@ -40,92 +38,59 @@
             ];
           };
 
-          # Device code needs the ROCm LLVM, not stock clang: `--rocm-path` supplies the
-          # OCML/OCKL bitcode linked into `-x hip --offload-device-only` output. Optional
-          # so a host with /opt/rocm still works without the Nix package.
-          # nixpkgs packages ROCm's compiler and runtime but *not* the amdgcn device
-          # bitcode (ockl.bc/ocml.bc) that `-x hip --offload-device-only` links device
-          # code against, so its clang cannot compile these kernels. The shell and the
-          # package therefore use the host's ROCm, which has the bitcode:
-          #   build:     nix build --option extra-sandbox-paths /opt/rocm
-          #   dev shell: works as-is on a machine with /opt/rocm
-          # Set SCORIA_ROCM_PATH / SCORIA_ROCM_DEVICE_LIB in the environment to point
-          # somewhere else.
-          rocmRoot = "/opt/rocm";
+          build = import ./nix/build.nix {
+            inherit pkgs lib rust;
+            srcRoot = ./.;
+          };
 
-          # scoria links nothing at build time: HIP is dlopen'd at runtime and kernels are
-          # compiled to .hsaco by build.rs. So the package needs a compiler, not ROCm libs.
-          scoria = pkgs.rustPlatform.buildRustPackage {
-            pname = "scoria";
-            version = "0.1.0";
-            src = self;
-
-            cargoLock.lockFile = ./Cargo.lock;
-            cargoBuildFlags = [
-              "--package"
-              "scoria-cli"
-            ];
-
-            nativeBuildInputs = [
-              rust
-              pkgs.clang
-              pkgs.cmake
-              pkgs.pkg-config
-            ];
-
-            SCORIA_ROCM_PATH = rocmRoot;
-
-            # The test suite runs the GPU gate and disassembles kernels, so it cannot run
-            # in the build sandbox. `nix develop` runs it against the real card instead.
-            doCheck = false;
-
-            meta = {
-              description = "AMD-native LLM inference engine: Rust host, standalone HIP kernels";
-              homepage = "https://github.com/risingpresage/scoria";
-              license = lib.licenses.mit;
-              mainProgram = "scoria";
-              platforms = lib.platforms.linux;
-            };
+          mkApp = program: description: {
+            type = "app";
+            inherit program;
+            meta.description = description;
           };
         in
         {
           packages = {
-            default = scoria;
-            inherit scoria;
+            default = build.scoria;
+            scoria = build.scoria;
+            hsaco = build.hsacoBundle;
+            gpu-tests = build.gpuTests;
           };
 
-          apps.default = {
-            type = "app";
-            program = "${scoria}/bin/scoria";
+          apps = {
+            default = mkApp "${build.scoria}/bin/scoria" "scoria CLI and LLM inference engine";
+            scoria = mkApp "${build.scoria}/bin/scoria" "scoria CLI and LLM inference engine";
+            check-gpu = mkApp "${build.gpuTests}/bin/scoria-check-gpu" "Run pre-built scoria GPU unit and adversarial tests";
           };
 
-          devShells.default = pkgs.mkShell {
-            packages = [
-              rust
-              pkgs.clang
-              pkgs.cmake
-              pkgs.pkg-config
-            ];
+          checks = build.checks;
 
-            SCORIA_ROCM_PATH = rocmRoot;
+          devShells.default = pkgs.mkShell (
+            build.devShellEnv
+            // {
+              packages = [
+                rust
+                pkgs.rocmPackages.llvm.clang
+                pkgs.rocmPackages.llvm.lld
+                pkgs.rocmPackages.llvm.llvm
+              ];
 
-            shellHook = ''
-              echo "scoria: $(rustc --version)"
-              if [ -d "${rocmRoot}/lib/llvm/bin" ]; then
-                echo "  ROCm:   ${rocmRoot} (kernels will compile)"
-              else
-                echo "  ROCm:   missing at ${rocmRoot}; set SCORIA_ROCM_PATH to a ROCm install"
-              fi
-              echo "  verify: ./scripts/check.sh && ./target/release/scoria gate"
-            '';
-          };
+              shellHook = ''
+                echo "scoria: $(rustc --version)"
+                echo "  prebuilt .hsaco: $SCORIA_PREBUILT_HSACO_DIR"
+                echo "  LLVM tools:      $SCORIA_LLVM_BIN"
+                echo "  HIP compiler:    $SCORIA_ROCM_CLANG"
+              '';
+            }
+          );
 
-          formatter = pkgs.nixfmt-rfc-style;
+          formatter = pkgs.nixfmt;
         };
     in
     {
       packages = lib.genAttrs systems (s: (perSystem s).packages);
       apps = lib.genAttrs systems (s: (perSystem s).apps);
+      checks = lib.genAttrs systems (s: (perSystem s).checks);
       devShells = lib.genAttrs systems (s: (perSystem s).devShells);
       formatter = lib.genAttrs systems (s: (perSystem s).formatter);
     };

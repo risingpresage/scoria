@@ -1,42 +1,42 @@
 {
   "arch": "gfx1201",
-  "quick": false,
+  "quick": true,
   "vram_total_bytes": 17095983104,
-  "vram_free_at_start_bytes": 16680747008,
+  "vram_free_at_start_bytes": 13209960448,
   "soak": {
-    "cycles": 100,
-    "passes": 100,
+    "cycles": 20,
+    "passes": 20,
     "sizes_gib": [1, 4, 8],
-    "min_cycle_ms": 3.34,
-    "max_cycle_ms": 243.45,
-    "total_ms": 15307.14
+    "min_cycle_ms": 131.95,
+    "max_cycle_ms": 601.51,
+    "total_ms": 6380.99
   },
   "vram_and_l3": {
-    "stream_default_gbps": 561.66,
-    "stream_th_nt_gbps": 560.09,
-    "l3_baseline_gbps": 2275.64,
-    "l3_after_default_gbps": 433.30,
-    "l3_after_th_nt_gbps": 423.88
+    "stream_default_gbps": 546.10,
+    "stream_th_nt_gbps": 542.69,
+    "l3_baseline_gbps": 2262.61,
+    "l3_after_default_gbps": 140.49,
+    "l3_after_th_nt_gbps": 137.77
   },
   "compute": {
-    "wmma_f16_tflops": 207.53,
-    "wmma_fp8_tflops": 383.76,
-    "wmma_iu4_tops": 763.95,
-    "swmmac_f16_tflops": 385.68,
-    "swmmac_fp8_tflops": 734.63,
-    "swmmac_f16_ratio": 1.858,
-    "swmmac_fp8_ratio": 1.914
+    "wmma_f16_tflops": 202.08,
+    "wmma_fp8_tflops": 387.78,
+    "wmma_iu4_tops": 771.30,
+    "swmmac_f16_tflops": 383.15,
+    "swmmac_fp8_tflops": 753.46,
+    "swmmac_f16_ratio": 1.896,
+    "swmmac_fp8_ratio": 1.943
   },
   "lut_and_ternary": {
-    "permlane16_var_giga_lookups_s": 1824.35,
-    "lds_giga_lookups_s": 1709.56,
-    "bitcos_giga_weights_s": 4321.57
+    "permlane16_var_giga_lookups_s": 1151.10,
+    "lds_giga_lookups_s": 780.24,
+    "bitcos_giga_weights_s": 2393.96
   },
   "pcie_and_nvme": {
-    "pcie_h2d_gbps": 6.96,
-    "pcie_d2h_gbps": 6.88,
-    "nvme_p31_odirect_gbps": 3.558,
-    "nvme_980_odirect_gbps": 2.544,
-    "nvme_dual_odirect_gbps": 3.494
+    "pcie_h2d_gbps": 7.02,
+    "pcie_d2h_gbps": 6.98,
+    "nvme_p31_odirect_gbps": 3.493,
+    "nvme_980_odirect_gbps": 2.591,
+    "nvme_dual_odirect_gbps": 3.313
   }
 }

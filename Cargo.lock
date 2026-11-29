@@ -10,6 +10,7 @@ dependencies = [
  "scoria-gguf",
  "scoria-hip-rt",
  "scoria-kernels",
+ "scoria-serve",
 ]
 
 [[package]]
@@ -32,3 +33,11 @@ version = "0.1.0"
 [[package]]
 name = "scoria-kernels"
 version = "0.1.0"
+
+[[package]]
+name = "scoria-serve"
+version = "0.1.0"
+dependencies = [
+ "scoria-engine",
+ "scoria-gguf",
+]

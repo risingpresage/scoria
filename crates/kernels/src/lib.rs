@@ -78,11 +78,7 @@ pub mod infer_names {
     pub const QK_NORM_ROPE_KV_F32: &str = "qk_norm_rope_kv_f32";
     pub const QK_NORM_ROPE_KV_F16: &str = "qk_norm_rope_kv_f16";
     pub const QK_NORM_ROPE_KV_FP8: &str = "qk_norm_rope_kv_fp8";
-    pub const INKLING2_ATTN_DECODE_F32: &str = "inkling2_attn_decode_f32";
     pub const INKLING2_CONV4_F32: &str = "inkling2_conv4_f32";
-    pub const INKLING2_HEAD_CLIP_F32: &str = "inkling2_head_clip_f32";
-    pub const INKLING2_HEAD_RMSNORM_F32: &str = "inkling2_head_rmsnorm_f32";
-    pub const INKLING2_SIGMOID_F32: &str = "inkling2_sigmoid_f32";
     pub const INKLING2_SOFTCAP_F32: &str = "inkling2_softcap_f32";
     pub const INKLING2_ROUTER_TOPK_F32: &str = "inkling2_router_topk_f32";
     pub const INKLING2_MOE_BUCKET_U32: &str = "inkling2_moe_bucket_u32";
@@ -98,17 +94,11 @@ pub mod infer_names {
     pub const MOE_GEMV_NVFP4: &str = "moe_gemv_nvfp4";
     pub const INKLING2_CONV4_KV_F32: &str = "inkling2_conv4_kv_f32";
     pub const INKLING2_KV_FINALIZE_F32: &str = "inkling2_kv_finalize_f32";
-    pub const INKLING2_MSG_GATE_F32: &str = "inkling2_msg_gate_f32";
     pub const INKLING2_MSG_GATE_Z_F32: &str = "inkling2_msg_gate_z_f32";
     pub const INKLING2_MSG_GATE_Z4_F32: &str = "inkling2_msg_gate_z4_f32";
     pub const INKLING2_MSG_GATE_APPLY4_F32: &str = "inkling2_msg_gate_apply4_f32";
     pub const INKLING2_MSG_GATE_APPLY_F32: &str = "inkling2_msg_gate_apply_f32";
-    pub const INKLING2_Q_PREP_F32: &str = "inkling2_q_prep_f32";
-    pub const INKLING2_REL_PREP_F32: &str = "inkling2_rel_prep_f32";
-    pub const INKLING2_CONV4_DYN_F32: &str = "inkling2_conv4_dyn_f32";
     pub const INKLING2_REL_BIAS_F32: &str = "inkling2_rel_bias_f32";
-    pub const INKLING2_ATTN_DECODE_RING_F32: &str = "inkling2_attn_decode_ring_f32";
-    pub const INKLING2_MUL_SIGMOID_F32: &str = "inkling2_mul_sigmoid_f32";
     pub const INKLING2_Q_PREP_CHUNK_F32: &str = "inkling2_q_prep_chunk_f32";
     pub const INKLING2_REL_PREP_CHUNK_F32: &str = "inkling2_rel_prep_chunk_f32";
     pub const INKLING2_CONV4_CHUNK_F32: &str = "inkling2_conv4_chunk_f32";
@@ -126,6 +116,8 @@ pub mod infer_names {
     pub const INKLING2_RMSNORM_SLOTS_F32: &str = "inkling2_rmsnorm_slots_f32";
     pub const MOE_GATE_UP_NVFP4: &str = "moe_gate_up_nvfp4";
     pub const MOE_DOWN_NVFP4: &str = "moe_down_nvfp4";
+    pub const MOE_GATE_UP_NVFP4_DECODE: &str = "moe_gate_up_nvfp4_decode";
+    pub const MOE_DOWN_NVFP4_DECODE: &str = "moe_down_nvfp4_decode";
     pub const GATED_DELTA_NET_STEP_F32: &str = "gated_delta_net_step_f32";
     pub const GQA_ATTN_F32: &str = "gqa_attn_f32";
     pub const GQA_ATTN_F16: &str = "gqa_attn_f16";
@@ -139,9 +131,11 @@ pub mod infer_names {
     pub const GEMV_F16_F32: &str = "gemv_f16_f32";
     pub const GEMV_Q5_0_F32: &str = "gemv_q5_0_f32";
     pub const GEMV_Q8_0_F32: &str = "gemv_q8_0_f32";
+    pub const GEMV_Q8_0_R2_F32: &str = "gemv_q8_0_r2_f32";
     pub const GEMV_Q4_K_F32: &str = "gemv_q4_k_f32";
     pub const GEMV_Q4_K_R4_F32: &str = "gemv_q4_k_r4_f32";
     pub const GEMV_Q4_K_R8_F32: &str = "gemv_q4_k_r8_f32";
+    pub const GEMV_Q5_K_F32: &str = "gemv_q5_k_f32";
     pub const GEMV_Q4_K_GATE_UP_SILU_F32: &str = "gemv_q4_k_gate_up_silu_f32";
     pub const QUANTIZE_Q8_1_F32: &str = "quantize_q8_1_f32";
     pub const GEMV_Q4_K_Q8_1_F32: &str = "gemv_q4_k_q8_1_f32";
@@ -173,6 +167,19 @@ mod tests {
     use std::fs;
     use std::process::Command;
 
+    fn llvm_tool(name: &str) -> std::path::PathBuf {
+        if let Ok(bin_dir) = std::env::var("SCORIA_LLVM_BIN") {
+            return std::path::PathBuf::from(bin_dir).join(name);
+        }
+        if let Ok(rocm) = std::env::var("SCORIA_ROCM_PATH").or_else(|_| std::env::var("ROCM_PATH"))
+        {
+            return std::path::PathBuf::from(rocm)
+                .join("lib/llvm/bin")
+                .join(name);
+        }
+        std::path::PathBuf::from("/opt/rocm/lib/llvm/bin").join(name)
+    }
+
     fn disasm(hsaco: &[u8], mcpu: &str, tag: &str) -> String {
         let tmp = std::env::temp_dir().join(format!(
             "scoria_isa_{}_{}_{}.hsaco",
@@ -181,7 +188,7 @@ mod tests {
             std::process::id()
         ));
         fs::write(&tmp, hsaco).expect("write hsaco temp");
-        let output = Command::new("/opt/rocm/lib/llvm/bin/llvm-objdump")
+        let output = Command::new(llvm_tool("llvm-objdump"))
             .args(["-d", &format!("--mcpu={mcpu}")])
             .arg(&tmp)
             .output()
@@ -264,17 +271,11 @@ mod tests {
             "moe_gemv_nvfp4",
             "inkling2_conv4_kv_f32",
             "inkling2_kv_finalize_f32",
-            "inkling2_msg_gate_f32",
             "inkling2_msg_gate_z_f32",
             "inkling2_msg_gate_z4_f32",
             "inkling2_msg_gate_apply4_f32",
             "inkling2_msg_gate_apply_f32",
-            "inkling2_q_prep_f32",
-            "inkling2_rel_prep_f32",
-            "inkling2_conv4_dyn_f32",
             "inkling2_rel_bias_f32",
-            "inkling2_attn_decode_ring_f32",
-            "inkling2_mul_sigmoid_f32",
             "inkling2_q_prep_chunk_f32",
             "inkling2_rel_prep_chunk_f32",
             "inkling2_conv4_chunk_f32",
@@ -292,6 +293,10 @@ mod tests {
             "inkling2_rmsnorm_slots_f32",
             "moe_gate_up_nvfp4",
             "moe_down_nvfp4",
+            "moe_gate_up_nvfp4_decode",
+            "moe_down_nvfp4_decode",
+            "gemv_q5_k_f32",
+            "gemv_q8_0_r2_f32",
             "linear_q4_k",
             "linear_q6_k",
             "linear_iq2_xs",
@@ -357,6 +362,10 @@ mod tests {
             "qk_norm_rope_kv_fp8",
             "kv_cache_append_fp8",
             "gated_delta_net_step_f32",
+            "moe_gate_up_nvfp4_decode",
+            "moe_down_nvfp4_decode",
+            "gemv_q5_k_f32",
+            "gemv_q8_0_r2_f32",
         ] {
             assert!(asm.contains(sym), "missing symbol `{sym}` in gfx942 asm");
         }
@@ -371,7 +380,7 @@ mod tests {
                 std::process::id()
             ));
             fs::write(&tmp, hsaco).expect("write hsaco temp");
-            let output = Command::new("/opt/rocm/lib/llvm/bin/llvm-readelf")
+            let output = Command::new(llvm_tool("llvm-readelf"))
                 .args(["--notes"])
                 .arg(&tmp)
                 .output()
@@ -446,6 +455,10 @@ mod tests {
             ("linear_bf16", 48u32),
             ("moe_gate_up_nvfp4", 128u32),
             ("moe_down_nvfp4", 96u32),
+            ("moe_gate_up_nvfp4_decode", 96u32),
+            ("moe_down_nvfp4_decode", 72u32),
+            ("gemv_q5_k_f32", 96u32),
+            ("gemv_q8_0_r2_f32", 32u32),
             ("inkling2_router_topk_f32", 48u32),
             ("inkling2_prep_f32", 40u32),
             ("inkling2_swiglu_capped_f32", 32u32),
@@ -463,17 +476,11 @@ mod tests {
             ("moe_gemv_nvfp4", 56u32),
             ("inkling2_conv4_kv_f32", 32u32),
             ("inkling2_kv_finalize_f32", 32u32),
-            ("inkling2_msg_gate_f32", 40u32),
             ("inkling2_msg_gate_z_f32", 40u32),
             ("inkling2_msg_gate_z4_f32", 40u32),
             ("inkling2_msg_gate_apply4_f32", 32u32),
             ("inkling2_msg_gate_apply_f32", 32u32),
-            ("inkling2_q_prep_f32", 32u32),
-            ("inkling2_rel_prep_f32", 24u32),
-            ("inkling2_conv4_dyn_f32", 32u32),
             ("inkling2_rel_bias_f32", 32u32),
-            ("inkling2_attn_decode_ring_f32", 48u32),
-            ("inkling2_mul_sigmoid_f32", 16u32),
             ("inkling2_q_prep_chunk_f32", 96u32),
             ("inkling2_rel_prep_chunk_f32", 96u32),
             ("inkling2_conv4_chunk_f32", 96u32),

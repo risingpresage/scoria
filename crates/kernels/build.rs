@@ -77,26 +77,43 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SCORIA_ROCM_PATH");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     println!("cargo:rerun-if-env-changed=SCORIA_ROCM_DEVICE_LIB");
+    println!("cargo:rerun-if-env-changed=SCORIA_PREBUILT_HSACO_DIR");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    compile_arch(
-        &gate_src,
-        "gfx1201",
-        &out_dir.join("gate_kernels_gfx1201.hsaco"),
-    );
-    compile_arch(
-        &gate_src,
-        "gfx942",
-        &out_dir.join("gate_kernels_gfx942.hsaco"),
-    );
-    compile_arch(
-        &infer_src,
-        "gfx1201",
-        &out_dir.join("infer_kernels_gfx1201.hsaco"),
-    );
-    compile_arch(
-        &infer_src,
-        "gfx942",
-        &out_dir.join("infer_kernels_gfx942.hsaco"),
-    );
+    let specs = [
+        (&gate_src, "gfx1201", "gate_kernels_gfx1201.hsaco"),
+        (&gate_src, "gfx942", "gate_kernels_gfx942.hsaco"),
+        (&infer_src, "gfx1201", "infer_kernels_gfx1201.hsaco"),
+        (&infer_src, "gfx942", "infer_kernels_gfx942.hsaco"),
+    ];
+
+    if let Some(prebuilt) = env::var_os("SCORIA_PREBUILT_HSACO_DIR").filter(|v| !v.is_empty()) {
+        let prebuilt_dir = PathBuf::from(prebuilt);
+        for &(_, _, name) in &specs {
+            let src = prebuilt_dir.join(name);
+            println!("cargo:rerun-if-changed={}", src.display());
+            let dst = out_dir.join(name);
+            std::fs::copy(&src, &dst).unwrap_or_else(|e| {
+                panic!(
+                    "failed to copy prebuilt kernel {} to {}: {e}",
+                    src.display(),
+                    dst.display()
+                )
+            });
+        }
+        return;
+    }
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(specs.len());
+        for (src, arch, name) in specs {
+            let dst = out_dir.join(name);
+            handles.push(s.spawn(move || compile_arch(src, arch, &dst)));
+        }
+        for handle in handles {
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    });
 }

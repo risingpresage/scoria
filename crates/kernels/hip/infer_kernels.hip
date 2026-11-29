@@ -1595,63 +1595,6 @@ extern "C" __global__ void inkling2_conv4_f32(float* __restrict__ x,
     x[c] = (acc + current) * 0.447213595499958f;  // 1/sqrt(5)
 }
 
-// Per-head `l2_clip(x * scale)` with an optional per-element scale (pass `scale == nullptr`
-// for K). One wave per head.
-extern "C" __global__ void inkling2_head_clip_f32(float* __restrict__ x,
-                                                  const float* __restrict__ scale,
-                                                  unsigned n_heads,
-                                                  unsigned head_dim,
-                                                  float threshold) {
-    unsigned h = blockIdx.x;
-    if (h >= n_heads) return;
-    unsigned lane = threadIdx.x;
-    float* vec = x + (size_t)h * head_dim;
-    float local[4];
-    float ss = 0.0f;
-    #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
-        float v = (d < head_dim) ? vec[d] : 0.0f;
-        if (d < head_dim && scale != nullptr) v *= scale[(size_t)h * head_dim + d];
-        local[e] = v;
-        ss += v * v;
-    }
-    float norm = sqrtf(scoria_wave_sum(ss));
-    float factor = fminf(threshold / (norm + 1e-6f), 1.0f);
-    #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
-        if (d < head_dim) vec[d] = local[e] * factor;
-    }
-}
-
-// Per-head unweighted RMSNorm (V). One wave per head, eps keeps a zero head at zero.
-extern "C" __global__ void inkling2_head_rmsnorm_f32(float* __restrict__ x,
-                                                     unsigned n_heads,
-                                                     unsigned head_dim,
-                                                     float eps) {
-    unsigned h = blockIdx.x;
-    if (h >= n_heads) return;
-    unsigned lane = threadIdx.x;
-    float* vec = x + (size_t)h * head_dim;
-    float ss = 0.0f;
-    #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
-        if (d < head_dim) {
-            float v = vec[d];
-            ss += v * v;
-        }
-    }
-    float mean_sq = scoria_wave_sum(ss) / (float)head_dim;
-    float inv = 1.0f / sqrtf(mean_sq + eps);
-    #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
-        if (d < head_dim) vec[d] *= inv;
-    }
-}
-
 // The input RMSNorm for the three q/k/v streams in one launch, one block per slot.
 // `w_stride` is 0 when the layer shares one norm across the streams (sliding) and `n_embd`
 // when it does not (full layers, whose three norm vectors are concatenated).
@@ -1702,12 +1645,6 @@ extern "C" __global__ void inkling2_rmsnorm_slots_f32(const float* __restrict__ 
     for (unsigned i = tid; i < n_embd; i += blockDim.x) {
         out_row[i] = x_row[i] * inv * w_row[i];
     }
-}
-
-extern "C" __global__ void inkling2_sigmoid_f32(float* __restrict__ x, unsigned n) {
-    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    x[i] = 1.0f / (1.0f + expf(-x[i]));
 }
 
 // `tanh(x / c) * c`, the final logit softcap, in place. Mirrors `inkling2_head::softcap`;
@@ -1775,84 +1712,6 @@ extern "C" __global__ void gated_delta_net_step_f32(const float* __restrict__ q,
             out_t[j] = o_j;
         }
         __syncthreads();
-    }
-}
-
-// inkling2_loop decode attention: one wave per query head, online softmax over the KV
-// cache with a hidden-states-conditioned relative bias, a causal sliding-window mask, and
-// a per-head sink logit that absorbs probability mass before normalisation.
-//
-// This mirrors `inkling2_attn::decode_head` exactly; that CPU reference is the oracle.
-// There is no RoPE here: position enters only through `bias`, which the host computes as
-// `gather((W_rel h) proj, q_pos - k_pos)` and zeroes outside the relative extent.
-//
-// `window == 0` hides every position (only the sink has mass), `window == UINT_MAX` is
-// unbounded, and anything between keeps positions with `pos - t < window`.
-extern "C" __global__ void inkling2_attn_decode_f32(const float* __restrict__ q,
-                                                    const float* __restrict__ k_cache,
-                                                    const float* __restrict__ v_cache,
-                                                    const float* __restrict__ bias,
-                                                    const float* __restrict__ sink,
-                                                    float* __restrict__ out,
-                                                    unsigned pos,
-                                                    unsigned n_heads,
-                                                    unsigned n_kv_heads,
-                                                    unsigned head_dim,
-                                                    unsigned window) {
-    unsigned q_head = blockIdx.x;
-    if (q_head >= n_heads) return;
-    unsigned lane = threadIdx.x;
-    if (lane >= SCORIA_WAVE_SIZE) return;
-
-    unsigned kv_group = n_heads / n_kv_heads;
-    unsigned kv_head = q_head / kv_group;
-    float scale = rsqrtf((float)head_dim);
-
-    float q_r[4];
-    float acc[4];
-    #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
-        q_r[e] = (d < head_dim) ? q[(size_t)q_head * head_dim + d] : 0.0f;
-        acc[e] = 0.0f;
-    }
-
-    // Treat the sink as a virtual score: starting the online pass at m = sink with l = 1
-    // is exactly `softmax([scores, sink])` with the sink column dropped, and leaves the
-    // output at zero when every position is masked.
-    float sink_v = sink[q_head];
-    float m_i = sink_v;
-    float l_i = 1.0f;
-    const float* bias_row = bias + (size_t)q_head * (pos + 1u);
-
-    for (unsigned t = 0; t <= pos; ++t) {
-        if ((pos - t) >= window) continue;
-        const float* k_ptr = k_cache + ((size_t)t * n_kv_heads + kv_head) * head_dim;
-        float dot = 0.0f;
-        #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
-            if (d < head_dim) dot += q_r[e] * k_ptr[d];
-        }
-        float score = scoria_wave_sum(dot) * scale + bias_row[t];
-        float m_new = fmaxf(m_i, score);
-        float alpha = expf(m_i - m_new);
-        float beta = expf(score - m_new);
-        l_i = l_i * alpha + beta;
-        const float* v_ptr = v_cache + ((size_t)t * n_kv_heads + kv_head) * head_dim;
-        #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
-            if (d < head_dim) acc[e] = acc[e] * alpha + beta * v_ptr[d];
-        }
-        m_i = m_new;
-    }
-
-    float inv_l = (l_i > 0.0f) ? 1.0f / l_i : 0.0f;
-    #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
-        if (d < head_dim) out[(size_t)q_head * head_dim + d] = acc[e] * inv_l;
     }
 }
 
@@ -2949,6 +2808,77 @@ extern "C" __global__ void gemv_q8_0_f32(const unsigned char* __restrict__ weigh
     }
 }
 
+extern "C" __global__ void gemv_q8_0_r2_f32(const unsigned char* __restrict__ weight,
+                                            const float* __restrict__ x,
+                                            const float* __restrict__ bias,
+                                            float* __restrict__ y,
+                                            unsigned n,
+                                            unsigned k) {
+    unsigned wave_id = threadIdx.x / SCORIA_WAVE_SIZE;
+    unsigned lane = threadIdx.x & (SCORIA_WAVE_SIZE - 1u);
+    unsigned waves_per_wg = blockDim.x / SCORIA_WAVE_SIZE;
+    unsigned row0 = (blockIdx.x * waves_per_wg + wave_id) * 2u;
+    if (row0 >= n) return;
+    unsigned row1 = row0 + 1u;
+    bool has_r1 = row1 < n;
+
+    unsigned sub_wave = lane >> 5;
+    unsigned sub_lane = lane & 31u;
+    unsigned sub_waves = SCORIA_WAVE_SIZE >> 5;
+    unsigned nb = k / 32u;
+    size_t row_bytes = (size_t)nb * 34u;
+
+    const unsigned char* w0 = weight + (size_t)row0 * row_bytes;
+    const unsigned char* w1 = w0 + row_bytes;
+    float a0_0 = 0.0f, a0_1 = 0.0f;
+    float a1_0 = 0.0f, a1_1 = 0.0f;
+    unsigned b = sub_wave;
+    for (; b + sub_waves < nb; b += 2u * sub_waves) {
+        float x0 = x[(size_t)b * 32u + sub_lane];
+        float x1 = x[(size_t)(b + sub_waves) * 32u + sub_lane];
+        const unsigned char* p00 = w0 + (size_t)b * 34u;
+        const unsigned char* p01 = w0 + (size_t)(b + sub_waves) * 34u;
+        float d00 = scoria_f16_bits_to_f32(*(const unsigned short*)p00);
+        float d01 = scoria_f16_bits_to_f32(*(const unsigned short*)p01);
+        signed char q00 = (signed char)p00[2u + sub_lane];
+        signed char q01 = (signed char)p01[2u + sub_lane];
+        a0_0 += d00 * (float)q00 * x0;
+        a0_1 += d01 * (float)q01 * x1;
+        if (has_r1) {
+            const unsigned char* p10 = w1 + (size_t)b * 34u;
+            const unsigned char* p11 = w1 + (size_t)(b + sub_waves) * 34u;
+            float d10 = scoria_f16_bits_to_f32(*(const unsigned short*)p10);
+            float d11 = scoria_f16_bits_to_f32(*(const unsigned short*)p11);
+            signed char q10 = (signed char)p10[2u + sub_lane];
+            signed char q11 = (signed char)p11[2u + sub_lane];
+            a1_0 += d10 * (float)q10 * x0;
+            a1_1 += d11 * (float)q11 * x1;
+        }
+    }
+    for (; b < nb; b += sub_waves) {
+        float xv = x[(size_t)b * 32u + sub_lane];
+        const unsigned char* blk0 = w0 + (size_t)b * 34u;
+        float d0 = scoria_f16_bits_to_f32(*(const unsigned short*)blk0);
+        signed char q0 = (signed char)blk0[2u + sub_lane];
+        a0_0 += d0 * (float)q0 * xv;
+        if (has_r1) {
+            const unsigned char* blk1 = w1 + (size_t)b * 34u;
+            float d1 = scoria_f16_bits_to_f32(*(const unsigned short*)blk1);
+            signed char q1 = (signed char)blk1[2u + sub_lane];
+            a1_0 += d1 * (float)q1 * xv;
+        }
+    }
+
+    float sum0 = scoria_wave_sum(a0_0 + a0_1);
+    float sum1 = scoria_wave_sum(a1_0 + a1_1);
+    if (lane == 0u) {
+        y[row0] = sum0 + (bias ? bias[row0] : 0.0f);
+        if (has_r1) {
+            y[row1] = sum1 + (bias ? bias[row1] : 0.0f);
+        }
+    }
+}
+
 __device__ __forceinline__ void scoria_q4k_unpack_scales(uint4 hdr,
                                                          unsigned chunk,
                                                          float* d1,
@@ -3036,7 +2966,9 @@ __device__ __forceinline__ void gemv_q4_k_rows_impl(const unsigned char* __restr
     #pragma unroll
     for (unsigned r = 0; r < ROWS; ++r) acc[r] = 0.0f;
 
+#if defined(__gfx1201__)
     #pragma unroll
+#endif
     for (unsigned rp = 0; rp < ROWS / 2u; ++rp) {
         unsigned r0 = row0 + rp * 2u;
         if (r0 < n) {
@@ -3119,31 +3051,143 @@ __device__ __forceinline__ void gemv_q4_k_rows_impl(const unsigned char* __restr
     }
 }
 
-extern "C" __global__ void gemv_q4_k_f32(const unsigned char* __restrict__ weight,
+extern "C" __global__ __launch_bounds__(128) void gemv_q4_k_f32(
+    const unsigned char* __restrict__ weight,
+    const float* __restrict__ x,
+    const float* __restrict__ bias,
+    float* __restrict__ y,
+    unsigned n,
+    unsigned k) {
+    gemv_q4_k_rows_impl<2u>(weight, x, bias, y, n, k);
+}
+
+extern "C" __global__ __launch_bounds__(128) void gemv_q4_k_r4_f32(
+    const unsigned char* __restrict__ weight,
+    const float* __restrict__ x,
+    const float* __restrict__ bias,
+    float* __restrict__ y,
+    unsigned n,
+    unsigned k) {
+    gemv_q4_k_rows_impl<4u>(weight, x, bias, y, n, k);
+}
+
+extern "C" __global__ __launch_bounds__(128) void gemv_q4_k_r8_f32(
+    const unsigned char* __restrict__ weight,
+    const float* __restrict__ x,
+    const float* __restrict__ bias,
+    float* __restrict__ y,
+    unsigned n,
+    unsigned k) {
+    gemv_q4_k_rows_impl<8u>(weight, x, bias, y, n, k);
+}
+
+__device__ __forceinline__ void scoria_q5k_dot_word(unsigned qw,
+                                                    unsigned hw,
+                                                    unsigned bit_lo,
+                                                    float4 x_lo,
+                                                    float4 x_hi,
+                                                    float* s_lo,
+                                                    float* s_hi) {
+    unsigned h_lo = (hw >> bit_lo) & 0x01010101u;
+    unsigned h_hi = (hw >> (bit_lo + 1u)) & 0x01010101u;
+
+    unsigned b0 = qw & 0xFFu;
+    unsigned b1 = (qw >> 8) & 0xFFu;
+    unsigned b2 = (qw >> 16) & 0xFFu;
+    unsigned b3 = qw >> 24;
+
+    *s_lo += (float)((b0 & 0x0Fu) | ((h_lo & 1u) << 4)) * x_lo.x
+           + (float)((b1 & 0x0Fu) | (((h_lo >> 8) & 1u) << 4)) * x_lo.y
+           + (float)((b2 & 0x0Fu) | (((h_lo >> 16) & 1u) << 4)) * x_lo.z
+           + (float)((b3 & 0x0Fu) | (((h_lo >> 24) & 1u) << 4)) * x_lo.w;
+
+    *s_hi += (float)((b0 >> 4) | ((h_hi & 1u) << 4)) * x_hi.x
+           + (float)((b1 >> 4) | (((h_hi >> 8) & 1u) << 4)) * x_hi.y
+           + (float)((b2 >> 4) | (((h_hi >> 16) & 1u) << 4)) * x_hi.z
+           + (float)((b3 >> 4) | (((h_hi >> 24) & 1u) << 4)) * x_hi.w;
+}
+
+// Q5_K decode GEMV: 16 groups of 8 lanes per 128-thread workgroup, 2 rows per group (32 rows/WG),
+// zero LDS, zero barriers. All weight loads are 16-byte aligned (176 B = 11 * 16 B per block).
+extern "C" __global__ void gemv_q5_k_f32(const unsigned char* __restrict__ weight,
                                          const float* __restrict__ x,
                                          const float* __restrict__ bias,
                                          float* __restrict__ y,
                                          unsigned n,
                                          unsigned k) {
-    gemv_q4_k_rows_impl<2u>(weight, x, bias, y, n, k);
-}
+    unsigned tid = threadIdx.x;
+    unsigned grp = tid >> 3;
+    unsigned lane8 = tid & 7u;
+    unsigned row0 = (blockIdx.x * (blockDim.x >> 3) + grp) * 2u;
+    if (row0 >= n || k < 256u || (k & 255u) != 0u) return;
+    unsigned row1 = row0 + 1u;
+    bool has_r1 = row1 < n;
 
-extern "C" __global__ void gemv_q4_k_r4_f32(const unsigned char* __restrict__ weight,
-                                            const float* __restrict__ x,
-                                            const float* __restrict__ bias,
-                                            float* __restrict__ y,
-                                            unsigned n,
-                                            unsigned k) {
-    gemv_q4_k_rows_impl<4u>(weight, x, bias, y, n, k);
-}
+    unsigned chunk = lane8 >> 1;
+    unsigned half_c = lane8 & 1u;
+    unsigned bit_lo = 2u * chunk;
+    unsigned nb = k >> 8;
+    size_t row_bytes = (size_t)nb * 176u;
 
-extern "C" __global__ void gemv_q4_k_r8_f32(const unsigned char* __restrict__ weight,
-                                            const float* __restrict__ x,
-                                            const float* __restrict__ bias,
-                                            float* __restrict__ y,
-                                            unsigned n,
-                                            unsigned k) {
-    gemv_q4_k_rows_impl<8u>(weight, x, bias, y, n, k);
+    const unsigned char* w0 = weight + (size_t)row0 * row_bytes;
+    const unsigned char* w1 = w0 + row_bytes;
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+
+    for (unsigned b = 0u; b < nb; ++b) {
+        const float* xp = x + (size_t)b * 256u + chunk * 64u + half_c * 16u;
+
+        const unsigned char* blk0 = w0 + (size_t)b * 176u;
+        uint4 hdr0 = *(const uint4*)blk0;
+        uint4 qh0 = *(const uint4*)(blk0 + 16u + half_c * 16u);
+        uint4 qs0 = *(const uint4*)(blk0 + 48u + chunk * 32u + half_c * 16u);
+
+        uint4 hdr1 = {0u, 0u, 0u, 0u};
+        uint4 qh1 = {0u, 0u, 0u, 0u};
+        uint4 qs1 = {0u, 0u, 0u, 0u};
+        if (has_r1) {
+            const unsigned char* blk1 = w1 + (size_t)b * 176u;
+            hdr1 = *(const uint4*)blk1;
+            qh1 = *(const uint4*)(blk1 + 16u + half_c * 16u);
+            qs1 = *(const uint4*)(blk1 + 48u + chunk * 32u + half_c * 16u);
+        }
+
+        float xs_lo = 0.0f, xs_hi = 0.0f;
+        float s_lo0 = 0.0f, s_hi0 = 0.0f;
+        float s_lo1 = 0.0f, s_hi1 = 0.0f;
+        #define Q5K_STEP(QW0, HW0, QW1, HW1, OFF) do { \
+            float4 xl = *(const float4*)(xp + (OFF)); \
+            float4 xh = *(const float4*)(xp + 32u + (OFF)); \
+            xs_lo += xl.x + xl.y + xl.z + xl.w; \
+            xs_hi += xh.x + xh.y + xh.z + xh.w; \
+            scoria_q5k_dot_word((QW0), (HW0), bit_lo, xl, xh, &s_lo0, &s_hi0); \
+            if (has_r1) scoria_q5k_dot_word((QW1), (HW1), bit_lo, xl, xh, &s_lo1, &s_hi1); \
+        } while (0)
+        Q5K_STEP(qs0.x, qh0.x, qs1.x, qh1.x, 0u);
+        Q5K_STEP(qs0.y, qh0.y, qs1.y, qh1.y, 4u);
+        Q5K_STEP(qs0.z, qh0.z, qs1.z, qh1.z, 8u);
+        Q5K_STEP(qs0.w, qh0.w, qs1.w, qh1.w, 12u);
+        #undef Q5K_STEP
+
+        float d1_0, m1_0, d2_0, m2_0;
+        scoria_q4k_unpack_scales(hdr0, chunk, &d1_0, &m1_0, &d2_0, &m2_0);
+        a0 += (d1_0 * s_lo0 - m1_0 * xs_lo) + (d2_0 * s_hi0 - m2_0 * xs_hi);
+
+        if (has_r1) {
+            float d1_1, m1_1, d2_1, m2_1;
+            scoria_q4k_unpack_scales(hdr1, chunk, &d1_1, &m1_1, &d2_1, &m2_1);
+            a1 += (d1_1 * s_lo1 - m1_1 * xs_lo) + (d2_1 * s_hi1 - m2_1 * xs_hi);
+        }
+    }
+
+    float sum0 = scoria_sub8_sum(a0);
+    float sum1 = scoria_sub8_sum(a1);
+    if (lane8 == 0u) {
+        y[row0] = sum0 + (bias ? bias[row0] : 0.0f);
+        if (has_r1) {
+            y[row1] = sum1 + (bias ? bias[row1] : 0.0f);
+        }
+    }
 }
 
 // Fused Q4_K gate + up GEMV + SiLU*up for m=1 decode.
@@ -3443,12 +3487,13 @@ extern "C" __global__ void gemv_q4_k_gate_up_silu_q8_1_f32(const unsigned char* 
     }
 }
 
-extern "C" __global__ void gemv_q6_k_f32(const unsigned char* __restrict__ weight,
-                                         const float* __restrict__ x,
-                                         const float* __restrict__ bias,
-                                         float* __restrict__ y,
-                                         unsigned n,
-                                         unsigned k) {
+extern "C" __global__ __launch_bounds__(128) void gemv_q6_k_f32(
+    const unsigned char* __restrict__ weight,
+    const float* __restrict__ x,
+    const float* __restrict__ bias,
+    float* __restrict__ y,
+    unsigned n,
+    unsigned k) {
     unsigned row0 = blockIdx.x * 2u;
     if (row0 >= n) return;
     unsigned row1 = row0 + 1u;
@@ -3477,7 +3522,7 @@ extern "C" __global__ void gemv_q6_k_f32(const unsigned char* __restrict__ weigh
         float2 x2 = *(const float2*)(xp + 64);
         float2 x3 = *(const float2*)(xp + 96);
 
-        #pragma unroll
+        #pragma nounroll
         for (int r = 0; r < 2; ++r) {
             if (r == 0 || has_r1) {
                 const unsigned char* blk = ((r == 0) ? w0 : w1) + (size_t)b * 210u;
@@ -4816,6 +4861,162 @@ extern "C" __global__ void inkling2_moe_bucket_u32(const unsigned* __restrict__ 
 // and exactly `top_k` experts, so the direct form launches `top_k` expert slices per matrix
 // instead of one per expert in the vocabulary -- at 128 experts and top-8 that is 16x fewer
 // workgroups, and the empty ones were most of decode's MoE time.
+__device__ __forceinline__ float scoria_nvfp4_dot_sub16(unsigned q0,
+                                                       unsigned q1,
+                                                       float4 x0,
+                                                       float4 x1,
+                                                       float4 x2,
+                                                       float4 x3,
+                                                       unsigned e2m1_lut) {
+    float s = 0.0f;
+    s = fmaf(__uint_as_float(scoria_lut16(e2m1_lut, q0 & 0x0Fu)), x0.x, s);
+    s = fmaf(__uint_as_float(scoria_lut16(e2m1_lut, (q0 >> 4) & 0x0Fu)), x2.x, s);
+    s = fmaf(__uint_as_float(scoria_lut16(e2m1_lut, (q0 >> 8) & 0x0Fu)), x0.y, s);
+    s = fmaf(__uint_as_float(scoria_lut16(e2m1_lut, (q0 >> 12) & 0x0Fu)), x2.y, s);
+    s = fmaf(__uint_as_float(scoria_lut16(e2m1_lut, (q0 >> 16) & 0x0Fu)), x0.z, s);
+    s = fmaf(__uint_as_float(scoria_lut16(e2m1_lut, (q0 >> 20) & 0x0Fu)), x2.z, s);
+    s = fmaf(__uint_as_float(scoria_lut16(e2m1_lut, (q0 >> 24) & 0x0Fu)), x0.w, s);
+    s = fmaf(__uint_as_float(scoria_lut16(e2m1_lut, q0 >> 28)), x2.w, s);
+
+    s = fmaf(__uint_as_float(scoria_lut16(e2m1_lut, q1 & 0x0Fu)), x1.x, s);
+    s = fmaf(__uint_as_float(scoria_lut16(e2m1_lut, (q1 >> 4) & 0x0Fu)), x3.x, s);
+    s = fmaf(__uint_as_float(scoria_lut16(e2m1_lut, (q1 >> 8) & 0x0Fu)), x1.y, s);
+    s = fmaf(__uint_as_float(scoria_lut16(e2m1_lut, (q1 >> 12) & 0x0Fu)), x3.y, s);
+    s = fmaf(__uint_as_float(scoria_lut16(e2m1_lut, (q1 >> 16) & 0x0Fu)), x1.z, s);
+    s = fmaf(__uint_as_float(scoria_lut16(e2m1_lut, (q1 >> 20) & 0x0Fu)), x3.z, s);
+    s = fmaf(__uint_as_float(scoria_lut16(e2m1_lut, (q1 >> 24) & 0x0Fu)), x1.w, s);
+    s = fmaf(__uint_as_float(scoria_lut16(e2m1_lut, q1 >> 28)), x3.w, s);
+    return s;
+}
+
+extern "C" __global__ void moe_gate_up_nvfp4_decode(const unsigned char* __restrict__ weight,
+                                                    const float* __restrict__ x,
+                                                    const unsigned* __restrict__ ids,
+                                                    const float* __restrict__ outer,
+                                                    float* __restrict__ act,
+                                                    unsigned ff,
+                                                    unsigned k,
+                                                    float gate_cap,
+                                                    float up_cap,
+                                                    unsigned top_k) {
+    unsigned lane = threadIdx.x & (SCORIA_WAVE_SIZE - 1u);
+    // Materialize the 16-entry LUT across all 32 lanes before any group-level early return
+    // so `scoria_lut16` (`permlane16_var`) always reads valid values from odd-group lanes.
+    unsigned e2m1_lut = __float_as_uint(scoria_e2m1(lane & 15u));
+    asm volatile("" : "+v"(e2m1_lut));
+
+    unsigned grp = threadIdx.x >> 3;
+    unsigned lane8 = threadIdx.x & 7u;
+    unsigned row = blockIdx.x * (blockDim.x >> 3) + grp;
+    unsigned slot = blockIdx.z;
+    if (row >= ff || slot >= top_k || k < 64u) return;
+
+    unsigned expert = ids[slot];
+    size_t row_bytes = (size_t)(k >> 6) * 36u;
+    const unsigned char* e_base = weight + (size_t)expert * (size_t)(2u * ff) * row_bytes;
+    const unsigned char* g_row = e_base + (size_t)row * row_bytes;
+    const unsigned char* u_row = g_row + (size_t)ff * row_bytes;
+
+    unsigned nsub = k >> 4;
+    float gacc = 0.0f;
+    float uacc = 0.0f;
+    for (unsigned sb = lane8; sb < nsub; sb += 8u) {
+        unsigned blk_i = sb >> 2;
+        unsigned sub = sb & 3u;
+        unsigned elem = sb << 4;
+        const float* xp = x + elem;
+        float4 x0 = *(const float4*)(xp);
+        float4 x1 = *(const float4*)(xp + 4);
+        float4 x2 = *(const float4*)(xp + 8);
+        float4 x3 = *(const float4*)(xp + 12);
+
+        const unsigned char* gb = g_row + (size_t)blk_i * 36u;
+        const unsigned char* ub = u_row + (size_t)blk_i * 36u;
+        float gd = scoria_ue4m3_bits(gb[sub]);
+        float ud = scoria_ue4m3_bits(ub[sub]);
+        unsigned gq0 = *(const unsigned*)(gb + 4u + sub * 8u);
+        unsigned gq1 = *(const unsigned*)(gb + 8u + sub * 8u);
+        unsigned uq0 = *(const unsigned*)(ub + 4u + sub * 8u);
+        unsigned uq1 = *(const unsigned*)(ub + 8u + sub * 8u);
+        gacc = fmaf(gd, scoria_nvfp4_dot_sub16(gq0, gq1, x0, x1, x2, x3, e2m1_lut), gacc);
+        uacc = fmaf(ud, scoria_nvfp4_dot_sub16(uq0, uq1, x0, x1, x2, x3, e2m1_lut), uacc);
+    }
+
+    float sum_g = scoria_sub8_sum(gacc);
+    float sum_u = scoria_sub8_sum(uacc);
+    if (lane8 == 0u) {
+        float scale = outer[expert];
+        act[(size_t)slot * ff + row] =
+            scoria_swiglu(sum_g * scale, sum_u * scale, gate_cap, up_cap);
+    }
+}
+
+extern "C" __global__ void moe_down_nvfp4_decode(const unsigned char* __restrict__ weight,
+                                                 const float* __restrict__ act,
+                                                 const unsigned* __restrict__ ids,
+                                                 const float* __restrict__ outer,
+                                                 float* __restrict__ down,
+                                                 unsigned n_out,
+                                                 unsigned k,
+                                                 unsigned top_k) {
+    unsigned lane = threadIdx.x & (SCORIA_WAVE_SIZE - 1u);
+    unsigned e2m1_lut = __float_as_uint(scoria_e2m1(lane & 15u));
+    asm volatile("" : "+v"(e2m1_lut));
+
+    unsigned grp = threadIdx.x >> 3;
+    unsigned lane8 = threadIdx.x & 7u;
+    unsigned row0 = (blockIdx.x * (blockDim.x >> 3) + grp) * 2u;
+    unsigned slot = blockIdx.z;
+    if (row0 >= n_out || slot >= top_k || k < 64u) return;
+    unsigned row1 = row0 + 1u;
+    bool has_r1 = row1 < n_out;
+
+    unsigned expert = ids[slot];
+    size_t row_bytes = (size_t)(k >> 6) * 36u;
+    const unsigned char* e_base = weight + (size_t)expert * (size_t)n_out * row_bytes;
+    const unsigned char* w0_row = e_base + (size_t)row0 * row_bytes;
+    const unsigned char* w1_row = w0_row + row_bytes;
+    const float* act_slot = act + (size_t)slot * k;
+
+    unsigned nsub = k >> 4;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (unsigned sb = lane8; sb < nsub; sb += 8u) {
+        unsigned blk_i = sb >> 2;
+        unsigned sub = sb & 3u;
+        unsigned elem = sb << 4;
+        const float* ap = act_slot + elem;
+        float4 x0 = *(const float4*)(ap);
+        float4 x1 = *(const float4*)(ap + 4);
+        float4 x2 = *(const float4*)(ap + 8);
+        float4 x3 = *(const float4*)(ap + 12);
+
+        const unsigned char* wb0 = w0_row + (size_t)blk_i * 36u;
+        float wd0 = scoria_ue4m3_bits(wb0[sub]);
+        unsigned wq0a = *(const unsigned*)(wb0 + 4u + sub * 8u);
+        unsigned wq0b = *(const unsigned*)(wb0 + 8u + sub * 8u);
+        acc0 = fmaf(wd0, scoria_nvfp4_dot_sub16(wq0a, wq0b, x0, x1, x2, x3, e2m1_lut), acc0);
+
+        if (has_r1) {
+            const unsigned char* wb1 = w1_row + (size_t)blk_i * 36u;
+            float wd1 = scoria_ue4m3_bits(wb1[sub]);
+            unsigned wq1a = *(const unsigned*)(wb1 + 4u + sub * 8u);
+            unsigned wq1b = *(const unsigned*)(wb1 + 8u + sub * 8u);
+            acc1 = fmaf(wd1, scoria_nvfp4_dot_sub16(wq1a, wq1b, x0, x1, x2, x3, e2m1_lut), acc1);
+        }
+    }
+
+    float sum0 = scoria_sub8_sum(acc0);
+    float sum1 = scoria_sub8_sum(acc1);
+    if (lane8 == 0u) {
+        float scale = outer[expert];
+        down[(size_t)slot * n_out + row0] = sum0 * scale;
+        if (has_r1) {
+            down[(size_t)slot * n_out + row1] = sum1 * scale;
+        }
+    }
+}
+
 extern "C" __global__ void moe_gate_up_nvfp4(const unsigned char* __restrict__ weight,
                                              const float* __restrict__ x,
                                              const unsigned* __restrict__ count,
@@ -4886,42 +5087,32 @@ extern "C" __global__ void moe_gate_up_nvfp4(const unsigned char* __restrict__ w
         // stream and adds nothing.
         float gd = active ? scoria_ue4m3_bits(gb[sub]) : 0.0f;
         float ud = active ? scoria_ue4m3_bits(ub[sub]) : 0.0f;
-        const unsigned char* gq = gb + 4u + sub * 8u;
-        const unsigned char* uq = ub + 4u + sub * 8u;
+        unsigned gq0 = *(const unsigned*)(gb + 4u + sub * 8u);
+        unsigned gq1 = *(const unsigned*)(gb + 8u + sub * 8u);
+        unsigned uq0 = *(const unsigned*)(ub + 4u + sub * 8u);
+        unsigned uq1 = *(const unsigned*)(ub + 8u + sub * 8u);
         unsigned elem = sidx << 4;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            unsigned gbyte = gq[j];
-            unsigned ubyte = uq[j];
-            float g0 = __uint_as_float(scoria_lut16(e2m1_lut, gbyte & 0x0Fu));
-            float g1 = __uint_as_float(scoria_lut16(e2m1_lut, gbyte >> 4));
-            float u0 = __uint_as_float(scoria_lut16(e2m1_lut, ubyte & 0x0Fu));
-            float u1 = __uint_as_float(scoria_lut16(e2m1_lut, ubyte >> 4));
-            for (unsigned t = 0; t < n_pos; ++t) {
-                unsigned p = direct ? (blockIdx.y)
-                                    : assign_pos[(size_t)expert * m + j0 + t];
-                const float* xp = x + (size_t)p * k + elem;
-                gacc[t] += g0 * gd * xp[j];
-                gacc[t] += g1 * gd * xp[j + 8];
-                uacc[t] += u0 * ud * xp[j];
-                uacc[t] += u1 * ud * xp[j + 8];
-            }
+        for (unsigned t = 0; t < n_pos; ++t) {
+            unsigned p = direct ? (blockIdx.y)
+                                : assign_pos[(size_t)expert * m + j0 + t];
+            const float* xp = x + (size_t)p * k + elem;
+            float4 x0 = *(const float4*)(xp);
+            float4 x1 = *(const float4*)(xp + 4);
+            float4 x2 = *(const float4*)(xp + 8);
+            float4 x3 = *(const float4*)(xp + 12);
+            gacc[t] = fmaf(gd, scoria_nvfp4_dot_sub16(gq0, gq1, x0, x1, x2, x3, e2m1_lut), gacc[t]);
+            uacc[t] = fmaf(ud, scoria_nvfp4_dot_sub16(uq0, uq1, x0, x1, x2, x3, e2m1_lut), uacc[t]);
         }
     }
 
-    float sum_g[8];
-    float sum_u[8];
-    #pragma unroll
-    for (int t = 0; t < 8; ++t) {
-        sum_g[t] = scoria_wave_sum(gacc[t]);
-        sum_u[t] = scoria_wave_sum(uacc[t]);
-    }
-    if (lane == 0) {
-        float scale = outer[expert];
-        for (unsigned t = 0; t < n_pos; ++t) {
+    float scale = outer[expert];
+    for (unsigned t = 0; t < n_pos; ++t) {
+        float sum_g = scoria_wave_sum(gacc[t]);
+        float sum_u = scoria_wave_sum(uacc[t]);
+        if (lane == 0u) {
             unsigned a = act0 + t;
             act[(size_t)a * ff + row] =
-                scoria_swiglu(sum_g[t] * scale, sum_u[t] * scale, gate_cap, up_cap);
+                scoria_swiglu(sum_g * scale, sum_u * scale, gate_cap, up_cap);
         }
     }
 }
@@ -4981,27 +5172,24 @@ extern "C" __global__ void moe_down_nvfp4(const unsigned char* __restrict__ weig
         unsigned sub = sidx & 3u;
         const unsigned char* wb = w_row + (size_t)blk_i * 36u;
         float wd = active ? scoria_ue4m3_bits(wb[sub]) : 0.0f;
-        const unsigned char* wq = wb + 4u + sub * 8u;
+        unsigned wq0 = *(const unsigned*)(wb + 4u + sub * 8u);
+        unsigned wq1 = *(const unsigned*)(wb + 8u + sub * 8u);
         unsigned elem = sidx << 4;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            unsigned byte = wq[j];
-            float w0 = __uint_as_float(scoria_lut16(e2m1_lut, byte & 0x0Fu));
-            float w1 = __uint_as_float(scoria_lut16(e2m1_lut, byte >> 4));
-            for (unsigned t = 0; t < n_pos; ++t) {
-                unsigned a = act0 + t;
-                const float* ap = act + (size_t)a * k + elem;
-                acc[t] += w0 * wd * ap[j];
-                acc[t] += w1 * wd * ap[j + 8];
-            }
+        for (unsigned t = 0; t < n_pos; ++t) {
+            unsigned a = act0 + t;
+            const float* ap = act + (size_t)a * k + elem;
+            float4 x0 = *(const float4*)(ap);
+            float4 x1 = *(const float4*)(ap + 4);
+            float4 x2 = *(const float4*)(ap + 8);
+            float4 x3 = *(const float4*)(ap + 12);
+            acc[t] = fmaf(wd, scoria_nvfp4_dot_sub16(wq0, wq1, x0, x1, x2, x3, e2m1_lut), acc[t]);
         }
     }
     float scale = outer[expert];
-    #pragma unroll
-    for (int t = 0; t < 8; ++t) {
+    for (unsigned t = 0; t < n_pos; ++t) {
         float sum = scoria_wave_sum(acc[t]);
-        if (lane == 0 && t < n_pos) {
-            down[(size_t)(act0 + (unsigned)t) * n_out + row] = sum * scale;
+        if (lane == 0u) {
+            down[(size_t)(act0 + t) * n_out + row] = sum * scale;
         }
     }
 }
@@ -5027,91 +5215,6 @@ extern "C" __global__ void inkling2_moe_reduce_f32(const float* __restrict__ dow
         acc += weights[idx] * down[(size_t)a * n_embd + i];
     }
     out[(size_t)p * n_embd + i] = acc;
-}
-
-// `Inkling2LoopMessageGate`: `(1 - tanh(forget(z))) * hidden + tanh(gain(z)) * message`
-// with `z = down([rmsnorm(hidden); rmsnorm(message)])`.
-//
-// Every loop pass after the first applies four of these per loop layer -- 72 per token in
-// this checkpoint -- and each was ~0.47 ms of scalar host arithmetic (rmsnorm of two 2304
-// vectors, a 64 x 4608 projection and two 2304 x 64 projections). One workgroup of 256
-// threads does the whole gate: two block reductions for the RMS scales, one thread per
-// latent for `z`, then one thread per output element for the forget/gain mix.
-//
-// `rank` must be <= 128 (the shared `z` array); the caller checks.
-extern "C" __global__ void inkling2_msg_gate_f32(const float* __restrict__ down,
-                                                  const float* __restrict__ forget,
-                                                  const float* __restrict__ gain,
-                                                  const float* __restrict__ hidden,
-                                                  const float* __restrict__ message,
-                                                  float* __restrict__ out,
-                                                  unsigned n_embd,
-                                                  unsigned rank,
-                                                  float eps,
-                                                  unsigned m) {
-    // One position per block: `blockIdx.y` selects the (hidden, message, out) triple, so a
-    // chunk applies every position's gate in one launch instead of one launch per position.
-    unsigned p = blockIdx.y;
-    if (p >= m) return;
-    hidden += (size_t)p * n_embd;
-    message += (size_t)p * n_embd;
-    out += (size_t)p * n_embd;
-    __shared__ float s_z[128];
-    __shared__ float s_h[256];
-    __shared__ float s_m[256];
-    unsigned tid = threadIdx.x;
-    unsigned nthr = blockDim.x;
-
-    float ss_h = 0.0f;
-    float ss_m = 0.0f;
-    for (unsigned i = tid; i < n_embd; i += nthr) {
-        float v = hidden[i];
-        float w = message[i];
-        ss_h += v * v;
-        ss_m += w * w;
-    }
-    s_h[tid] = ss_h;
-    s_m[tid] = ss_m;
-    __syncthreads();
-    for (unsigned stride = nthr >> 1; stride > 0u; stride >>= 1) {
-        if (tid < stride) {
-            s_h[tid] += s_h[tid + stride];
-            s_m[tid] += s_m[tid + stride];
-        }
-        __syncthreads();
-    }
-    float inv_h = rsqrtf(s_h[0] / (float)n_embd + eps);
-    float inv_m = rsqrtf(s_m[0] / (float)n_embd + eps);
-
-    // z = down . [norm(hidden); norm(message)]. One warp per latent with a wave reduction:
-    // with one thread per latent, a single block ran `rank` serial 2*n_embd dot products on
-    // `rank` lanes, which is a latency-bound 0.1 ms per gate and dominated a device visit.
-    unsigned n_warps = nthr / 32u;
-    unsigned warp = tid / 32u;
-    unsigned lane = tid & 31u;
-    for (unsigned r = warp; r < rank; r += n_warps) {
-        const float* row = down + (size_t)r * 2u * n_embd;
-        float acc = 0.0f;
-        for (unsigned i = lane; i < n_embd; i += 32u) {
-            acc += row[i] * (hidden[i] * inv_h);
-            acc += row[n_embd + i] * (message[i] * inv_m);
-        }
-        acc = scoria_wave_sum(acc);
-        if (lane == 0u) s_z[r] = acc;
-    }
-    __syncthreads();
-
-    for (unsigned i = tid; i < n_embd; i += nthr) {
-        const float* fr = forget + (size_t)i * rank;
-        const float* gr = gain + (size_t)i * rank;
-        float fz = 0.0f;
-        float gz = 0.0f;
-        for (unsigned r = 0; r < rank; ++r) {
-            fz += fr[r] * s_z[r];
-            gz += gr[r] * s_z[r];
-        }
-        out[i] = (1.0f - tanhf(fz)) * hidden[i] + tanhf(gz) * message[i];
-    }
 }
 
 // The message gate split in two so its 1.2 MB `down` matrix is read by `rank` CUs instead of
@@ -5308,65 +5411,6 @@ extern "C" __global__ void inkling2_msg_gate_apply_f32(const float* __restrict__
 // them to the host and running 24 heads of scalar dot products there.
 // ---------------------------------------------------------------------------------------
 
-// `scaled_l2_clip(x * scale, threshold) * tau`: the per-head Q preparation, fused. One wave
-// per head, four elements per lane, matching `inkling2_attn::scaled_l2_clip` then the
-// log-scale multiply.
-extern "C" __global__ void inkling2_q_prep_f32(float* __restrict__ q,
-                                               const float* __restrict__ scale,
-                                               unsigned n_heads,
-                                               unsigned head_dim,
-                                               float threshold,
-                                               float tau) {
-    unsigned h = blockIdx.x;
-    if (h >= n_heads) return;
-    unsigned lane = threadIdx.x;
-    float* vec = q + (size_t)h * head_dim;
-    const float* sc = scale ? scale + (size_t)h * head_dim : nullptr;
-    float local[4];
-    float ss = 0.0f;
-    #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
-        float v = (d < head_dim) ? vec[d] : 0.0f;
-        if (d < head_dim && sc != nullptr) v *= sc[d];
-        local[e] = v;
-        ss += v * v;
-    }
-    float norm = sqrtf(scoria_wave_sum(ss));
-    float factor = fminf(threshold / (norm + 1e-6f), 1.0f) * tau;
-    #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
-        if (d < head_dim) vec[d] = local[e] * factor;
-    }
-}
-
-// The **dynamic** 4-tap causal convolution: static taps plus per-KV-head taps projected from
-// the same input, scaled by `1/sqrt(2*kernel+1)` = 1/3. Mirrors
-// `inkling2_attn::short_conv1d_4tap_dynamic`, including the tap order (tap 0 multiplies the
-// oldest input).
-extern "C" __global__ void inkling2_conv4_dyn_f32(float* __restrict__ x,
-                                                 const float* __restrict__ static_w,
-                                                 const float* __restrict__ dyn,
-                                                 float* __restrict__ cache,
-                                                 unsigned channels,
-                                                 unsigned head_dim) {
-    unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= channels) return;
-    float current = x[c];
-    float lag1 = cache[c];
-    float lag2 = cache[channels + c];
-    float lag3 = cache[2u * channels + c];
-    const float* s = static_w + (size_t)c * 4u;
-    const float* d = dyn + (size_t)(c / head_dim) * 4u;
-    float acc = (s[0] + d[0]) * lag3 + (s[1] + d[1]) * lag2 + (s[2] + d[2]) * lag1 +
-                (s[3] + d[3]) * current;
-    cache[2u * channels + c] = lag2;
-    cache[channels + c] = lag1;
-    cache[c] = current;
-    x[c] = (acc + current) * 0.3333333333333333f;
-}
-
 // Relative-position bias for one query position against the `n_k` visible keys starting at
 // absolute key index `first`:
 //   bias[h][i] = rel_states[h] . bank[.., dist] with dist = pos - (first + i),
@@ -5411,120 +5455,6 @@ extern "C" __global__ void inkling2_rel_bias_f32(const float* __restrict__ rel_s
         for (unsigned r = 0; r < d_rel; ++r) acc += rs[r] * bank[r];
         row[i] = acc;
     }
-}
-
-// Decode attention over a **ring** KV cache: `slot = capacity ? t % capacity : t`, so a
-// windowed visit stores only its window and a full-history visit keeps everything. The
-// visible set is `[first, pos]` intersected with `pos - t < window`, and the bias row is
-// indexed by the offset within that set, exactly like `decode_head_in_cache`.
-extern "C" __global__ void inkling2_attn_decode_ring_f32(const float* __restrict__ q,
-                                                         const float* __restrict__ k_cache,
-                                                         const float* __restrict__ v_cache,
-                                                         const float* __restrict__ bias,
-                                                         const float* __restrict__ sink,
-                                                         float* __restrict__ out,
-                                                         const unsigned* __restrict__ pos_in,
-                                                         unsigned n_heads,
-                                                         unsigned n_kv_heads,
-                                                         unsigned head_dim,
-                                                         unsigned window,
-                                                         unsigned capacity,
-                                                         unsigned nk_stride) {
-    unsigned q_head = blockIdx.x;
-    if (q_head >= n_heads) return;
-    unsigned lane = threadIdx.x;
-    if (lane >= SCORIA_WAVE_SIZE) return;
-    unsigned pos = *pos_in;
-    // `window == 0 && capacity == 0` means unbounded history (`span` is then effectively
-    // infinite); with a ring it is the ring's width.
-    unsigned span = window ? window : (capacity ? capacity : 0xFFFFFFFFu);
-    unsigned first = (pos + 1 > span) ? (pos + 1 - span) : 0u;
-    unsigned n_k = pos + 1 - first;
-    if (n_k > nk_stride) n_k = nk_stride;
-
-    unsigned kv_group = n_heads / n_kv_heads;
-    unsigned kv_head = q_head / kv_group;
-    float scale = rsqrtf((float)head_dim);
-
-    float q_r[4];
-    float acc[4];
-    #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
-        q_r[e] = (d < head_dim) ? q[(size_t)q_head * head_dim + d] : 0.0f;
-        acc[e] = 0.0f;
-    }
-
-    float sink_v = sink[q_head];
-    float m_i = sink_v;
-    float l_i = 1.0f;
-    const float* bias_row = bias + (size_t)q_head * nk_stride;
-
-    for (unsigned t = first; t <= pos; ++t) {
-        if (window != 0u && (pos - t) >= window) continue;
-        unsigned slot = capacity ? (t % capacity) : t;
-        unsigned bi = t - first;
-        if (bi >= n_k) break;
-        const float* k_ptr = k_cache + ((size_t)slot * n_kv_heads + kv_head) * head_dim;
-        float dot = 0.0f;
-        #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
-            if (d < head_dim) dot += q_r[e] * k_ptr[d];
-        }
-        float score = scoria_wave_sum(dot) * scale + bias_row[bi];
-        float m_new = fmaxf(m_i, score);
-        float alpha = expf(m_i - m_new);
-        float beta = expf(score - m_new);
-        l_i = l_i * alpha + beta;
-        const float* v_ptr = v_cache + ((size_t)slot * n_kv_heads + kv_head) * head_dim;
-        #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
-            if (d < head_dim) acc[e] = acc[e] * alpha + beta * v_ptr[d];
-        }
-        m_i = m_new;
-    }
-
-    float inv_l = (l_i > 0.0f) ? 1.0f / l_i : 0.0f;
-    #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-        unsigned d = lane + (unsigned)e * SCORIA_WAVE_SIZE;
-        if (d < head_dim) out[(size_t)q_head * head_dim + d] = acc[e] * inv_l;
-    }
-}
-
-// `attn[i] *= sigmoid(gate[i])`, the output gate, in place.
-extern "C" __global__ void inkling2_mul_sigmoid_f32(float* __restrict__ attn,
-                                                    const float* __restrict__ gate,
-                                                    unsigned n) {
-    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    attn[i] *= 1.0f / (1.0f + expf(-gate[i]));
-}
-
-// `scaled_l2_clip(rel * scale, threshold) * tau`: the relative-state preparation. Same shape
-// as `inkling2_q_prep_f32` but per head there are `d_rel` values (16 in this checkpoint), not
-// `head_dim`, so one lane owns one element and the rest of the wave is idle by construction.
-extern "C" __global__ void inkling2_rel_prep_f32(float* __restrict__ rel,
-                                                  const float* __restrict__ scale,
-                                                  unsigned n_heads,
-                                                  unsigned d_rel,
-                                                  float threshold,
-                                                  float tau) {
-    unsigned h = blockIdx.x;
-    if (h >= n_heads) return;
-    unsigned lane = threadIdx.x;
-    float* vec = rel + (size_t)h * d_rel;
-    // Every lane must reach the wave reduction: returning early for `lane >= d_rel` leaves
-    // the shuffle with inactive participants and the norm comes out wrong (this cost 0.9 in
-    // the logits). Out-of-range lanes contribute zero and write nothing.
-    bool active = lane < d_rel;
-    float v = active ? vec[lane] : 0.0f;
-    if (active && scale != nullptr) v *= scale[(size_t)h * d_rel + lane];
-    float norm = sqrtf(scoria_wave_sum(v * v));
-    float factor = fminf(threshold / (norm + 1e-6f), 1.0f) * tau;
-    if (active) vec[lane] = v * factor;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -6012,12 +5942,14 @@ extern "C" __global__ void inkling2_kv_finalize_f32(float* __restrict__ x,
                                                     float clip,
                                                     float eps,
                                                     float* __restrict__ ring,
-                                                    unsigned k_off,
-                                                    unsigned v_off) {
+                                                    const unsigned* __restrict__ pos_in,
+                                                    unsigned capacity,
+                                                    unsigned sliding) {
     unsigned h = blockIdx.x;
     if (h >= n_kv) return;
     unsigned arm = blockIdx.y;
     unsigned lane = threadIdx.x;
+    if (lane >= SCORIA_WAVE_SIZE) return;
     float* vec = x + (size_t)arm * (size_t)n_kv * head_dim + (size_t)h * head_dim;
     float ss = 0.0f;
     for (unsigned d = lane; d < head_dim; d += SCORIA_WAVE_SIZE) {
@@ -6032,7 +5964,11 @@ extern "C" __global__ void inkling2_kv_finalize_f32(float* __restrict__ x,
         float inv = 1.0f / sqrtf(sum / (float)head_dim + eps);
         for (unsigned d = lane; d < head_dim; d += SCORIA_WAVE_SIZE) vec[d] *= inv;
     }
-    float* dst = ring + (size_t)(arm ? v_off : k_off) + (size_t)h * head_dim;
+    unsigned pos = *pos_in;
+    unsigned slot = (sliding && capacity) ? (pos % capacity) : pos;
+    size_t kv_dim = (size_t)n_kv * head_dim;
+    size_t off = (arm ? (size_t)capacity * kv_dim : 0u) + (size_t)slot * kv_dim;
+    float* dst = ring + off + (size_t)h * head_dim;
     for (unsigned d = lane; d < head_dim; d += SCORIA_WAVE_SIZE) dst[d] = vec[d];
 }
 
@@ -6379,20 +6315,22 @@ extern "C" __global__ void inkling2_kv_append_ring_chunk(const float* __restrict
 // which is the oracle. One workgroup per query; the per-snapshot RMS scales are recomputed by
 // every query block (deterministic and cheap next to the dots) so that no state has to be
 // carried between launches, which is what makes this capturable.
-extern "C" __global__ void inkling2_block_attn_f32(const float* __restrict__ queries,
-                                                    const float* __restrict__ blocks,
-                                                    const float* __restrict__ partial,
-                                                    float* __restrict__ out,
-                                                    unsigned n_q,
-                                                    unsigned n_blocks,
-                                                    unsigned n_embd,
-                                                    float eps) {
+extern "C" __global__ __launch_bounds__(256) void inkling2_block_attn_f32(
+    const float* __restrict__ queries,
+    const float* __restrict__ blocks,
+    const float* __restrict__ partial,
+    float* __restrict__ out,
+    unsigned n_q,
+    unsigned n_blocks,
+    unsigned n_embd,
+    float eps) {
     // One slot per thread: the reduction is a whole-block tree, so `s_ss[tid]` is indexed by
     // the thread id, not by the snapshot. Sizing these 8 (one per snapshot) wrote past the
     // arrays and corrupted the weights.
     __shared__ float s_ss[256];
     __shared__ float s_dot[256];
     __shared__ float s_w[9];
+    __shared__ float s_inv[8];
     unsigned qi = blockIdx.x;
     if (qi >= n_q || n_blocks + 1u > 8u) return;
     unsigned tid = threadIdx.x;
@@ -6400,57 +6338,34 @@ extern "C" __global__ void inkling2_block_attn_f32(const float* __restrict__ que
     unsigned nb = n_blocks + 1u;
     const float* q = queries + (size_t)qi * n_embd;
 
-    // Sum of squares of every snapshot, then its inverse RMS.
-    float ss[8];
-    #pragma unroll
-    for (int b = 0; b < 8; ++b) ss[b] = 0.0f;
-    for (unsigned i = tid; i < n_embd; i += nthr) {
-        float v = partial[i];
-        ss[n_blocks] += v * v;
-        for (unsigned b = 0; b < n_blocks; ++b) {
-            float w = blocks[(size_t)b * n_embd + i];
-            ss[b] += w * w;
+    float scale = rsqrtf((float)n_embd);
+    for (unsigned b = 0; b < nb; ++b) {
+        const float* src = (b < n_blocks) ? (blocks + (size_t)b * n_embd) : partial;
+        float sq = 0.0f;
+        for (unsigned i = tid; i < n_embd; i += nthr) {
+            float v = src[i];
+            sq += v * v;
         }
-    }
-    #pragma unroll
-    for (int b = 0; b < 8; ++b) {
-        // Reduce one snapshot at a time through the shared array.
-        s_ss[tid] = ss[b];
+        s_ss[tid] = sq;
         __syncthreads();
         for (unsigned stride = nthr >> 1; stride > 0u; stride >>= 1) {
             if (tid < stride) s_ss[tid] += s_ss[tid + stride];
             __syncthreads();
         }
-        ss[b] = s_ss[0];
-        __syncthreads();
-    }
-
-    float scale = rsqrtf((float)n_embd);
-    #pragma unroll
-    for (int b = 0; b < 8; ++b) {
-        float inv = rsqrtf(ss[b] / (float)n_embd + eps);
+        float inv = rsqrtf(s_ss[0] / (float)n_embd + eps);
+        if (tid == 0) s_inv[b] = inv;
         float dot = 0.0f;
-        if ((unsigned)b < n_blocks) {
-            for (unsigned i = tid; i < n_embd; i += nthr) {
-                dot += q[i] * blocks[(size_t)b * n_embd + i] * inv;
-            }
-        } else if ((unsigned)b == n_blocks) {
-            for (unsigned i = tid; i < n_embd; i += nthr) {
-                dot += q[i] * partial[i] * inv;
-            }
+        for (unsigned i = tid; i < n_embd; i += nthr) {
+            dot += q[i] * src[i] * inv;
         }
-        if ((unsigned)b <= n_blocks) {
-            s_dot[tid] = dot;
-            __syncthreads();
-            for (unsigned stride = nthr >> 1; stride > 0u; stride >>= 1) {
-                if (tid < stride) s_dot[tid] += s_dot[tid + stride];
-                __syncthreads();
-            }
-            dot = s_dot[0];
-            __syncthreads();
-            if (tid == 0) s_w[b] = dot * scale;
+        s_dot[tid] = dot;
+        __syncthreads();
+        for (unsigned stride = nthr >> 1; stride > 0u; stride >>= 1) {
+            if (tid < stride) s_dot[tid] += s_dot[tid + stride];
             __syncthreads();
         }
+        if (tid == 0) s_w[b] = s_dot[0] * scale;
+        __syncthreads();
     }
 
     if (tid == 0) {
@@ -6468,9 +6383,9 @@ extern "C" __global__ void inkling2_block_attn_f32(const float* __restrict__ que
 
     float* o = out + (size_t)qi * n_embd;
     for (unsigned i = tid; i < n_embd; i += nthr) {
-        float acc = s_w[n_blocks] * partial[i] * rsqrtf(ss[n_blocks] / (float)n_embd + eps);
+        float acc = s_w[n_blocks] * partial[i] * s_inv[n_blocks];
         for (unsigned b = 0; b < n_blocks; ++b) {
-            acc += s_w[b] * blocks[(size_t)b * n_embd + i] * rsqrtf(ss[b] / (float)n_embd + eps);
+            acc += s_w[b] * blocks[(size_t)b * n_embd + i] * s_inv[b];
         }
         o[i] = acc;
     }

@@ -13,3 +13,4 @@ scoria-engine = { path = "../engine" }
 scoria-gguf = { path = "../gguf" }
 scoria-hip-rt = { path = "../hip-rt" }
 scoria-kernels = { path = "../kernels" }
+scoria-serve = { path = "../serve" }

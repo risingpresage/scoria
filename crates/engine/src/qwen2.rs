@@ -13,64 +13,6 @@ use crate::{
 
 pub type LayerTap<'a> = &'a mut dyn FnMut(&str, &[f32]);
 
-trait KernelArg {
-    fn as_arg_ptr(&mut self) -> *mut c_void;
-}
-
-impl KernelArg for *mut c_void {
-    #[inline(always)]
-    fn as_arg_ptr(&mut self) -> *mut c_void {
-        (self as *mut *mut c_void) as *mut c_void
-    }
-}
-
-impl KernelArg for u32 {
-    #[inline(always)]
-    fn as_arg_ptr(&mut self) -> *mut c_void {
-        (self as *mut u32) as *mut c_void
-    }
-}
-
-impl KernelArg for f32 {
-    #[inline(always)]
-    fn as_arg_ptr(&mut self) -> *mut c_void {
-        (self as *mut f32) as *mut c_void
-    }
-}
-
-macro_rules! hip_launch {
-    ($ctx:expr, $stream:expr, $handle:expr, $grid:expr, $block:expr; $($val:expr),+ $(,)?) => {{
-        hip_launch!(@step $ctx, $stream, $handle, $grid, $block, 0u32; []; $($val),+)
-    }};
-    (@step $ctx:expr, $stream:expr, $handle:expr, $grid:expr, $block:expr, $smem:expr; [$($ptr:ident),*]; $head:expr, $($tail:expr),+) => {{
-        let mut arg = $head;
-        let ptr = KernelArg::as_arg_ptr(&mut arg);
-        hip_launch!(@step $ctx, $stream, $handle, $grid, $block, $smem; [$($ptr,)* ptr]; $($tail),+)
-    }};
-    (@step $ctx:expr, $stream:expr, $handle:expr, $grid:expr, $block:expr, $smem:expr; [$($ptr:ident),*]; $last:expr) => {{
-        let mut arg = $last;
-        let ptr = KernelArg::as_arg_ptr(&mut arg);
-        let mut args = [$($ptr,)* ptr];
-        unsafe {
-            $ctx.infer_module.launch_handle(
-                $handle,
-                $grid,
-                $block,
-                $smem,
-                $stream,
-                &mut args,
-            )
-        }
-    }};
-}
-
-/// Like [`hip_launch!`] but with an explicit dynamic shared-memory size.
-macro_rules! hip_launch_smem {
-    ($ctx:expr, $stream:expr, $handle:expr, $grid:expr, $block:expr, $smem:expr; $($val:expr),+ $(,)?) => {{
-        hip_launch!(@step $ctx, $stream, $handle, $grid, $block, $smem; []; $($val),+)
-    }};
-}
-
 pub struct GpuTensor {
     pub id: u64,
     pub buf: DeviceBuf,
@@ -627,7 +569,7 @@ impl Qwen2Model {
     }
 
     /// One forward pass over `m` tokens already staged in `scratch.token_ids` and
-    /// `scratch.pos`. Free of host synchronisation, so it is capture-safe.
+    /// `scratch.pos`. Free of host synchronisation when `prof` is `None`, so it is capture-safe.
     fn run_layers(
         &mut self,
         ctx: &EngineContext,
@@ -635,21 +577,64 @@ impl Qwen2Model {
         is_last_chunk: bool,
         tap: &mut Option<LayerTap<'_>>,
     ) -> HipResult<()> {
+        self.run_layers_inner(ctx, m, is_last_chunk, tap, None)
+    }
+
+    fn run_layers_inner(
+        &mut self,
+        ctx: &EngineContext,
+        m: usize,
+        is_last_chunk: bool,
+        tap: &mut Option<LayerTap<'_>>,
+        mut prof: Option<&mut DecodeProfile>,
+    ) -> HipResult<()> {
+        let prof_events = if prof.is_some() {
+            Some((HipEvent::new()?, HipEvent::new()?))
+        } else {
+            None
+        };
+        macro_rules! timed {
+            ($field:ident, $body:expr) => {{
+                if let (Some(p), Some((e0, e1))) = (prof.as_deref_mut(), prof_events.as_ref()) {
+                    e0.record(&self.stream)?;
+                    $body?;
+                    e1.record(&self.stream)?;
+                    e1.synchronize()?;
+                    p.$field += HipEvent::elapsed_ms(e0, e1)? as f64;
+                } else {
+                    $body?;
+                }
+            }};
+        }
+
         let steps = self.graph.expand_steps();
         let q_dim = self.config.n_heads * self.config.head_dim;
         let kv_dim = self.config.n_kv_heads * self.config.head_dim;
 
         {
             let embd = self.store.get(self.token_embd);
-            launch_embed(
-                ctx,
-                &self.stream,
-                embd,
-                self.scratch.token_ids.as_ptr(),
-                self.scratch.hidden.as_ptr(),
-                m,
-                self.config.n_embd,
-            )?;
+            timed!(other_ms, {
+                let handle = match embd.ggml_type {
+                    GgmlType::F32 => ctx.infer.embed_f32,
+                    GgmlType::F16 => ctx.infer.embed_f16,
+                    GgmlType::Q8_0 => ctx.infer.embed_q8_0,
+                    GgmlType::Q4K => ctx.infer.embed_q4_k,
+                    GgmlType::Q6K => ctx.infer.embed_q6_k,
+                    other => panic!("unsupported embedding type {:?}", other),
+                };
+                hip_launch!(
+                    ctx,
+                    &self.stream,
+                    handle,
+                    [m as u32, 1, 1],
+                    [256, 1, 1];
+                    embd.buf.as_ptr(),
+                    self.scratch.token_ids.as_ptr(),
+                    self.scratch.hidden.as_ptr(),
+                    m as u32,
+                    self.config.n_embd as u32
+                )
+            });
 
             let n_steps = steps.len();
             for (step_idx, step) in steps.iter().enumerate() {
@@ -657,16 +642,19 @@ impl Qwen2Model {
                 let lw = &self.layers[l];
 
                 if step_idx == 0 {
-                    launch_rmsnorm(
-                        ctx,
-                        &self.stream,
-                        self.scratch.hidden.as_ptr(),
-                        self.store.get(lw.attn_norm).buf.as_ptr(),
-                        self.scratch.normed.as_ptr(),
-                        m,
-                        self.config.n_embd,
-                        self.config.rms_eps,
-                    )?;
+                    timed!(
+                        rmsnorm_ms,
+                        launch_rmsnorm(
+                            ctx,
+                            &self.stream,
+                            self.scratch.hidden.as_ptr(),
+                            self.store.get(lw.attn_norm).buf.as_ptr(),
+                            self.scratch.normed.as_ptr(),
+                            m,
+                            self.config.n_embd,
+                            self.config.rms_eps,
+                        )
+                    );
                 }
                 maybe_tap(
                     tap,
@@ -697,13 +685,16 @@ impl Qwen2Model {
                     && self.config.n_embd.is_multiple_of(256)
                     && [w_q, w_k, w_v].iter().any(|w| w.ggml_type == GgmlType::Q4K);
                 if use_q8_qkv {
-                    launch_quantize_q8_1(
-                        ctx,
-                        &self.stream,
-                        self.scratch.normed.as_ptr(),
-                        self.scratch.x_q8_1.as_ptr(),
-                        self.config.n_embd,
-                    )?;
+                    timed!(
+                        gemv_other_ms,
+                        launch_quantize_q8_1(
+                            ctx,
+                            &self.stream,
+                            self.scratch.normed.as_ptr(),
+                            self.scratch.x_q8_1.as_ptr(),
+                            self.config.n_embd,
+                        )
+                    );
                 }
 
                 for (wt, bias_p, out_p, out_dim) in [
@@ -716,28 +707,49 @@ impl Qwen2Model {
                         && wt.ggml_type == GgmlType::Q4K
                         && self.config.n_embd.is_multiple_of(256)
                     {
-                        launch_linear_q4_k_q8_1(
-                            ctx,
-                            &self.stream,
-                            wt.buf.as_ptr(),
-                            self.scratch.x_q8_1.as_ptr(),
-                            bias_p,
-                            out_p,
-                            out_dim,
-                            self.config.n_embd,
-                        )?;
+                        timed!(
+                            gemv_other_ms,
+                            launch_linear_q4_k_q8_1(
+                                ctx,
+                                &self.stream,
+                                wt.buf.as_ptr(),
+                                self.scratch.x_q8_1.as_ptr(),
+                                bias_p,
+                                out_p,
+                                out_dim,
+                                self.config.n_embd,
+                            )
+                        );
+                    } else if wt.ggml_type == GgmlType::Q6K {
+                        timed!(
+                            q6k_ms,
+                            launch_linear(
+                                ctx,
+                                &self.stream,
+                                wt,
+                                self.scratch.normed.as_ptr(),
+                                bias_p,
+                                out_p,
+                                m,
+                                out_dim,
+                                self.config.n_embd,
+                            )
+                        );
                     } else {
-                        launch_linear(
-                            ctx,
-                            &self.stream,
-                            wt,
-                            self.scratch.normed.as_ptr(),
-                            bias_p,
-                            out_p,
-                            m,
-                            out_dim,
-                            self.config.n_embd,
-                        )?;
+                        timed!(
+                            gemv_other_ms,
+                            launch_linear(
+                                ctx,
+                                &self.stream,
+                                wt,
+                                self.scratch.normed.as_ptr(),
+                                bias_p,
+                                out_p,
+                                m,
+                                out_dim,
+                                self.config.n_embd,
+                            )
+                        );
                     }
                 }
 
@@ -754,27 +766,30 @@ impl Qwen2Model {
                         .attn_k_norm
                         .map(|i| self.store.get(i).buf.as_ptr())
                         .unwrap_or(ptr::null_mut());
-                    launch_qk_norm_rope_kv(
-                        ctx,
-                        &self.stream,
-                        self.scratch.q.as_ptr(),
-                        self.scratch.k.as_ptr(),
-                        self.scratch.v.as_ptr(),
-                        qn_ptr,
-                        kn_ptr,
-                        kv.k,
-                        kv.v,
-                        kv.k_scale,
-                        kv.v_scale,
-                        self.scratch.pos.as_ptr(),
-                        m,
-                        self.config.n_heads,
-                        self.config.n_kv_heads,
-                        self.config.head_dim,
-                        self.config.rope_freq_base,
-                        self.config.rms_eps,
-                        self.kv_dtype,
-                    )?;
+                    timed!(
+                        other_ms,
+                        launch_qk_norm_rope_kv(
+                            ctx,
+                            &self.stream,
+                            self.scratch.q.as_ptr(),
+                            self.scratch.k.as_ptr(),
+                            self.scratch.v.as_ptr(),
+                            qn_ptr,
+                            kn_ptr,
+                            kv.k,
+                            kv.v,
+                            kv.k_scale,
+                            kv.v_scale,
+                            self.scratch.pos.as_ptr(),
+                            m,
+                            self.config.n_heads,
+                            self.config.n_kv_heads,
+                            self.config.head_dim,
+                            self.config.rope_freq_base,
+                            self.config.rms_eps,
+                            self.kv_dtype,
+                        )
+                    );
                 } else {
                     if let (Some(qn), Some(kn)) = (lw.attn_q_norm, lw.attn_k_norm) {
                         launch_qk_rmsnorm(
@@ -843,22 +858,25 @@ impl Qwen2Model {
                     )?;
                 }
 
-                launch_gqa_attn(
-                    ctx,
-                    &self.stream,
-                    self.scratch.q.as_ptr(),
-                    kv.k,
-                    kv.v,
-                    kv.k_scale,
-                    kv.v_scale,
-                    self.scratch.attn_out.as_ptr(),
-                    self.scratch.pos.as_ptr(),
-                    m,
-                    self.config.n_heads,
-                    self.config.n_kv_heads,
-                    self.config.head_dim,
-                    self.kv_dtype,
-                )?;
+                timed!(
+                    attn_ms,
+                    launch_gqa_attn(
+                        ctx,
+                        &self.stream,
+                        self.scratch.q.as_ptr(),
+                        kv.k,
+                        kv.v,
+                        kv.k_scale,
+                        kv.v_scale,
+                        self.scratch.attn_out.as_ptr(),
+                        self.scratch.pos.as_ptr(),
+                        m,
+                        self.config.n_heads,
+                        self.config.n_kv_heads,
+                        self.config.head_dim,
+                        self.kv_dtype,
+                    )
+                );
 
                 let wo = self.store.get(lw.attn_output);
                 if m == 1
@@ -866,48 +884,60 @@ impl Qwen2Model {
                     && wo.ggml_type == GgmlType::Q4K
                     && q_dim.is_multiple_of(256)
                 {
-                    launch_quantize_q8_1(
-                        ctx,
-                        &self.stream,
-                        self.scratch.attn_out.as_ptr(),
-                        self.scratch.x_q8_1.as_ptr(),
-                        q_dim,
-                    )?;
-                    launch_linear_q4_k_q8_1(
-                        ctx,
-                        &self.stream,
-                        wo.buf.as_ptr(),
-                        self.scratch.x_q8_1.as_ptr(),
-                        ptr::null_mut(),
-                        self.scratch.proj_out.as_ptr(),
-                        self.config.n_embd,
-                        q_dim,
-                    )?;
+                    timed!(
+                        gemv_other_ms,
+                        launch_quantize_q8_1(
+                            ctx,
+                            &self.stream,
+                            self.scratch.attn_out.as_ptr(),
+                            self.scratch.x_q8_1.as_ptr(),
+                            q_dim,
+                        )
+                    );
+                    timed!(
+                        gemv_other_ms,
+                        launch_linear_q4_k_q8_1(
+                            ctx,
+                            &self.stream,
+                            wo.buf.as_ptr(),
+                            self.scratch.x_q8_1.as_ptr(),
+                            ptr::null_mut(),
+                            self.scratch.proj_out.as_ptr(),
+                            self.config.n_embd,
+                            q_dim,
+                        )
+                    );
                 } else {
-                    launch_linear(
-                        ctx,
-                        &self.stream,
-                        wo,
-                        self.scratch.attn_out.as_ptr(),
-                        ptr::null_mut(),
-                        self.scratch.proj_out.as_ptr(),
-                        m,
-                        self.config.n_embd,
-                        q_dim,
-                    )?;
+                    timed!(
+                        gemv_other_ms,
+                        launch_linear(
+                            ctx,
+                            &self.stream,
+                            wo,
+                            self.scratch.attn_out.as_ptr(),
+                            ptr::null_mut(),
+                            self.scratch.proj_out.as_ptr(),
+                            m,
+                            self.config.n_embd,
+                            q_dim,
+                        )
+                    );
                 }
 
-                launch_add_rmsnorm(
-                    ctx,
-                    &self.stream,
-                    self.scratch.hidden.as_ptr(),
-                    self.scratch.proj_out.as_ptr(),
-                    self.store.get(lw.ffn_norm).buf.as_ptr(),
-                    self.scratch.normed.as_ptr(),
-                    m,
-                    self.config.n_embd,
-                    self.config.rms_eps,
-                )?;
+                timed!(
+                    rmsnorm_ms,
+                    launch_add_rmsnorm(
+                        ctx,
+                        &self.stream,
+                        self.scratch.hidden.as_ptr(),
+                        self.scratch.proj_out.as_ptr(),
+                        self.store.get(lw.ffn_norm).buf.as_ptr(),
+                        self.scratch.normed.as_ptr(),
+                        m,
+                        self.config.n_embd,
+                        self.config.rms_eps,
+                    )
+                );
                 maybe_tap(
                     tap,
                     &self.stream,
@@ -924,70 +954,98 @@ impl Qwen2Model {
                     && w_up.ggml_type == GgmlType::Q4K
                     && self.config.n_embd.is_multiple_of(256)
                 {
-                    launch_quantize_q8_1(
-                        ctx,
-                        &self.stream,
-                        self.scratch.normed.as_ptr(),
-                        self.scratch.x_q8_1.as_ptr(),
-                        self.config.n_embd,
-                    )?;
-                    launch_gemv_q4_k_gate_up_silu_q8_1(
-                        ctx,
-                        &self.stream,
-                        w_gate.buf.as_ptr(),
-                        w_up.buf.as_ptr(),
-                        self.scratch.x_q8_1.as_ptr(),
-                        self.scratch.gate.as_ptr(),
-                        self.config.n_ff,
-                        self.config.n_embd,
-                    )?;
+                    timed!(
+                        gemv_other_ms,
+                        launch_quantize_q8_1(
+                            ctx,
+                            &self.stream,
+                            self.scratch.normed.as_ptr(),
+                            self.scratch.x_q8_1.as_ptr(),
+                            self.config.n_embd,
+                        )
+                    );
+                    timed!(gemv_other_ms, {
+                        let waves_per_wg = 128u32 / ctx.wave_size;
+                        hip_launch!(
+                            ctx,
+                            &self.stream,
+                            ctx.infer.gemv_q4_k_gate_up_silu_q8_1_f32,
+                            [(self.config.n_ff as u32).div_ceil(waves_per_wg), 1, 1],
+                            [128, 1, 1];
+                            w_gate.buf.as_ptr(),
+                            w_up.buf.as_ptr(),
+                            self.scratch.x_q8_1.as_ptr(),
+                            self.scratch.gate.as_ptr(),
+                            self.config.n_ff as u32,
+                            self.config.n_embd as u32
+                        )
+                    });
                 } else if m == 1
                     && fuse_gate_up_enabled()
                     && w_gate.ggml_type == GgmlType::Q4K
                     && w_up.ggml_type == GgmlType::Q4K
                     && self.config.n_embd.is_multiple_of(256)
                 {
-                    launch_gemv_q4_k_gate_up_silu(
-                        ctx,
-                        &self.stream,
-                        w_gate.buf.as_ptr(),
-                        w_up.buf.as_ptr(),
-                        self.scratch.normed.as_ptr(),
-                        self.scratch.gate.as_ptr(),
-                        self.config.n_ff,
-                        self.config.n_embd,
-                    )?;
+                    timed!(gemv_other_ms, {
+                        let waves_per_wg = 128u32 / ctx.wave_size;
+                        hip_launch!(
+                            ctx,
+                            &self.stream,
+                            ctx.infer.gemv_q4_k_gate_up_silu_f32,
+                            [(self.config.n_ff as u32).div_ceil(waves_per_wg), 1, 1],
+                            [128, 1, 1];
+                            w_gate.buf.as_ptr(),
+                            w_up.buf.as_ptr(),
+                            self.scratch.normed.as_ptr(),
+                            self.scratch.gate.as_ptr(),
+                            self.config.n_ff as u32,
+                            self.config.n_embd as u32
+                        )
+                    });
                 } else {
-                    launch_linear(
-                        ctx,
-                        &self.stream,
-                        w_gate,
-                        self.scratch.normed.as_ptr(),
-                        ptr::null_mut(),
-                        self.scratch.gate.as_ptr(),
-                        m,
-                        self.config.n_ff,
-                        self.config.n_embd,
-                    )?;
-                    launch_linear(
-                        ctx,
-                        &self.stream,
-                        w_up,
-                        self.scratch.normed.as_ptr(),
-                        ptr::null_mut(),
-                        self.scratch.up.as_ptr(),
-                        m,
-                        self.config.n_ff,
-                        self.config.n_embd,
-                    )?;
-                    launch_silu_mul(
-                        ctx,
-                        &self.stream,
-                        self.scratch.gate.as_ptr(),
-                        self.scratch.up.as_ptr(),
-                        self.scratch.gate.as_ptr(),
-                        m * self.config.n_ff,
-                    )?;
+                    timed!(
+                        gemv_other_ms,
+                        launch_linear(
+                            ctx,
+                            &self.stream,
+                            w_gate,
+                            self.scratch.normed.as_ptr(),
+                            ptr::null_mut(),
+                            self.scratch.gate.as_ptr(),
+                            m,
+                            self.config.n_ff,
+                            self.config.n_embd,
+                        )
+                    );
+                    timed!(
+                        gemv_other_ms,
+                        launch_linear(
+                            ctx,
+                            &self.stream,
+                            w_up,
+                            self.scratch.normed.as_ptr(),
+                            ptr::null_mut(),
+                            self.scratch.up.as_ptr(),
+                            m,
+                            self.config.n_ff,
+                            self.config.n_embd,
+                        )
+                    );
+                    timed!(other_ms, {
+                        let n = m * self.config.n_ff;
+                        let items = if n.is_multiple_of(4) { n / 4 } else { n };
+                        hip_launch!(
+                            ctx,
+                            &self.stream,
+                            ctx.infer.silu_mul_f32,
+                            [(items as u32).div_ceil(256), 1, 1],
+                            [256, 1, 1];
+                            self.scratch.gate.as_ptr(),
+                            self.scratch.up.as_ptr(),
+                            self.scratch.gate.as_ptr(),
+                            n as u32
+                        )
+                    });
                 }
                 let wd = self.store.get(lw.ffn_down);
                 if m == 1
@@ -995,50 +1053,77 @@ impl Qwen2Model {
                     && wd.ggml_type == GgmlType::Q4K
                     && self.config.n_ff.is_multiple_of(256)
                 {
-                    launch_quantize_q8_1(
-                        ctx,
-                        &self.stream,
-                        self.scratch.gate.as_ptr(),
-                        self.scratch.x_q8_1.as_ptr(),
-                        self.config.n_ff,
-                    )?;
-                    launch_linear_q4_k_q8_1(
-                        ctx,
-                        &self.stream,
-                        wd.buf.as_ptr(),
-                        self.scratch.x_q8_1.as_ptr(),
-                        ptr::null_mut(),
-                        self.scratch.ffn_out.as_ptr(),
-                        self.config.n_embd,
-                        self.config.n_ff,
-                    )?;
+                    timed!(
+                        gemv_other_ms,
+                        launch_quantize_q8_1(
+                            ctx,
+                            &self.stream,
+                            self.scratch.gate.as_ptr(),
+                            self.scratch.x_q8_1.as_ptr(),
+                            self.config.n_ff,
+                        )
+                    );
+                    timed!(
+                        gemv_other_ms,
+                        launch_linear_q4_k_q8_1(
+                            ctx,
+                            &self.stream,
+                            wd.buf.as_ptr(),
+                            self.scratch.x_q8_1.as_ptr(),
+                            ptr::null_mut(),
+                            self.scratch.ffn_out.as_ptr(),
+                            self.config.n_embd,
+                            self.config.n_ff,
+                        )
+                    );
+                } else if wd.ggml_type == GgmlType::Q6K {
+                    timed!(
+                        q6k_ms,
+                        launch_linear(
+                            ctx,
+                            &self.stream,
+                            wd,
+                            self.scratch.gate.as_ptr(),
+                            ptr::null_mut(),
+                            self.scratch.ffn_out.as_ptr(),
+                            m,
+                            self.config.n_embd,
+                            self.config.n_ff,
+                        )
+                    );
                 } else {
-                    launch_linear(
-                        ctx,
-                        &self.stream,
-                        wd,
-                        self.scratch.gate.as_ptr(),
-                        ptr::null_mut(),
-                        self.scratch.ffn_out.as_ptr(),
-                        m,
-                        self.config.n_embd,
-                        self.config.n_ff,
-                    )?;
+                    timed!(
+                        gemv_other_ms,
+                        launch_linear(
+                            ctx,
+                            &self.stream,
+                            wd,
+                            self.scratch.gate.as_ptr(),
+                            ptr::null_mut(),
+                            self.scratch.ffn_out.as_ptr(),
+                            m,
+                            self.config.n_embd,
+                            self.config.n_ff,
+                        )
+                    );
                 }
 
                 if step_idx + 1 < n_steps {
                     let next_l = steps[step_idx + 1].kv_key.layer_id;
-                    launch_add_rmsnorm(
-                        ctx,
-                        &self.stream,
-                        self.scratch.hidden.as_ptr(),
-                        self.scratch.ffn_out.as_ptr(),
-                        self.store.get(self.layers[next_l].attn_norm).buf.as_ptr(),
-                        self.scratch.normed.as_ptr(),
-                        m,
-                        self.config.n_embd,
-                        self.config.rms_eps,
-                    )?;
+                    timed!(
+                        rmsnorm_ms,
+                        launch_add_rmsnorm(
+                            ctx,
+                            &self.stream,
+                            self.scratch.hidden.as_ptr(),
+                            self.scratch.ffn_out.as_ptr(),
+                            self.store.get(self.layers[next_l].attn_norm).buf.as_ptr(),
+                            self.scratch.normed.as_ptr(),
+                            m,
+                            self.config.n_embd,
+                            self.config.rms_eps,
+                        )
+                    );
                     maybe_tap(
                         tap,
                         &self.stream,
@@ -1047,17 +1132,20 @@ impl Qwen2Model {
                         m * self.config.n_embd,
                     )?;
                 } else if is_last_chunk && m == 1 {
-                    launch_add_rmsnorm(
-                        ctx,
-                        &self.stream,
-                        self.scratch.hidden.as_ptr(),
-                        self.scratch.ffn_out.as_ptr(),
-                        self.store.get(self.output_norm).buf.as_ptr(),
-                        self.scratch.normed.as_ptr(),
-                        1,
-                        self.config.n_embd,
-                        self.config.rms_eps,
-                    )?;
+                    timed!(
+                        rmsnorm_ms,
+                        launch_add_rmsnorm(
+                            ctx,
+                            &self.stream,
+                            self.scratch.hidden.as_ptr(),
+                            self.scratch.ffn_out.as_ptr(),
+                            self.store.get(self.output_norm).buf.as_ptr(),
+                            self.scratch.normed.as_ptr(),
+                            1,
+                            self.config.n_embd,
+                            self.config.rms_eps,
+                        )
+                    );
                     maybe_tap(
                         tap,
                         &self.stream,
@@ -1066,13 +1154,19 @@ impl Qwen2Model {
                         m * self.config.n_embd,
                     )?;
                 } else {
-                    launch_add_inplace(
-                        ctx,
-                        &self.stream,
-                        self.scratch.hidden.as_ptr(),
-                        self.scratch.ffn_out.as_ptr(),
-                        m * self.config.n_embd,
-                    )?;
+                    timed!(other_ms, {
+                        let n = m * self.config.n_embd;
+                        hip_launch!(
+                            ctx,
+                            &self.stream,
+                            ctx.infer.add_inplace_f32,
+                            [(n as u32).div_ceil(256), 1, 1],
+                            [256, 1, 1];
+                            self.scratch.hidden.as_ptr(),
+                            self.scratch.ffn_out.as_ptr(),
+                            n as u32
+                        )
+                    });
                     maybe_tap(
                         tap,
                         &self.stream,
@@ -1109,17 +1203,20 @@ impl Qwen2Model {
                     self.config.n_embd,
                 )?;
 
-                launch_linear(
-                    ctx,
-                    &self.stream,
-                    self.store.get(self.output_weight),
-                    self.scratch.normed.as_ptr(),
-                    ptr::null_mut(),
-                    self.scratch.logits.as_ptr(),
-                    1,
-                    self.config.vocab_size,
-                    self.config.n_embd,
-                )?;
+                timed!(
+                    lm_head_ms,
+                    launch_linear(
+                        ctx,
+                        &self.stream,
+                        self.store.get(self.output_weight),
+                        self.scratch.normed.as_ptr(),
+                        ptr::null_mut(),
+                        self.scratch.logits.as_ptr(),
+                        1,
+                        self.config.vocab_size,
+                        self.config.n_embd,
+                    )
+                );
             }
         }
 
@@ -1291,450 +1388,15 @@ impl Qwen2Model {
     ) -> HipResult<DecodeProfile> {
         let mut prof = DecodeProfile::default();
         let t_wall0 = Instant::now();
-        let q_dim = self.config.n_heads * self.config.head_dim;
-        let kv_dim = self.config.n_kv_heads * self.config.head_dim;
-
-        let ev = || -> HipResult<(HipEvent, HipEvent)> { Ok((HipEvent::new()?, HipEvent::new()?)) };
-        macro_rules! timed {
-            ($field:ident, $body:expr) => {{
-                let (e0, e1) = ev()?;
-                e0.record(&self.stream)?;
-                $body?;
-                e1.record(&self.stream)?;
-                e1.synchronize()?;
-                prof.$field += HipEvent::elapsed_ms(&e0, &e1)? as f64;
-            }};
-        }
-
         let tok_bytes = token.to_le_bytes();
         self.scratch.token_ids.copy_from_host_at(0, &tok_bytes)?;
         self.write_device_pos()?;
-        let embd = self.store.get(self.token_embd);
-        timed!(
-            other_ms,
-            launch_embed(
-                ctx,
-                &self.stream,
-                embd,
-                self.scratch.token_ids.as_ptr(),
-                self.scratch.hidden.as_ptr(),
-                1,
-                self.config.n_embd,
-            )
-        );
-
-        let steps = self.graph.expand_steps();
-        let n_steps = steps.len();
-        for (step_idx, step) in steps.iter().enumerate() {
-            let l = step.kv_key.layer_id;
-            let lw = &self.layers[l];
-
-            if step_idx == 0 {
-                timed!(
-                    rmsnorm_ms,
-                    launch_rmsnorm(
-                        ctx,
-                        &self.stream,
-                        self.scratch.hidden.as_ptr(),
-                        self.store.get(lw.attn_norm).buf.as_ptr(),
-                        self.scratch.normed.as_ptr(),
-                        1,
-                        self.config.n_embd,
-                        self.config.rms_eps,
-                    )
-                );
-            }
-
-            let q_bias = lw
-                .attn_q_bias
-                .map(|i| self.store.get(i).buf.as_ptr())
-                .unwrap_or(ptr::null_mut());
-            let k_bias = lw
-                .attn_k_bias
-                .map(|i| self.store.get(i).buf.as_ptr())
-                .unwrap_or(ptr::null_mut());
-            let v_bias = lw
-                .attn_v_bias
-                .map(|i| self.store.get(i).buf.as_ptr())
-                .unwrap_or(ptr::null_mut());
-
-            let w_q = self.store.get(lw.attn_q);
-            let w_k = self.store.get(lw.attn_k);
-            let w_v = self.store.get(lw.attn_v);
-            let use_q8_qkv = q8_decode_enabled()
-                && self.config.n_embd.is_multiple_of(256)
-                && [w_q, w_k, w_v].iter().any(|w| w.ggml_type == GgmlType::Q4K);
-            if use_q8_qkv {
-                timed!(
-                    gemv_other_ms,
-                    launch_quantize_q8_1(
-                        ctx,
-                        &self.stream,
-                        self.scratch.normed.as_ptr(),
-                        self.scratch.x_q8_1.as_ptr(),
-                        self.config.n_embd,
-                    )
-                );
-            }
-            for (wt, bias_p, out_p, out_dim) in [
-                (w_q, q_bias, self.scratch.q.as_ptr(), q_dim),
-                (w_k, k_bias, self.scratch.k.as_ptr(), kv_dim),
-                (w_v, v_bias, self.scratch.v.as_ptr(), kv_dim),
-            ] {
-                if wt.ggml_type == GgmlType::Q6K {
-                    timed!(
-                        q6k_ms,
-                        launch_linear(
-                            ctx,
-                            &self.stream,
-                            wt,
-                            self.scratch.normed.as_ptr(),
-                            bias_p,
-                            out_p,
-                            1,
-                            out_dim,
-                            self.config.n_embd,
-                        )
-                    );
-                } else if q8_decode_enabled()
-                    && wt.ggml_type == GgmlType::Q4K
-                    && self.config.n_embd.is_multiple_of(256)
-                {
-                    timed!(
-                        gemv_other_ms,
-                        launch_linear_q4_k_q8_1(
-                            ctx,
-                            &self.stream,
-                            wt.buf.as_ptr(),
-                            self.scratch.x_q8_1.as_ptr(),
-                            bias_p,
-                            out_p,
-                            out_dim,
-                            self.config.n_embd,
-                        )
-                    );
-                } else {
-                    timed!(
-                        gemv_other_ms,
-                        launch_linear(
-                            ctx,
-                            &self.stream,
-                            wt,
-                            self.scratch.normed.as_ptr(),
-                            bias_p,
-                            out_p,
-                            1,
-                            out_dim,
-                            self.config.n_embd,
-                        )
-                    );
-                }
-            }
-
-            let kv = self.kv_cache.slot_ptrs(step.kv_key).unwrap();
-            let qn_ptr = lw
-                .attn_q_norm
-                .map(|i| self.store.get(i).buf.as_ptr())
-                .unwrap_or(ptr::null_mut());
-            let kn_ptr = lw
-                .attn_k_norm
-                .map(|i| self.store.get(i).buf.as_ptr())
-                .unwrap_or(ptr::null_mut());
-            timed!(
-                other_ms,
-                launch_qk_norm_rope_kv(
-                    ctx,
-                    &self.stream,
-                    self.scratch.q.as_ptr(),
-                    self.scratch.k.as_ptr(),
-                    self.scratch.v.as_ptr(),
-                    qn_ptr,
-                    kn_ptr,
-                    kv.k,
-                    kv.v,
-                    kv.k_scale,
-                    kv.v_scale,
-                    self.scratch.pos.as_ptr(),
-                    1,
-                    self.config.n_heads,
-                    self.config.n_kv_heads,
-                    self.config.head_dim,
-                    self.config.rope_freq_base,
-                    self.config.rms_eps,
-                    self.kv_dtype,
-                )
-            );
-
-            timed!(
-                attn_ms,
-                launch_gqa_attn(
-                    ctx,
-                    &self.stream,
-                    self.scratch.q.as_ptr(),
-                    kv.k,
-                    kv.v,
-                    kv.k_scale,
-                    kv.v_scale,
-                    self.scratch.attn_out.as_ptr(),
-                    self.scratch.pos.as_ptr(),
-                    1,
-                    self.config.n_heads,
-                    self.config.n_kv_heads,
-                    self.config.head_dim,
-                    self.kv_dtype,
-                )
-            );
-
-            let wo = self.store.get(lw.attn_output);
-            if q8_decode_enabled() && wo.ggml_type == GgmlType::Q4K && q_dim.is_multiple_of(256) {
-                timed!(
-                    gemv_other_ms,
-                    launch_quantize_q8_1(
-                        ctx,
-                        &self.stream,
-                        self.scratch.attn_out.as_ptr(),
-                        self.scratch.x_q8_1.as_ptr(),
-                        q_dim,
-                    )
-                );
-                timed!(
-                    gemv_other_ms,
-                    launch_linear_q4_k_q8_1(
-                        ctx,
-                        &self.stream,
-                        wo.buf.as_ptr(),
-                        self.scratch.x_q8_1.as_ptr(),
-                        ptr::null_mut(),
-                        self.scratch.proj_out.as_ptr(),
-                        self.config.n_embd,
-                        q_dim,
-                    )
-                );
-            } else {
-                timed!(
-                    gemv_other_ms,
-                    launch_linear(
-                        ctx,
-                        &self.stream,
-                        wo,
-                        self.scratch.attn_out.as_ptr(),
-                        ptr::null_mut(),
-                        self.scratch.proj_out.as_ptr(),
-                        1,
-                        self.config.n_embd,
-                        q_dim,
-                    )
-                );
-            }
-            timed!(
-                rmsnorm_ms,
-                launch_add_rmsnorm(
-                    ctx,
-                    &self.stream,
-                    self.scratch.hidden.as_ptr(),
-                    self.scratch.proj_out.as_ptr(),
-                    self.store.get(lw.ffn_norm).buf.as_ptr(),
-                    self.scratch.normed.as_ptr(),
-                    1,
-                    self.config.n_embd,
-                    self.config.rms_eps,
-                )
-            );
-
-            let w_gate = self.store.get(lw.ffn_gate);
-            let w_up = self.store.get(lw.ffn_up);
-            if q8_decode_enabled()
-                && w_gate.ggml_type == GgmlType::Q4K
-                && w_up.ggml_type == GgmlType::Q4K
-                && self.config.n_embd.is_multiple_of(256)
-            {
-                timed!(
-                    gemv_other_ms,
-                    launch_quantize_q8_1(
-                        ctx,
-                        &self.stream,
-                        self.scratch.normed.as_ptr(),
-                        self.scratch.x_q8_1.as_ptr(),
-                        self.config.n_embd,
-                    )
-                );
-                timed!(
-                    gemv_other_ms,
-                    launch_gemv_q4_k_gate_up_silu_q8_1(
-                        ctx,
-                        &self.stream,
-                        w_gate.buf.as_ptr(),
-                        w_up.buf.as_ptr(),
-                        self.scratch.x_q8_1.as_ptr(),
-                        self.scratch.gate.as_ptr(),
-                        self.config.n_ff,
-                        self.config.n_embd,
-                    )
-                );
-            } else if fuse_gate_up_enabled()
-                && w_gate.ggml_type == GgmlType::Q4K
-                && w_up.ggml_type == GgmlType::Q4K
-                && self.config.n_embd.is_multiple_of(256)
-            {
-                timed!(
-                    gemv_other_ms,
-                    launch_gemv_q4_k_gate_up_silu(
-                        ctx,
-                        &self.stream,
-                        w_gate.buf.as_ptr(),
-                        w_up.buf.as_ptr(),
-                        self.scratch.normed.as_ptr(),
-                        self.scratch.gate.as_ptr(),
-                        self.config.n_ff,
-                        self.config.n_embd,
-                    )
-                );
-            } else {
-                for (wt, out_p) in [
-                    (w_gate, self.scratch.gate.as_ptr()),
-                    (w_up, self.scratch.up.as_ptr()),
-                ] {
-                    timed!(
-                        gemv_other_ms,
-                        launch_linear(
-                            ctx,
-                            &self.stream,
-                            wt,
-                            self.scratch.normed.as_ptr(),
-                            ptr::null_mut(),
-                            out_p,
-                            1,
-                            self.config.n_ff,
-                            self.config.n_embd,
-                        )
-                    );
-                }
-                timed!(
-                    other_ms,
-                    launch_silu_mul(
-                        ctx,
-                        &self.stream,
-                        self.scratch.gate.as_ptr(),
-                        self.scratch.up.as_ptr(),
-                        self.scratch.gate.as_ptr(),
-                        self.config.n_ff,
-                    )
-                );
-            }
-            let wd = self.store.get(lw.ffn_down);
-            if wd.ggml_type == GgmlType::Q6K {
-                timed!(
-                    q6k_ms,
-                    launch_linear(
-                        ctx,
-                        &self.stream,
-                        wd,
-                        self.scratch.gate.as_ptr(),
-                        ptr::null_mut(),
-                        self.scratch.ffn_out.as_ptr(),
-                        1,
-                        self.config.n_embd,
-                        self.config.n_ff,
-                    )
-                );
-            } else if q8_decode_enabled()
-                && wd.ggml_type == GgmlType::Q4K
-                && self.config.n_ff.is_multiple_of(256)
-            {
-                timed!(
-                    gemv_other_ms,
-                    launch_quantize_q8_1(
-                        ctx,
-                        &self.stream,
-                        self.scratch.gate.as_ptr(),
-                        self.scratch.x_q8_1.as_ptr(),
-                        self.config.n_ff,
-                    )
-                );
-                timed!(
-                    gemv_other_ms,
-                    launch_linear_q4_k_q8_1(
-                        ctx,
-                        &self.stream,
-                        wd.buf.as_ptr(),
-                        self.scratch.x_q8_1.as_ptr(),
-                        ptr::null_mut(),
-                        self.scratch.ffn_out.as_ptr(),
-                        self.config.n_embd,
-                        self.config.n_ff,
-                    )
-                );
-            } else {
-                timed!(
-                    gemv_other_ms,
-                    launch_linear(
-                        ctx,
-                        &self.stream,
-                        wd,
-                        self.scratch.gate.as_ptr(),
-                        ptr::null_mut(),
-                        self.scratch.ffn_out.as_ptr(),
-                        1,
-                        self.config.n_embd,
-                        self.config.n_ff,
-                    )
-                );
-            }
-            if step_idx + 1 < n_steps {
-                let next_l = steps[step_idx + 1].kv_key.layer_id;
-                timed!(
-                    rmsnorm_ms,
-                    launch_add_rmsnorm(
-                        ctx,
-                        &self.stream,
-                        self.scratch.hidden.as_ptr(),
-                        self.scratch.ffn_out.as_ptr(),
-                        self.store.get(self.layers[next_l].attn_norm).buf.as_ptr(),
-                        self.scratch.normed.as_ptr(),
-                        1,
-                        self.config.n_embd,
-                        self.config.rms_eps,
-                    )
-                );
-            } else {
-                timed!(
-                    rmsnorm_ms,
-                    launch_add_rmsnorm(
-                        ctx,
-                        &self.stream,
-                        self.scratch.hidden.as_ptr(),
-                        self.scratch.ffn_out.as_ptr(),
-                        self.store.get(self.output_norm).buf.as_ptr(),
-                        self.scratch.normed.as_ptr(),
-                        1,
-                        self.config.n_embd,
-                        self.config.rms_eps,
-                    )
-                );
-            }
-        }
-
-        self.pos += 1;
-        timed!(
-            lm_head_ms,
-            launch_linear(
-                ctx,
-                &self.stream,
-                self.store.get(self.output_weight),
-                self.scratch.normed.as_ptr(),
-                ptr::null_mut(),
-                self.scratch.logits.as_ptr(),
-                1,
-                self.config.vocab_size,
-                self.config.n_embd,
-            )
-        );
+        self.run_layers_inner(ctx, 1, true, &mut None, Some(&mut prof))?;
         let _ = self.argmax_device_logits(ctx)?;
         prof.wall_ms = t_wall0.elapsed().as_secs_f64() * 1000.0;
         Ok(prof)
     }
 }
-
 #[derive(Debug, Default)]
 pub struct DecodeProfile {
     pub wall_ms: f64,
@@ -1793,37 +1455,6 @@ fn maybe_tap(
     buf.copy_to_host_at(0, bytes)?;
     cb(name, &host);
     Ok(())
-}
-
-fn launch_embed(
-    ctx: &EngineContext,
-    stream: &HipStream,
-    table: &GpuTensor,
-    token_ids_ptr: *mut c_void,
-    out_ptr: *mut c_void,
-    n_tokens: usize,
-    n_embd: usize,
-) -> HipResult<()> {
-    let handle = match table.ggml_type {
-        GgmlType::F32 => ctx.infer.embed_f32,
-        GgmlType::F16 => ctx.infer.embed_f16,
-        GgmlType::Q8_0 => ctx.infer.embed_q8_0,
-        GgmlType::Q4K => ctx.infer.embed_q4_k,
-        GgmlType::Q6K => ctx.infer.embed_q6_k,
-        other => panic!("unsupported embedding type {:?}", other),
-    };
-    hip_launch!(
-        ctx,
-        stream,
-        handle,
-        [n_tokens as u32, 1, 1],
-        [256, 1, 1];
-        table.buf.as_ptr(),
-        token_ids_ptr,
-        out_ptr,
-        n_tokens as u32,
-        n_embd as u32
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2062,32 +1693,6 @@ fn fuse_gate_up_enabled() -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_gemv_q4_k_gate_up_silu(
-    ctx: &EngineContext,
-    stream: &HipStream,
-    w_gate_ptr: *mut c_void,
-    w_up_ptr: *mut c_void,
-    x_ptr: *mut c_void,
-    y_out_ptr: *mut c_void,
-    n: usize,
-    k: usize,
-) -> HipResult<()> {
-    let waves_per_wg = 128u32 / ctx.wave_size;
-    hip_launch!(
-        ctx,
-        stream,
-        ctx.infer.gemv_q4_k_gate_up_silu_f32,
-        [(n as u32).div_ceil(waves_per_wg), 1, 1],
-        [128, 1, 1];
-        w_gate_ptr,
-        w_up_ptr,
-        x_ptr,
-        y_out_ptr,
-        n as u32,
-        k as u32
-    )
-}
-
 fn launch_quantize_q8_1(
     ctx: &EngineContext,
     stream: &HipStream,
@@ -2131,33 +1736,6 @@ fn launch_linear_q4_k_q8_1(
         x_q8_ptr,
         bias_ptr,
         y_ptr,
-        n as u32,
-        k as u32
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn launch_gemv_q4_k_gate_up_silu_q8_1(
-    ctx: &EngineContext,
-    stream: &HipStream,
-    w_gate_ptr: *mut c_void,
-    w_up_ptr: *mut c_void,
-    x_q8_ptr: *mut c_void,
-    y_out_ptr: *mut c_void,
-    n: usize,
-    k: usize,
-) -> HipResult<()> {
-    let waves_per_wg = 128u32 / ctx.wave_size;
-    hip_launch!(
-        ctx,
-        stream,
-        ctx.infer.gemv_q4_k_gate_up_silu_q8_1_f32,
-        [(n as u32).div_ceil(waves_per_wg), 1, 1],
-        [128, 1, 1];
-        w_gate_ptr,
-        w_up_ptr,
-        x_q8_ptr,
-        y_out_ptr,
         n as u32,
         k as u32
     )
@@ -2416,47 +1994,6 @@ fn launch_gqa_attn(
         n_heads as u32,
         n_kv_heads as u32,
         head_dim as u32
-    )
-}
-
-fn launch_silu_mul(
-    ctx: &EngineContext,
-    stream: &HipStream,
-    gate_ptr: *mut c_void,
-    up_ptr: *mut c_void,
-    out_ptr: *mut c_void,
-    n: usize,
-) -> HipResult<()> {
-    let items = if n.is_multiple_of(4) { n / 4 } else { n };
-    hip_launch!(
-        ctx,
-        stream,
-        ctx.infer.silu_mul_f32,
-        [(items as u32).div_ceil(256), 1, 1],
-        [256, 1, 1];
-        gate_ptr,
-        up_ptr,
-        out_ptr,
-        n as u32
-    )
-}
-
-fn launch_add_inplace(
-    ctx: &EngineContext,
-    stream: &HipStream,
-    dst_ptr: *mut c_void,
-    src_ptr: *mut c_void,
-    n: usize,
-) -> HipResult<()> {
-    hip_launch!(
-        ctx,
-        stream,
-        ctx.infer.add_inplace_f32,
-        [(n as u32).div_ceil(256), 1, 1],
-        [256, 1, 1];
-        dst_ptr,
-        src_ptr,
-        n as u32
     )
 }
 

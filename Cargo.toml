@@ -5,6 +5,7 @@ members = [
     "crates/kernels",
     "crates/gguf",
     "crates/engine",
+    "crates/serve",
     "crates/cli",
 ]
 

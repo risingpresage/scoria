@@ -43,10 +43,11 @@ python3 - << 'PY'
 import pathlib, re, sys
 
 rules = {
-    "crates/hip-rt/Cargo.toml": ["scoria-kernels", "scoria-gguf", "scoria-engine", "scoria-cli"],
-    "crates/gguf/Cargo.toml": ["scoria-hip-rt", "scoria-kernels", "scoria-engine", "scoria-cli"],
-    "crates/kernels/Cargo.toml": ["scoria-hip-rt", "scoria-gguf", "scoria-engine", "scoria-cli"],
-    "crates/engine/Cargo.toml": ["scoria-cli"],
+    "crates/hip-rt/Cargo.toml": ["scoria-kernels", "scoria-gguf", "scoria-engine", "scoria-serve", "scoria-cli"],
+    "crates/gguf/Cargo.toml": ["scoria-hip-rt", "scoria-kernels", "scoria-engine", "scoria-serve", "scoria-cli"],
+    "crates/kernels/Cargo.toml": ["scoria-hip-rt", "scoria-gguf", "scoria-engine", "scoria-serve", "scoria-cli"],
+    "crates/engine/Cargo.toml": ["scoria-serve", "scoria-cli"],
+    "crates/serve/Cargo.toml": ["scoria-cli"],
 }
 
 for path, forbidden in rules.items():

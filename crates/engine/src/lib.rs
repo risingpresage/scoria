@@ -1,3 +1,84 @@
+use std::ffi::c_void;
+
+pub(crate) trait KernelArg {
+    fn as_arg_ptr(&mut self) -> *mut c_void;
+}
+
+impl KernelArg for *mut c_void {
+    #[inline(always)]
+    fn as_arg_ptr(&mut self) -> *mut c_void {
+        (self as *mut *mut c_void) as *mut c_void
+    }
+}
+
+impl KernelArg for *const c_void {
+    #[inline(always)]
+    fn as_arg_ptr(&mut self) -> *mut c_void {
+        (self as *mut *const c_void) as *mut c_void
+    }
+}
+
+impl KernelArg for u32 {
+    #[inline(always)]
+    fn as_arg_ptr(&mut self) -> *mut c_void {
+        (self as *mut u32) as *mut c_void
+    }
+}
+
+impl KernelArg for i32 {
+    #[inline(always)]
+    fn as_arg_ptr(&mut self) -> *mut c_void {
+        (self as *mut i32) as *mut c_void
+    }
+}
+
+impl KernelArg for u64 {
+    #[inline(always)]
+    fn as_arg_ptr(&mut self) -> *mut c_void {
+        (self as *mut u64) as *mut c_void
+    }
+}
+
+impl KernelArg for f32 {
+    #[inline(always)]
+    fn as_arg_ptr(&mut self) -> *mut c_void {
+        (self as *mut f32) as *mut c_void
+    }
+}
+
+macro_rules! hip_launch {
+    ($ctx:expr, $stream:expr, $handle:expr, $grid:expr, $block:expr; $($val:expr),+ $(,)?) => {{
+        hip_launch!(@step $ctx, $stream, $handle, $grid, $block, 0u32; []; $($val),+)
+    }};
+    (@step $ctx:expr, $stream:expr, $handle:expr, $grid:expr, $block:expr, $smem:expr; [$($ptr:ident),*]; $head:expr, $($tail:expr),+) => {{
+        let mut arg = $head;
+        let ptr = crate::KernelArg::as_arg_ptr(&mut arg);
+        hip_launch!(@step $ctx, $stream, $handle, $grid, $block, $smem; [$($ptr,)* ptr]; $($tail),+)
+    }};
+    (@step $ctx:expr, $stream:expr, $handle:expr, $grid:expr, $block:expr, $smem:expr; [$($ptr:ident),*]; $last:expr) => {{
+        let mut arg = $last;
+        let ptr = crate::KernelArg::as_arg_ptr(&mut arg);
+        let mut args = [$($ptr,)* ptr];
+        unsafe {
+            $ctx.infer_module.launch_handle(
+                $handle,
+                $grid,
+                $block,
+                $smem,
+                $stream,
+                &mut args,
+            )
+        }
+    }};
+}
+
+/// Like [`hip_launch!`] but with an explicit dynamic shared-memory size.
+macro_rules! hip_launch_smem {
+    ($ctx:expr, $stream:expr, $handle:expr, $grid:expr, $block:expr, $smem:expr; $($val:expr),+ $(,)?) => {{
+        hip_launch!(@step $ctx, $stream, $handle, $grid, $block, $smem; []; $($val),+)
+    }};
+}
+
 pub mod inkling2;
 pub mod inkling2_attn;
 pub mod inkling2_head;
@@ -5,6 +86,7 @@ pub mod inkling2_layer;
 pub mod inkling2_model;
 pub mod inkling2_moe;
 pub mod qwen2;
+pub mod session;
 pub mod strata;
 
 use scoria_gguf::QuantCodec;
@@ -74,11 +156,7 @@ define_infer_kernels! {
         qk_norm_rope_kv_f32 => infer_names::QK_NORM_ROPE_KV_F32,
         qk_norm_rope_kv_f16 => infer_names::QK_NORM_ROPE_KV_F16,
         qk_norm_rope_kv_fp8 => infer_names::QK_NORM_ROPE_KV_FP8,
-        inkling2_attn_decode_f32 => infer_names::INKLING2_ATTN_DECODE_F32,
         inkling2_conv4_f32 => infer_names::INKLING2_CONV4_F32,
-        inkling2_head_clip_f32 => infer_names::INKLING2_HEAD_CLIP_F32,
-        inkling2_head_rmsnorm_f32 => infer_names::INKLING2_HEAD_RMSNORM_F32,
-        inkling2_sigmoid_f32 => infer_names::INKLING2_SIGMOID_F32,
         inkling2_softcap_f32 => infer_names::INKLING2_SOFTCAP_F32,
         inkling2_router_topk_f32 => infer_names::INKLING2_ROUTER_TOPK_F32,
         inkling2_moe_bucket_u32 => infer_names::INKLING2_MOE_BUCKET_U32,
@@ -94,17 +172,11 @@ define_infer_kernels! {
         moe_gemv_nvfp4 => infer_names::MOE_GEMV_NVFP4,
         conv4_kv_f32 => infer_names::INKLING2_CONV4_KV_F32,
         kv_finalize_f32 => infer_names::INKLING2_KV_FINALIZE_F32,
-        inkling2_msg_gate_f32 => infer_names::INKLING2_MSG_GATE_F32,
         msg_gate_z_f32 => infer_names::INKLING2_MSG_GATE_Z_F32,
         msg_gate_z4_f32 => infer_names::INKLING2_MSG_GATE_Z4_F32,
         msg_gate_apply4_f32 => infer_names::INKLING2_MSG_GATE_APPLY4_F32,
         msg_gate_apply_f32 => infer_names::INKLING2_MSG_GATE_APPLY_F32,
-        inkling2_q_prep_f32 => infer_names::INKLING2_Q_PREP_F32,
-        inkling2_rel_prep_f32 => infer_names::INKLING2_REL_PREP_F32,
-        inkling2_conv4_dyn_f32 => infer_names::INKLING2_CONV4_DYN_F32,
         inkling2_rel_bias_f32 => infer_names::INKLING2_REL_BIAS_F32,
-        inkling2_attn_decode_ring_f32 => infer_names::INKLING2_ATTN_DECODE_RING_F32,
-        inkling2_mul_sigmoid_f32 => infer_names::INKLING2_MUL_SIGMOID_F32,
         q_prep_chunk_f32 => infer_names::INKLING2_Q_PREP_CHUNK_F32,
         rel_prep_chunk_f32 => infer_names::INKLING2_REL_PREP_CHUNK_F32,
         conv4_chunk_f32 => infer_names::INKLING2_CONV4_CHUNK_F32,
@@ -122,6 +194,8 @@ define_infer_kernels! {
         rmsnorm_slots_f32 => infer_names::INKLING2_RMSNORM_SLOTS_F32,
         moe_gate_up_nvfp4 => infer_names::MOE_GATE_UP_NVFP4,
         moe_down_nvfp4 => infer_names::MOE_DOWN_NVFP4,
+        moe_gate_up_nvfp4_decode => infer_names::MOE_GATE_UP_NVFP4_DECODE,
+        moe_down_nvfp4_decode => infer_names::MOE_DOWN_NVFP4_DECODE,
         gated_delta_net_step_f32 => infer_names::GATED_DELTA_NET_STEP_F32,
         gqa_attn_f32 => infer_names::GQA_ATTN_F32,
         gqa_attn_f16 => infer_names::GQA_ATTN_F16,
@@ -135,9 +209,11 @@ define_infer_kernels! {
         gemv_f16_f32 => infer_names::GEMV_F16_F32,
         gemv_q5_0_f32 => infer_names::GEMV_Q5_0_F32,
         gemv_q8_0_f32 => infer_names::GEMV_Q8_0_F32,
+        gemv_q8_0_r2_f32 => infer_names::GEMV_Q8_0_R2_F32,
         gemv_q4_k_f32 => infer_names::GEMV_Q4_K_F32,
         gemv_q4_k_r4_f32 => infer_names::GEMV_Q4_K_R4_F32,
         gemv_q4_k_r8_f32 => infer_names::GEMV_Q4_K_R8_F32,
+        gemv_q5_k_f32 => infer_names::GEMV_Q5_K_F32,
         gemv_q4_k_gate_up_silu_f32 => infer_names::GEMV_Q4_K_GATE_UP_SILU_F32,
         quantize_q8_1_f32 => infer_names::QUANTIZE_Q8_1_F32,
         gemv_q4_k_q8_1_f32 => infer_names::GEMV_Q4_K_Q8_1_F32,

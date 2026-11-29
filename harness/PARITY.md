@@ -22,55 +22,31 @@ kept qualitative where a count would rot.
 
 | Capability | scoria | llama.cpp b11050 | Blocks |
 |---|---|---|---|
-| Architectures | `qwen2`, `qwen3` | dozens (llama, gemma, mistral, phi, deepseek2/3, qwen2/3, …) | most GGUFs cannot load |
-| Tensor types | `F32`, `F16`, `Q5_0`, `Q8_0`, `Q4_K`, `Q6_K` | K-quants, i-quants (IQ1-IQ4), `TQ1_0`/`TQ2_0`, `MXFP4`, … | most quantised GGUFs cannot load |
+| Architectures | `qwen2`, `qwen3`, `inkling2_loop` (128-expert looped MoE) | dozens (llama, gemma, mistral, phi, deepseek2/3, qwen2/3, …) | llama/gemma/mistral/deepseek GGUFs cannot load |
+| Tensor types | Dense: `F32`, `F16`, `Q5_0`, `Q8_0`, `Q4_K`, `Q6_K`; Inkling2 adds `BF16`, `Q3_K`, `Q5_K`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `NVFP4` | K-quants, i-quants (IQ1-IQ4), `TQ1_0`/`TQ2_0`, `MXFP4`, … | dense path needs `IQ*`/`Q3_K`/`Q5_K` wired |
 | Tokenizer | GPT-2-style byte BPE | BPE or SentencePiece | llama/gemma checkpoints cannot load |
-| Attention | full causal GQA, FP32 KV | full causal, `--flash-attn`, KV quant | long context is bandwidth bound |
-| KV cache | FP32, dense, this-run only | FP16/quantised, defrag, context shift, checkpoints | 2x VRAM and 2x KV traffic |
+| Attention | full causal GQA (`qwen2`/`qwen3`), block+ring (`inkling2_loop`) | full causal, `--flash-attn`, KV quant | long context lacks FlashAttention-2 / split-K flash decode |
+| KV cache | `F32`, `F16`, `FP8` KV kernels (dense defaults `F32`; ring KV on Inkling2) | FP16/quantised, defrag, context shift, checkpoints | missing defrag, context shift, prefix KV reuse |
 | RoPE | NeoX only | NeoX + linear/YaRN scaling | cannot exceed trained context sanely |
-| MoE | `MoeSpec` in the schedule, no kernels | yes | Inkling 2 Mini, DeepSeek |
-| Looped layers | `Stage::Looped` in the schedule, no kernels | no | Inkling 2 Mini |
+| MoE | Resident GPU indirect/grouped MoE on Inkling2 (`NVFP4` + `IQ*`/`Q3_K`) | yes | not yet wired for DeepSeek/dense-MoE |
+| Looped layers | Resident GPU `Stage::Looped` on Inkling2 (45.6 tok/s batch-1, 73.4 batch-2, 92–95 pp32) | no | **ahead of llama.cpp b11050** |
 | Sliding window / MLA / sparse | none | MLA for DeepSeek-V2/V3; sliding window | attention family, see `specs/ATTENTION.md` |
-| Sampling | greedy argmax | top-k, top-p, min-p, typical, XTC, DRY, penalties, temp | `temperature` is ignored |
+| Sampling | greedy, `temperature`, `top_p` (`session.rs`, `ask`, `serve`) | top-k, top-p, min-p, typical, XTC, DRY, penalties, temp | missing top-k, min-p, DRY/repetition penalties |
 | Structured output | none | GBNF grammar, JSON schema | |
-| Batching / server | none | continuous batching, `llama-server` HTTP + metrics | |
+| Batching / server | `scoria serve` OpenAI HTTP/SSE over TCP + UDS + bundled web UI; Inkling2 batch-2 decode | continuous batching, `llama-server` HTTP + metrics | continuous serving batching + prefix KV cache |
 | Speculative decoding | none | `--draft*`, draft-model and n-gram | |
 | Multimodal | none | image input | |
 | LoRA / control vectors | none | adapters | |
-| Backends | ROCm only (`gfx1201`, `gfx942`) | CUDA, Metal, Vulkan, CPU, … | |
+| Backends | ROCm only (`gfx1201`, `gfx942`), hermetic Nix build | CUDA, Metal, Vulkan, CPU, … | |
 
 ## Order to close it
 
-Ordered by what unblocks the most, not by effort.
+Ordered in [specs/ROADMAP.md](../specs/ROADMAP.md) (`M0`–`M4`) to reach parity and move beyond `llama.cpp` on `gfx1201`:
 
-1. **Tensor types beyond `Q4_K`/`Q6_K`.** `IQ4_XS`, `Q3_K`, `Q5_K` and `Q8_0` K-quant
-   layouts cover most of the GGUF ecosystem. Each is a loader plus a GEMV; the
-   dequant reference already exists in `crates/gguf/src/dequant.rs`, so parity is
-   cheap to prove per type.
-2. **SentencePiece tokenizer.** A second tokenizer path unlocks llama/gemma-class
-   checkpoints. Purely host-side, no kernels, and the existing tokenizer tests give
-   the pattern to copy.
-3. **Sampling.** `temperature`, `top-k`, `top-p`, `min-p`, repetition penalty, plus
-   seeded RNG. Small, entirely on the host plus one kernel, and it makes the engine
-   usable for anything except benchmarks.
-4. **FP16 KV cache, grouped split-K flash decoding, WMMA FlashAttention-2.** See
-   `specs/ATTENTION.md`; this is the long-context workstream and the only one with
-   a 2x-class number attached.
-5. **MoE + looped-layer kernels.** The schedule and `MoeSpec` already exist and are
-   tested by `expand_inkling2_mini_looped_schedule`. Inkling 2 Mini now runs the whole
-   48-visit stack on the host at **1.84 s/token prefill and 1.93 s/token decode** (16
-   threads; 7.6-8.0 before the threading work) with perplexity 1.317 on held-out prose,
-   so there is a correctness oracle and a baseline to beat. What is missing is the
-   grouped expert GEMV on `gfx1201` and a looped KV policy.
-6. **MLA checkpoints**, then block-sparse selection (the LSA/DSA/NSA primitive).
-7. **RoPE scaling**, so long-context models can be served past their training length.
-8. **Batching and a server.** Last because it changes the performance model: once
-   several sequences share a step, weight traffic amortises and the metrics from
-   `harness/ledger.jsonl` stop describing the engine.
+1. **M0 — LOC slimming & clean commit (`dev`):** Strip dead/superseded kernels and the hybrid host/GPU middle tier before scaling further.
+2. **M1 — Beat llama.cpp on dense Qwen3-8B (`>100%` decode & `>100%` pp128):** Split register-fetch vs LDS-store double-buffered loaders in `v_wmma` prefill GEMM and close the remaining decode dispatch/BW gap.
+3. **M2 — Long-context attention & dense ecosystem coverage:** Default `F16`/`FP8` KV, grouped split-K flash decode, WMMA FlashAttention-2 (`specs/ATTENTION.md`), RoPE YaRN scaling, SentencePiece tokenizer, and dense `IQ*`/`Q3_K`/`Q5_K`.
+4. **M3 — Continuous batching & prefix KV cache in `scoria-serve`:** Extend batch-2/N execution and prompt-prefix KV reuse into concurrent HTTP/UDS serving plus structured output.
+5. **M4 — RDNA 4 flagships beyond llama.cpp:** Inkling 2 Mini single-sequence decode `>=60 tok/s` (with quiet `--no-gpu` parity + `scripts/measure.sh`) and end-to-end Strata `io_uring` NVMe streaming (`specs/STRATA.md`) for `>16 GiB` models on 16 GiB VRAM.
 
-Items 1-3 are throughput-neutral and purely about which checkpoints run and how
-output is sampled. Item 4 is speed at long context. Items 5-6 are architecture
-coverage. Items 7-8 are deployment.
-
-Status of each lives in `harness/features.json`. This file is the order; the ledger
-is the evidence.
+Status of each lives in `specs/ROADMAP.md` and `harness/features.json`. This file tracks capability parity; `harness/ledger.jsonl` and `harness/inkling2_perf_ledger.jsonl` hold the evidence.

@@ -144,11 +144,11 @@
     {
       "id": "phase3-inkling2-attn-kernel",
       "phase": 3,
-      "title": "inkling2_attn_decode_f32 HIP kernel verified against the CPU reference on GPU",
+      "title": "inkling2_attn_decode_ring_chunk_f32 verified against the CPU reference on GPU",
       "status": "verified",
-      "verify": "cargo test -p scoria-engine --test inkling2_attn_gpu && ./scripts/check.sh",
-      "observed": "GPU output matches inkling2_attn::decode_head at pos 0/7/1100 with windows {none,8,3,1,1024,17} within 2e-4 + 2e-3|ref| (pos 1100 exercises distances past the 1024 relative extent). An all-masked row returns exactly zero, not NaN. window==0 now means 'hide everything' and u32::MAX means unbounded; the previous 0==unbounded encoding could not express the masked-out case.",
-      "note": "Still no forward pass: the kernel takes q/k/v/bias/sink as inputs, so the projections, MoE, loop gates and block attention residuals remain before a token can be generated."
+      "verify": "cargo test -p scoria-engine --test kernel_adversarial adversarial_inkling2_chunk_attention_kernels && ./scripts/check.sh",
+      "observed": "The position-parallel ring decode, split-T decode and merge match inkling2_attn::decode_head_in_cache at pos 7/10/33/40 with windows {none,16,32}, capacity {0,16,64} and splits {1,2,4,8}; an all-masked row returns exactly zero, not NaN. The chunk prep kernels (q_prep/conv4/conv4_dyn/rel_bias) match their host references at the same shapes.",
+      "note": "The per-position inkling2_attn_decode_f32/_ring and the unfused q_prep/conv4_dyn/head_clip/head_rmsnorm/sigmoid/mul_sigmoid/rel_prep kernels were superseded by the position-parallel chunk forms and removed in the LOC pass."
     },
     {
       "id": "phase3-inkling2-attn-core",
@@ -299,6 +299,15 @@
       "title": "Looped Transformer (Inkling 2), Ternary BITCOS (Bonsai), and Strata NVMe paging",
       "status": "pending",
       "verify": "cargo test --workspace"
+    },
+    {
+      "id": "phase0-loc-pass-2",
+      "phase": 0,
+      "title": "LOC Pass 2: 10 superseded Inkling2 kernels + hybrid host/GPU middle tier removed",
+      "status": "verified",
+      "verify": "nix flake check -L && nix build -L && nix run .#check-gpu -L",
+      "observed": "40,622 -> 38,613 LOC across 46 files (-2,009); the eight edited Rust/HIP source files alone are -1,812. `nix flake check -L` green (ISA/VGPR 0 spills on gfx1201+gfx942, fmt, clippy -D warnings, arch lint, unit/adversarial); `nix build -L` and `nix run .#check-gpu -L` green (34 adversarial tests, all integration suites, kv_ring skipped without --heavy). E2E: `scoria ask` returns \"Paris.\"; `scoria serve` answers health/UI/SSE over TCP and UDS and unlinks the socket on SIGTERM.",
+      "note": "Tier 1+2 only. Removed inkling2_{attn_decode,attn_decode_ring,q_prep,rel_prep,head_clip,head_rmsnorm,sigmoid,mul_sigmoid,conv4_dyn,msg_gate}_f32; the chunk/split forms remain the device paths. `project_position`/`project_chunk` keep their GPU branch because enable_gpu frees the host f32 projections (2.4 GiB RSS) and the --no-expert-residency / >2048 full-history fallback needs them. Tier 3 (probes, tap-layer/unfused kernels, bring-up CLI) is explicitly kept by user decision."
     }
   ]
 }

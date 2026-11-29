@@ -52,7 +52,7 @@ use crate::inkling2_attn::{
     short_conv1d_4tap_dynamic, unweighted_rmsnorm,
 };
 use crate::inkling2_head::softcap;
-use crate::inkling2_moe::{Moe, RouterScore, swiglu_softcapped as swiglu_softcapped_public};
+use crate::inkling2_moe::{Moe, RouterScore};
 
 fn dequant_tensor(file: &GgufFile, name: &str) -> Result<Vec<f32>, GgufError> {
     let info = file
@@ -604,6 +604,7 @@ fn upload_if_supported(
 }
 
 /// A `GpuTensor`'s launch parameters, copied out so the borrow of `gpu` can end.
+#[allow(dead_code)]
 #[derive(Clone)]
 struct ProjSnapshot {
     ptr: *mut c_void,
@@ -613,6 +614,7 @@ struct ProjSnapshot {
     outer: Vec<f32>,
 }
 
+#[allow(dead_code)]
 fn snapshot(t: &GpuTensor) -> ProjSnapshot {
     ProjSnapshot {
         ptr: t.buf.as_ptr(),
@@ -636,6 +638,7 @@ struct AttnInputs {
     streams_on_card: bool,
 }
 
+#[derive(Clone, Copy)]
 struct GpuPtrs {
     q: ProjRef,
     k: ProjRef,
@@ -723,6 +726,7 @@ struct GpuHead {
     vocab: usize,
     logits: DeviceBuf,
     normed: DeviceBuf,
+    norm_dev: DeviceBuf,
     argmax_vals: DeviceBuf,
     argmax_idxs: DeviceBuf,
     argmax_out: DeviceBuf,
@@ -732,6 +736,7 @@ struct GpuHead {
 /// decode. NVFP4 only, for now: IQ2XS/IQ3XXS/IQ3S/IQ2S/Q3K/IQ4NL have no device
 /// dequantiser yet, so those layers keep running on the host.
 /// One expert tensor resident on the card, with the kernel that decodes *its* format.
+#[allow(dead_code)]
 struct GpuTensor {
     buf: DeviceBuf,
     handle: scoria_hip_rt::KernelHandle,
@@ -916,14 +921,13 @@ struct Gpu {
     out_buf: PerSeq,
     dyn_buf: PerSeq,
     /// One query position's relative state, uploaded for the bias kernel.
+    #[allow(dead_code)]
     rel_in: PerSeq,
     /// The 0-based key index of the position being decoded, written once per token so the
     /// position-dependent kernels read it from memory instead of from a host argument.
     d_pos: PerSeq,
     /// The gated, normalised projection inputs, produced and consumed on the card.
     streams_dev: PerSeq,
-    /// A fixed query vector for the hipGraph capture probe.
-    q_probe: DeviceBuf,
     /// The token's hidden state, the loop's block snapshots, the attention residual, the
     /// MoE input and the four message vectors: everything a visit needs so that no host
     /// round trip sits between two visits.
@@ -963,9 +967,6 @@ struct Gpu {
     /// computed the next visit. Async copies from pinned memory keep the queue intact.
     stage: Vec<scoria_hip_rt::PinnedBuf>,
     stage_slot: Vec<usize>,
-    /// Device time in the attention half's final synchronise-plus-download, drained into
-    /// `Model::profile` by `attn_half_device` (the MoE's own sync drains in `layer_forward`).
-    prof_dl: f64,
     /// Bytes resident in VRAM, for the log line.
     pub resident: usize,
 }
@@ -990,8 +991,9 @@ fn gemv_kernel(ctx: &EngineContext, ty: GgmlType) -> Option<(scoria_hip_rt::Kern
     Some(match ty {
         GgmlType::F16 => (ctx.infer.gemv_f16_f32, 1),
         GgmlType::Q5_0 => (ctx.infer.gemv_q5_0_f32, rows_per_wg),
-        GgmlType::Q8_0 => (ctx.infer.gemv_q8_0_f32, rows_per_wg),
+        GgmlType::Q8_0 => (ctx.infer.gemv_q8_0_r2_f32, 2 * rows_per_wg),
         GgmlType::Q4K => (ctx.infer.gemv_q4_k_r4_f32, 4),
+        GgmlType::Q5K => (ctx.infer.gemv_q5_k_f32, 32),
         GgmlType::Q6K => (ctx.infer.gemv_q6_k_f32, 2),
         _ => return None,
     })
@@ -1049,18 +1051,6 @@ impl std::ops::DerefMut for PerSeq {
         let i = self.cur.0.get();
         &mut self.bufs[i]
     }
-}
-
-/// `SCORIA_SKIP_STAGE=proj,attn,...` omits those launches from a decode visit so a warm run can
-/// attribute the token time to a stage group. The output is wrong by construction; only the
-/// timing is meaningful, and every skipped buffer keeps its previous (finite) contents.
-fn skip_stage(name: &str) -> bool {
-    static MASK: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
-        std::env::var("SCORIA_SKIP_STAGE")
-            .map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
-            .unwrap_or_default()
-    });
-    MASK.iter().any(|s| s == name)
 }
 
 /// The codec ids `moe_expert_gemv_indirect` decodes, for the formats with no fused MoE kernel.
@@ -1169,96 +1159,6 @@ impl Gpu {
         Some(())
     }
 
-    /// `out = (1 - tanh(forget . z)) * hidden + tanh(gain . z) * message`, two launches:
-    /// the latent projection spread over `rank` blocks and the elementwise apply. One block
-    /// per gate read the whole 1.2 MB `down` on a single CU and cost ~75 us.
-    #[allow(clippy::too_many_arguments)]
-    fn msg_gate_launch(
-        &mut self,
-        layer: usize,
-        slot: usize,
-        hidden: *mut c_void,
-        message: *mut c_void,
-        out: *mut c_void,
-        n_embd: usize,
-        eps: f32,
-        m: usize,
-    ) -> Option<()> {
-        let (down, forget, gain, rank) = {
-            let g = self.gates.get(layer)?.as_ref()?.get(slot)?;
-            (g.down.as_ptr(), g.forget.as_ptr(), g.gain.as_ptr(), g.rank)
-        };
-        if rank == 0 || rank > 256 {
-            return None;
-        }
-        let z = self.gate_z.as_ptr();
-        let mut down_p = down;
-        let mut hidden_p = hidden;
-        let mut message_p = message;
-        let mut z_p = z;
-        let mut n_embd_u = n_embd as u32;
-        let mut rank_u = rank as u32;
-        let mut eps_f = eps;
-        let mut m_u = m as u32;
-        let mut args: [*mut c_void; 8] = [
-            &mut down_p as *mut *mut c_void as *mut c_void,
-            &mut hidden_p as *mut *mut c_void as *mut c_void,
-            &mut message_p as *mut *mut c_void as *mut c_void,
-            &mut z_p as *mut *mut c_void as *mut c_void,
-            &mut n_embd_u as *mut u32 as *mut c_void,
-            &mut rank_u as *mut u32 as *mut c_void,
-            &mut eps_f as *mut f32 as *mut c_void,
-            &mut m_u as *mut u32 as *mut c_void,
-        ];
-        unsafe {
-            self.ctx
-                .infer_module
-                .launch_handle(
-                    self.ctx.infer.msg_gate_z_f32,
-                    [rank as u32, m as u32, 1],
-                    [128, 1, 1],
-                    0,
-                    &self.stream,
-                    &mut args,
-                )
-                .ok()?;
-        }
-        let mut forget_p = forget;
-        let mut gain_p = gain;
-        let mut z_p = z;
-        let mut hidden_p = hidden;
-        let mut message_p = message;
-        let mut out_p = out;
-        let mut n_embd_u = n_embd as u32;
-        let mut rank_u = rank as u32;
-        let mut m_u = m as u32;
-        let mut args: [*mut c_void; 9] = [
-            &mut forget_p as *mut *mut c_void as *mut c_void,
-            &mut gain_p as *mut *mut c_void as *mut c_void,
-            &mut z_p as *mut *mut c_void as *mut c_void,
-            &mut hidden_p as *mut *mut c_void as *mut c_void,
-            &mut message_p as *mut *mut c_void as *mut c_void,
-            &mut out_p as *mut *mut c_void as *mut c_void,
-            &mut n_embd_u as *mut u32 as *mut c_void,
-            &mut rank_u as *mut u32 as *mut c_void,
-            &mut m_u as *mut u32 as *mut c_void,
-        ];
-        unsafe {
-            self.ctx
-                .infer_module
-                .launch_handle(
-                    self.ctx.infer.msg_gate_apply_f32,
-                    [(n_embd as u32).div_ceil(256), m as u32, 1],
-                    [256, 1, 1],
-                    0,
-                    &self.stream,
-                    &mut args,
-                )
-                .ok()?;
-        }
-        Some(())
-    }
-
     /// `block_attention(queries, n_blocks, blocks_dev, partial) -> out`, on the card.
     ///
     /// `blocks_dev` is the snapshot array; `partial` is the current hidden state (or, for the
@@ -1279,37 +1179,22 @@ impl Gpu {
         if n_q == 0 || n_blocks + 1 > 8 {
             return None;
         }
-        let mut q = queries;
-        let mut blocks = blocks_ptr;
-        let mut p = partial;
-        let mut o = out;
-        let mut nq = n_q as u32;
-        let mut nb = n_blocks as u32;
-        let mut ne = n_embd as u32;
-        let mut eps_f = eps;
-        let mut args: [*mut c_void; 8] = [
-            &mut q as *mut *mut c_void as *mut c_void,
-            &mut blocks as *mut *mut c_void as *mut c_void,
-            &mut p as *mut *mut c_void as *mut c_void,
-            &mut o as *mut *mut c_void as *mut c_void,
-            &mut nq as *mut u32 as *mut c_void,
-            &mut nb as *mut u32 as *mut c_void,
-            &mut ne as *mut u32 as *mut c_void,
-            &mut eps_f as *mut f32 as *mut c_void,
-        ];
-        unsafe {
-            self.ctx
-                .infer_module
-                .launch_handle(
-                    self.ctx.infer.block_attn_f32,
-                    [n_q as u32, 1, 1],
-                    [256, 1, 1],
-                    0,
-                    &self.stream,
-                    &mut args,
-                )
-                .ok()?;
-        }
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.block_attn_f32,
+            [n_q as u32, 1, 1],
+            [256, 1, 1];
+            queries,
+            blocks_ptr,
+            partial,
+            out,
+            n_q as u32,
+            n_blocks as u32,
+            n_embd as u32,
+            eps,
+        )
+        .ok()?;
         Some(())
     }
 
@@ -1392,20 +1277,6 @@ impl Gpu {
         msg_on_card: bool,
         seq: usize,
     ) -> Option<()> {
-        static STAGE_PROF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("SCORIA_STAGE_PROF").is_some());
-        let stage_prof = *STAGE_PROF && visit <= 2;
-        let mut t_stage = std::time::Instant::now();
-        macro_rules! mark {
-            ($($name:literal),* $(,)?) => {
-                if stage_prof {
-                    self.stream.synchronize().ok()?;
-                    eprintln!("[stage] visit {visit} {}: {:.1} us", $($name),*, t_stage.elapsed().as_secs_f64() * 1e6);
-                    t_stage = std::time::Instant::now();
-                }
-                let _ = &t_stage;
-            };
-        }
         let (attn_q, ffn_q, boundary, ffn_post_conv) = {
             let t = self.dev_attn.get(layer)?.as_ref()?;
             (
@@ -1433,7 +1304,6 @@ impl Gpu {
 
         // 1. The three q/k/v streams.
         match attn_q {
-            _ if skip_stage("streams") => {}
             Some(q) => {
                 let h = self.h_dev.as_ptr();
                 let s = self.streams_dev.as_ptr();
@@ -1451,7 +1321,6 @@ impl Gpu {
             }
         }
 
-        mark!("uploads+streams");
         // 2. Gates, norms, projections, prepare chain, bias, attention, `W_o`, post-conv.
         let ins = AttnInputs {
             block_residual: Vec::new(),
@@ -1467,11 +1336,8 @@ impl Gpu {
             return None;
         }
 
-        mark!("attn half (gates norms proj prep attn Wo postconv)");
         // 3. The attention residual, the block boundary and the MoE input.
-        let resid = if skip_stage("tail") {
-            self.out_buf.as_ptr()
-        } else {
+        let resid = {
             let out_ptr = self.out_buf.as_ptr();
             if boundary {
                 let bytes = n_embd * 4;
@@ -1480,107 +1346,65 @@ impl Gpu {
                     .copy_from_device_async(dst, &self.h_dev, 0, bytes, &self.stream)
                     .ok()?;
                 self.n_blocks[seq] += 1;
-                out_ptr
             } else {
-                let mut dst = out_ptr;
-                let mut src = self.h_dev.as_ptr();
-                let mut n = n_embd as u32;
-                let mut args: [*mut c_void; 3] = [
-                    &mut dst as *mut *mut c_void as *mut c_void,
-                    &mut src as *mut *mut c_void as *mut c_void,
-                    &mut n as *mut u32 as *mut c_void,
-                ];
-                unsafe {
-                    self.ctx
-                        .infer_module
-                        .launch_handle(
-                            self.ctx.infer.add_inplace_f32,
-                            [(n_embd as u32).div_ceil(256), 1, 1],
-                            [256, 1, 1],
-                            0,
-                            &self.stream,
-                            &mut args,
-                        )
-                        .ok()?;
-                }
-                out_ptr
+                hip_launch!(
+                    self.ctx,
+                    &self.stream,
+                    self.ctx.infer.add_inplace_f32,
+                    [(n_embd as u32).div_ceil(256), 1, 1],
+                    [256, 1, 1];
+                    out_ptr,
+                    self.h_dev.as_ptr(),
+                    n_embd as u32,
+                )
+                .ok()?;
             }
+            out_ptr
         };
-        if !skip_stage("tail") {
-            let n_blocks = self.n_blocks[seq];
-            let blocks = self.blocks_dev.as_ptr();
-            self.block_attn_launch(
-                ffn_q?,
-                1,
-                blocks,
-                n_blocks,
-                resid,
-                self.ffn_in_dev.as_ptr(),
-                n_embd,
-                eps,
-            )?;
-        }
-        ffn_q?;
+        let n_blocks = self.n_blocks[seq];
+        let blocks = self.blocks_dev.as_ptr();
+        self.block_attn_launch(
+            ffn_q?,
+            1,
+            blocks,
+            n_blocks,
+            resid,
+            self.ffn_in_dev.as_ptr(),
+            n_embd,
+            eps,
+        )?;
 
-        // 3b. A layer whose experts are not NVFP4 cannot run the indirect kernels: hand the
-        //     MoE input and the residual to the host rather than falling back for the token.
-        mark!("tail (add + ffn block attn)");
         // 4. The MoE: gate (slot 3) and input norm into `gate_out`, then the experts and the
         //    fused reduce + `ffn_post_conv` + residual epilogue that writes `h_dev`.
         let ffn_norm = self.dev_attn.get(layer)?.as_ref()?.ffn_norm.as_ptr();
         let ffn_conv = self.dev_visits[seq].get(visit)?.as_ref()?.ffn_conv.as_ptr();
-        let x_dev = if (msg_on_card || msg.is_some()) && !skip_stage("moegate") {
+        let (x_in_dev, x_dev) = if msg_on_card || msg.is_some() {
             let hidden_p = self.ffn_in_dev.as_ptr();
             let message_p =
                 unsafe { (self.msg_dev.as_ptr() as *mut u8).add(3 * n_embd * 4) as *mut c_void };
             let out_p = self.gate_out.as_ptr();
-            if self
-                .msg_gate_launch_grp(layer, &[3], hidden_p, message_p, out_p, n_embd, eps)
-                .is_none()
-            {
-                self.msg_gate_launch(layer, 3, hidden_p, message_p, out_p, n_embd, eps, 1)?;
-            }
-            out_p
+            self.msg_gate_launch_grp(layer, &[3], hidden_p, message_p, out_p, n_embd, eps)?;
+            (out_p, out_p)
         } else {
-            let bytes = n_embd * 4;
-            self.gate_out
-                .copy_from_device_async(0, &self.ffn_in_dev, 0, bytes, &self.stream)
-                .ok()?;
-            self.gate_out.as_ptr()
+            (self.ffn_in_dev.as_ptr(), self.gate_out.as_ptr())
         };
-        {
-            let mut x_in = x_dev;
-            let mut w = ffn_norm;
-            let mut x_out = x_dev;
-            let mut n_tokens = 1u32;
-            let mut n_embd_u = n_embd as u32;
-            let mut eps_f = eps;
-            let mut args: [*mut c_void; 6] = [
-                &mut x_in as *mut *mut c_void as *mut c_void,
-                &mut w as *mut *mut c_void as *mut c_void,
-                &mut x_out as *mut *mut c_void as *mut c_void,
-                &mut n_tokens as *mut u32 as *mut c_void,
-                &mut n_embd_u as *mut u32 as *mut c_void,
-                &mut eps_f as *mut f32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.rmsnorm_f32,
-                        [1, 1, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.rmsnorm_f32,
+            [1, 1, 1],
+            [256, 1, 1];
+            x_in_dev,
+            ffn_norm,
+            x_dev,
+            1u32,
+            n_embd as u32,
+            eps,
+        )
+        .ok()?;
         if !self.moe_indirect_ready(layer) {
             // No fused NVFP4 kernel for this layer's experts: route on the card and run one
             // indirect GEMV per routed expert, so there is no routing round trip either.
-            let ffn_conv = self.dev_visits[seq].get(visit)?.as_ref()?.ffn_conv.as_ptr();
             self.moe_generic_into(
                 layer,
                 x_dev,
@@ -1604,24 +1428,21 @@ impl Gpu {
             out: self.h_dev.as_ptr(),
             boundary: false,
         };
-        mark!("moe gate+norm+experts+epilogue");
-        if skip_stage("experts") {
-            return Some(());
-        }
         self.run_moe_indirect_at(layer, &[], Some(x_dev), 1, n_embd, Some(epilogue))?;
-        mark!("nvfp4 fused moe");
         Some(())
     }
 
-    /// The MoE for a layer whose experts have no fused kernel, entirely on the card: the
-    /// router (`inkling2_router_topk_f32`), one indirect GEMV for gate/up with `grid.y`
-    /// selecting `ids[grid.y]`, the softcapped SwiGLU, one indirect GEMV for down, and the
-    /// fused reduce + `ffn_post_conv` + residual epilogue. No synchronisation, and no routing
-    /// round trip: the weight pointers are chosen by the kernel.
+    /// The shared launch sequence for a device MoE on a layer whose experts have no fused
+    /// kernel: the router (`inkling2_router_topk_f32`) over `m` positions, one indirect GEMV
+    /// for gate/up with the position on `grid.y` and the routed slot on `grid.z`, the
+    /// softcapped SwiGLU, one indirect GEMV for down, and the fused reduce +
+    /// `ffn_post_conv` + residual epilogue. No synchronisation, and no routing round trip:
+    /// the weight pointers are chosen by the kernel.
     #[allow(clippy::too_many_arguments)]
-    fn moe_generic_into(
+    fn moe_generic_launch(
         &mut self,
         layer: usize,
+        m: usize,
         x_dev: *mut c_void,
         residual: *mut c_void,
         post_w: *mut c_void,
@@ -1675,10 +1496,10 @@ impl Gpu {
                 r.up_cap,
             )
         };
-        if gu_rows != 2 * ff || dn_rows != n_embd {
+        if m == 0 || gu_rows != 2 * ff || dn_rows != n_embd {
             return None;
         }
-        self.ensure_moe_scratch(1, n_experts, top_k, ff, n_embd)?;
+        self.ensure_moe_scratch(m, n_experts, top_k, ff, n_embd)?;
         let (ids, wts, act, swig, down) = {
             let cur = self.seq_cur.get();
             let s = self.moe[cur].as_ref()?;
@@ -1692,191 +1513,142 @@ impl Gpu {
         };
         let waves_per_wg = 256u32 / self.wave_size.max(1);
 
-        // The router, on the card.
-        {
-            let mut rw = router_w;
-            let mut rb = router_b;
-            let mut xp = x_dev;
-            let mut idp = ids;
-            let mut wp = wts;
-            let mut ne = n_experts as u32;
-            let mut embd = n_embd as u32;
-            let mut tk = top_k as u32;
-            let mut sc = scale;
-            let mut sm = u32::from(softmax);
-            let mut args: [*mut c_void; 10] = [
-                &mut rw as *mut *mut c_void as *mut c_void,
-                &mut rb as *mut *mut c_void as *mut c_void,
-                &mut xp as *mut *mut c_void as *mut c_void,
-                &mut idp as *mut *mut c_void as *mut c_void,
-                &mut wp as *mut *mut c_void as *mut c_void,
-                &mut ne as *mut u32 as *mut c_void,
-                &mut embd as *mut u32 as *mut c_void,
-                &mut tk as *mut u32 as *mut c_void,
-                &mut sc as *mut f32 as *mut c_void,
-                &mut sm as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.inkling2_router_topk_f32,
-                        [1, 1, 1],
-                        [n_experts as u32, 1, 1],
-                        (n_experts * 4) as u32,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
+        // The router, one block per position.
+        hip_launch_smem!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.inkling2_router_topk_f32,
+            [1, m as u32, 1],
+            [n_experts as u32, 1, 1],
+            (n_experts * 4) as u32;
+            router_w,
+            router_b,
+            x_dev,
+            ids,
+            wts,
+            n_experts as u32,
+            n_embd as u32,
+            top_k as u32,
+            scale,
+            u32::from(softmax),
+        )
+        .ok()?;
 
-        // One indirect GEMV: `grid.y` picks the routed expert inside the kernel.
+        // Gate/up over every (position, slot); the input is shared across slots.
         let gu_handle = self.moe_gemv_handle(gu_codec)?;
         let dn_handle = self.moe_gemv_handle(dn_codec)?;
-        let gemv = |gpu: &mut Gpu,
-                    handle: scoria_hip_rt::KernelHandle,
-                    weight: *mut c_void,
-                    slab: usize,
-                    rows: usize,
-                    k: usize,
-                    inp: *mut c_void,
-                    outp: *mut c_void,
-                    outer: *mut c_void,
-                    apply_outer: u32,
-                    x_stride: usize|
-         -> Option<()> {
-            let mut w = weight;
-            let mut idp = ids;
-            let mut xp = inp;
-            let mut yp = outp;
-            let mut op = outer;
-            let mut slab_u = slab as u32;
-            let mut rows_u = rows as u32;
-            let mut k_u = k as u32;
-            let mut tk = top_k as u32;
-            let mut ao = apply_outer;
-            let mut xs = x_stride as u32;
-            let mut mp = 1u32;
-            let mut xps = k as u32;
-            let mut args: [*mut c_void; 13] = [
-                &mut w as *mut *mut c_void as *mut c_void,
-                &mut idp as *mut *mut c_void as *mut c_void,
-                &mut xp as *mut *mut c_void as *mut c_void,
-                &mut yp as *mut *mut c_void as *mut c_void,
-                &mut op as *mut *mut c_void as *mut c_void,
-                &mut slab_u as *mut u32 as *mut c_void,
-                &mut rows_u as *mut u32 as *mut c_void,
-                &mut k_u as *mut u32 as *mut c_void,
-                &mut tk as *mut u32 as *mut c_void,
-                &mut ao as *mut u32 as *mut c_void,
-                &mut xs as *mut u32 as *mut c_void,
-                &mut mp as *mut u32 as *mut c_void,
-                &mut xps as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                gpu.ctx
-                    .infer_module
-                    .launch_handle(
-                        handle,
-                        [(rows as u32).div_ceil(waves_per_wg), 1, top_k as u32],
-                        [256, 1, 1],
-                        0,
-                        &gpu.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-            Some(())
-        };
-        gemv(
-            self, gu_handle, gu_ptr, gu_slab, gu_rows, n_embd, x_dev, act, gu_outer, 0, 0,
-        )?;
-        {
-            let mut v = act;
-            let mut sc = gu_outer;
-            let mut idp = ids;
-            let mut o = swig;
-            let mut ff_u = ff as u32;
-            let mut n_slots = top_k as u32;
-            let mut gc = gate_cap;
-            let mut uc = up_cap;
-            let mut args: [*mut c_void; 8] = [
-                &mut v as *mut *mut c_void as *mut c_void,
-                &mut sc as *mut *mut c_void as *mut c_void,
-                &mut idp as *mut *mut c_void as *mut c_void,
-                &mut o as *mut *mut c_void as *mut c_void,
-                &mut ff_u as *mut u32 as *mut c_void,
-                &mut n_slots as *mut u32 as *mut c_void,
-                &mut gc as *mut f32 as *mut c_void,
-                &mut uc as *mut f32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.swiglu_capped_f32,
-                        [(ff as u32).div_ceil(256), top_k as u32, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
-        gemv(
-            self, dn_handle, dn_ptr, dn_slab, dn_rows, ff, swig, down, dn_outer, 1, ff,
-        )?;
-        {
-            let mut d = down;
-            let mut w = wts;
-            let mut assign: *mut c_void = std::ptr::null_mut();
-            let mut res = residual;
-            let mut pw = post_w;
-            let mut pc = post_cache;
-            let mut o = out_dev;
-            let mut ne = n_embd as u32;
-            let mut tk = top_k as u32;
-            let mut m = 1u32;
-            let mut boundary = 0u32;
-            let mut args: [*mut c_void; 11] = [
-                &mut d as *mut *mut c_void as *mut c_void,
-                &mut w as *mut *mut c_void as *mut c_void,
-                &mut assign as *mut *mut c_void as *mut c_void,
-                &mut res as *mut *mut c_void as *mut c_void,
-                &mut pw as *mut *mut c_void as *mut c_void,
-                &mut pc as *mut *mut c_void as *mut c_void,
-                &mut o as *mut *mut c_void as *mut c_void,
-                &mut ne as *mut u32 as *mut c_void,
-                &mut tk as *mut u32 as *mut c_void,
-                &mut m as *mut u32 as *mut c_void,
-                &mut boundary as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.moe_reduce_postconv_f32,
-                        [(n_embd as u32).div_ceil(256), 1, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            gu_handle,
+            [
+                (gu_rows as u32).div_ceil(waves_per_wg),
+                m as u32,
+                top_k as u32,
+            ],
+            [256, 1, 1];
+            gu_ptr,
+            ids,
+            x_dev,
+            act,
+            gu_outer,
+            gu_slab as u32,
+            gu_rows as u32,
+            n_embd as u32,
+            top_k as u32,
+            0u32,
+            0u32,
+            m as u32,
+            n_embd as u32,
+        )
+        .ok()?;
+        // Softcapped SwiGLU, the expert's own outer scale applied before the caps.
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.swiglu_capped_f32,
+            [(ff as u32).div_ceil(256), (m * top_k) as u32, 1],
+            [256, 1, 1];
+            act,
+            gu_outer,
+            ids,
+            swig,
+            ff as u32,
+            (m * top_k) as u32,
+            gate_cap,
+            up_cap,
+        )
+        .ok()?;
+        // Down, one input per (position, slot).
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            dn_handle,
+            [
+                (dn_rows as u32).div_ceil(waves_per_wg),
+                m as u32,
+                top_k as u32,
+            ],
+            [256, 1, 1];
+            dn_ptr,
+            ids,
+            swig,
+            down,
+            dn_outer,
+            dn_slab as u32,
+            dn_rows as u32,
+            ff as u32,
+            top_k as u32,
+            1u32,
+            ff as u32,
+            m as u32,
+            (top_k * ff) as u32,
+        )
+        .ok()?;
+        // The epilogue over every position.
+        let assign_null: *mut c_void = std::ptr::null_mut();
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.moe_reduce_postconv_f32,
+            [(n_embd as u32).div_ceil(256), 1, 1],
+            [256, 1, 1];
+            down,
+            wts,
+            assign_null,
+            residual,
+            post_w,
+            post_cache,
+            out_dev,
+            n_embd as u32,
+            top_k as u32,
+            m as u32,
+            0u32,
+        )
+        .ok()?;
         Some(())
     }
 
-    /// The generic device MoE for `m` positions in five launches: one router over the chunk,
-    /// one indirect gate/up GEMV with the position on the grid's `y` axis and the routed slot
-    /// on `z`, the softcapped SwiGLU, one indirect down GEMV, and the fused
-    /// reduce + `ffn_post_conv` + residual epilogue.
-    ///
-    /// The per-position form issued ~600 launches per visit (19 per position) and measured the
-    /// same as the gathered host path: at this size the launch, not the weights, is the cost.
+    /// The MoE for one position already on the card, writing the next hidden state in place.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_generic_into(
+        &mut self,
+        layer: usize,
+        x_dev: *mut c_void,
+        residual: *mut c_void,
+        post_w: *mut c_void,
+        post_cache: *mut c_void,
+        out_dev: *mut c_void,
+        n_embd: usize,
+        ff: usize,
+    ) -> Option<()> {
+        self.moe_generic_launch(
+            layer, 1, x_dev, residual, post_w, post_cache, out_dev, n_embd, ff,
+        )
+    }
+
+    /// The generic device MoE for `m` positions: upload the (MoE input, residual) rows, run
+    /// the shared sequence, and download the epilogue's output.
     #[allow(clippy::too_many_arguments)]
     fn moe_generic_chunk_m(
         &mut self,
@@ -1890,54 +1662,6 @@ impl Gpu {
     ) -> Option<Vec<f32>> {
         let m = moe_ins.len();
         if m == 0 || m > CHUNK_MAX || residuals.len() != m {
-            return None;
-        }
-        let (
-            gu_ptr,
-            gu_slab,
-            gu_rows,
-            gu_outer,
-            gu_codec,
-            dn_ptr,
-            dn_slab,
-            dn_rows,
-            dn_outer,
-            dn_codec,
-            router_w,
-            router_b,
-            scale,
-            n_experts,
-            top_k,
-            softmax,
-            gate_cap,
-            up_cap,
-        ) = {
-            let e = self.experts.get(layer)?.as_ref()?;
-            let gu = e.gate_up.as_ref()?;
-            let dn = e.down.as_ref()?;
-            let r = e.router.as_ref()?;
-            (
-                gu.buf.as_ptr(),
-                gu.slab,
-                gu.rows,
-                gu.outer_dev.as_ptr(),
-                expert_codec(gu.format)?,
-                dn.buf.as_ptr(),
-                dn.slab,
-                dn.rows,
-                dn.outer_dev.as_ptr(),
-                expert_codec(dn.format)?,
-                r.w.as_ptr(),
-                r.bias.as_ptr(),
-                r.scale,
-                r.n_experts,
-                r.top_k,
-                r.softmax,
-                r.gate_cap,
-                r.up_cap,
-            )
-        };
-        if gu_rows != 2 * ff || dn_rows != n_embd {
             return None;
         }
         let mut x_flat = Vec::with_capacity(m * n_embd);
@@ -1978,309 +1702,17 @@ impl Gpu {
             )
             .ok()?;
         }
-        self.ensure_moe_scratch(m, n_experts, top_k, ff, n_embd)?;
-        let (ids, wts, act, swig, down) = {
-            let cur = self.seq_cur.get();
-            let s = self.moe[cur].as_ref()?;
-            (
-                s.ids.as_ptr(),
-                s.wts.as_ptr(),
-                s.act.as_ptr(),
-                s.swig.as_ptr(),
-                s.down.as_ptr(),
-            )
-        };
-        // 1. The router, one block per position.
-        {
-            let mut rw = router_w;
-            let mut rb = router_b;
-            let mut xp = x_dev;
-            let mut idp = ids;
-            let mut wp = wts;
-            let mut ne = n_experts as u32;
-            let mut embd = n_embd as u32;
-            let mut tk = top_k as u32;
-            let mut sc = scale;
-            let mut sm = u32::from(softmax);
-            let mut args: [*mut c_void; 10] = [
-                &mut rw as *mut *mut c_void as *mut c_void,
-                &mut rb as *mut *mut c_void as *mut c_void,
-                &mut xp as *mut *mut c_void as *mut c_void,
-                &mut idp as *mut *mut c_void as *mut c_void,
-                &mut wp as *mut *mut c_void as *mut c_void,
-                &mut ne as *mut u32 as *mut c_void,
-                &mut embd as *mut u32 as *mut c_void,
-                &mut tk as *mut u32 as *mut c_void,
-                &mut sc as *mut f32 as *mut c_void,
-                &mut sm as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.inkling2_router_topk_f32,
-                        [1, m as u32, 1],
-                        [n_experts as u32, 1, 1],
-                        (n_experts * 4) as u32,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
-        // 2. gate/up over every (position, slot); the input is shared across slots.
-        let gu_handle = self.moe_gemv_handle(gu_codec)?;
-        let dn_handle = self.moe_gemv_handle(dn_codec)?;
-        {
-            let waves_per_wg = 256u32 / self.wave_size.max(1);
-            let mut w = gu_ptr;
-            let mut idp = ids;
-            let mut xp = x_dev;
-            let mut yp = act;
-            let mut op = gu_outer;
-            let mut slab_u = gu_slab as u32;
-            let mut rows_u = gu_rows as u32;
-            let mut k_u = n_embd as u32;
-            let mut tk = top_k as u32;
-            let mut ao = 0u32;
-            let mut xs = 0u32;
-            let mut mp = m as u32;
-            let mut xps = n_embd as u32;
-            let mut args: [*mut c_void; 13] = [
-                &mut w as *mut *mut c_void as *mut c_void,
-                &mut idp as *mut *mut c_void as *mut c_void,
-                &mut xp as *mut *mut c_void as *mut c_void,
-                &mut yp as *mut *mut c_void as *mut c_void,
-                &mut op as *mut *mut c_void as *mut c_void,
-                &mut slab_u as *mut u32 as *mut c_void,
-                &mut rows_u as *mut u32 as *mut c_void,
-                &mut k_u as *mut u32 as *mut c_void,
-                &mut tk as *mut u32 as *mut c_void,
-                &mut ao as *mut u32 as *mut c_void,
-                &mut xs as *mut u32 as *mut c_void,
-                &mut mp as *mut u32 as *mut c_void,
-                &mut xps as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        gu_handle,
-                        [
-                            (gu_rows as u32).div_ceil(waves_per_wg),
-                            m as u32,
-                            top_k as u32,
-                        ],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
-        // 3. Softcapped SwiGLU, the expert's own outer scale applied before the caps.
-        {
-            let mut v = act;
-            let mut sc = gu_outer;
-            let mut idp = ids;
-            let mut o = swig;
-            let mut ff_u = ff as u32;
-            let mut n_slots = (m * top_k) as u32;
-            let mut gc = gate_cap;
-            let mut uc = up_cap;
-            let mut args: [*mut c_void; 8] = [
-                &mut v as *mut *mut c_void as *mut c_void,
-                &mut sc as *mut *mut c_void as *mut c_void,
-                &mut idp as *mut *mut c_void as *mut c_void,
-                &mut o as *mut *mut c_void as *mut c_void,
-                &mut ff_u as *mut u32 as *mut c_void,
-                &mut n_slots as *mut u32 as *mut c_void,
-                &mut gc as *mut f32 as *mut c_void,
-                &mut uc as *mut f32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.swiglu_capped_f32,
-                        [(ff as u32).div_ceil(256), (m * top_k) as u32, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
-        // 4. down, one input per (position, slot).
-        {
-            let waves_per_wg = 256u32 / self.wave_size.max(1);
-            let mut w = dn_ptr;
-            let mut idp = ids;
-            let mut xp = swig;
-            let mut yp = down;
-            let mut op = dn_outer;
-            let mut slab_u = dn_slab as u32;
-            let mut rows_u = dn_rows as u32;
-            let mut k_u = ff as u32;
-            let mut tk = top_k as u32;
-            let mut ao = 1u32;
-            let mut xs = ff as u32;
-            let mut mp = m as u32;
-            let mut xps = (top_k * ff) as u32;
-            let mut args: [*mut c_void; 13] = [
-                &mut w as *mut *mut c_void as *mut c_void,
-                &mut idp as *mut *mut c_void as *mut c_void,
-                &mut xp as *mut *mut c_void as *mut c_void,
-                &mut yp as *mut *mut c_void as *mut c_void,
-                &mut op as *mut *mut c_void as *mut c_void,
-                &mut slab_u as *mut u32 as *mut c_void,
-                &mut rows_u as *mut u32 as *mut c_void,
-                &mut k_u as *mut u32 as *mut c_void,
-                &mut tk as *mut u32 as *mut c_void,
-                &mut ao as *mut u32 as *mut c_void,
-                &mut xs as *mut u32 as *mut c_void,
-                &mut mp as *mut u32 as *mut c_void,
-                &mut xps as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        dn_handle,
-                        [
-                            (dn_rows as u32).div_ceil(waves_per_wg),
-                            m as u32,
-                            top_k as u32,
-                        ],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
-        // 5. The epilogue over every position.
-        let out_dev = self.chunk_out.as_ptr();
-        {
-            let mut d = down;
-            let mut w = wts;
-            let mut assign: *mut c_void = std::ptr::null_mut();
-            let mut res = r_dev;
-            let mut pw = post_w;
-            let mut pc = post_cache;
-            let mut o = out_dev;
-            let mut ne = n_embd as u32;
-            let mut tk = top_k as u32;
-            let mut m_u = m as u32;
-            let mut boundary = 0u32;
-            let mut args: [*mut c_void; 11] = [
-                &mut d as *mut *mut c_void as *mut c_void,
-                &mut w as *mut *mut c_void as *mut c_void,
-                &mut assign as *mut *mut c_void as *mut c_void,
-                &mut res as *mut *mut c_void as *mut c_void,
-                &mut pw as *mut *mut c_void as *mut c_void,
-                &mut pc as *mut *mut c_void as *mut c_void,
-                &mut o as *mut *mut c_void as *mut c_void,
-                &mut ne as *mut u32 as *mut c_void,
-                &mut tk as *mut u32 as *mut c_void,
-                &mut m_u as *mut u32 as *mut c_void,
-                &mut boundary as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.moe_reduce_postconv_f32,
-                        [(n_embd as u32).div_ceil(256), 1, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
-        self.stream.synchronize().ok()?;
-        let mut out = vec![0f32; m * n_embd];
-        let dst =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
-        self.chunk_out.copy_to_host(dst).ok()?;
-        Some(out)
-    }
-
-    /// The generic device MoE for `m` positions of one layer: one call per position into the
-    /// same scratch, all on one stream, one download of the epilogue's output.
-    ///
-    /// The per-position calls run in stream order, so the `ffn_post_conv` cache advances across
-    /// positions exactly as the host's `ffn_half` loop does. This replaces the gathered host
-    /// path, which launched one kernel per distinct expert (~100 per visit at chunk 32).
-    #[allow(clippy::too_many_arguments)]
-    #[allow(dead_code)]
-    fn moe_generic_chunk_per_position(
-        &mut self,
-        layer: usize,
-        moe_ins: &[Vec<f32>],
-        residuals: &[Vec<f32>],
-        post_w: *mut c_void,
-        post_cache: *mut c_void,
-        n_embd: usize,
-        ff: usize,
-    ) -> Option<Vec<f32>> {
-        let m = moe_ins.len();
-        if m == 0 || m > CHUNK_MAX || residuals.len() != m {
-            return None;
-        }
-        let mut x_flat = Vec::with_capacity(m * n_embd);
-        let mut r_flat = Vec::with_capacity(m * n_embd);
-        for i in 0..m {
-            if moe_ins[i].len() != n_embd || residuals[i].len() != n_embd {
-                return None;
-            }
-            x_flat.extend_from_slice(&moe_ins[i]);
-            r_flat.extend_from_slice(&residuals[i]);
-        }
-        // `gate_in` holds both chunk-sized vectors side by side.
-        let x_dev = self.gate_in.as_ptr();
-        let r_dev = unsafe { (x_dev as *mut u8).add(m * n_embd * 4) as *mut c_void };
-        let xb =
-            unsafe { std::slice::from_raw_parts(x_flat.as_ptr() as *const u8, x_flat.len() * 4) };
-        let rb =
-            unsafe { std::slice::from_raw_parts(r_flat.as_ptr() as *const u8, r_flat.len() * 4) };
-        // Chunk-sized (294 KiB each), so they bypass the per-visit ring and go through a
-        // pinned buffer of their own. A synchronous copy here would drain the stream; the
-        // buffer is not rewritten until this visit's synchronisation.
-        let need = 2 * m * n_embd * 4;
-        if need > self.chunk_stage.bytes() {
-            return None;
-        }
-        {
-            let stage = self.chunk_stage.as_mut_slice();
-            stage[..x_flat.len() * 4].copy_from_slice(xb);
-            let off = m * n_embd * 4;
-            stage[off..off + r_flat.len() * 4].copy_from_slice(rb);
-        }
-        let base = self.chunk_stage.as_ptr();
-        unsafe {
-            scoria_hip_rt::DeviceBuf::h2d_async(x_dev, base, x_flat.len() * 4, &self.stream)
-                .ok()?;
-            scoria_hip_rt::DeviceBuf::h2d_async(
-                r_dev,
-                base.add(m * n_embd * 4),
-                r_flat.len() * 4,
-                &self.stream,
-            )
-            .ok()?;
-        }
-        let out_dev = self.chunk_out.as_ptr();
-        for i in 0..m {
-            let xp = unsafe { (x_dev as *mut u8).add(i * n_embd * 4) as *mut c_void };
-            let rp = unsafe { (r_dev as *mut u8).add(i * n_embd * 4) as *mut c_void };
-            let op = unsafe { (out_dev as *mut u8).add(i * n_embd * 4) as *mut c_void };
-            self.moe_generic_into(layer, xp, rp, post_w, post_cache, op, n_embd, ff)?;
-        }
+        self.moe_generic_launch(
+            layer,
+            m,
+            x_dev,
+            r_dev,
+            post_w,
+            post_cache,
+            self.chunk_out.as_ptr(),
+            n_embd,
+            ff,
+        )?;
         self.stream.synchronize().ok()?;
         let mut out = vec![0f32; m * n_embd];
         let dst =
@@ -2341,78 +1773,42 @@ impl Gpu {
         let stride = n_slots * 8;
         let bytes = flat.as_slice();
         self.stage_upload(base, bytes)?;
-        let d_ptr = base;
         let f_ptr = unsafe { (base as *mut u8).add(stride) as *mut c_void };
         let g_ptr = unsafe { (base as *mut u8).add(2 * stride) as *mut c_void };
         let z = self.gate_z.as_ptr();
-        {
-            let mut dp = d_ptr;
-            let mut hidden_p = hidden;
-            let mut message_p = message;
-            let mut z_p = z;
-            let mut n_embd_u = n_embd as u32;
-            let mut rank_u = rank as u32;
-            let mut eps_f = eps;
-            let mut slots_u = n_slots as u32;
-            let mut args: [*mut c_void; 8] = [
-                &mut dp as *mut *mut c_void as *mut c_void,
-                &mut hidden_p as *mut *mut c_void as *mut c_void,
-                &mut message_p as *mut *mut c_void as *mut c_void,
-                &mut z_p as *mut *mut c_void as *mut c_void,
-                &mut n_embd_u as *mut u32 as *mut c_void,
-                &mut rank_u as *mut u32 as *mut c_void,
-                &mut eps_f as *mut f32 as *mut c_void,
-                &mut slots_u as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.msg_gate_z4_f32,
-                        [rank as u32, n_slots as u32, 1],
-                        [128, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
-        {
-            let mut fp = f_ptr;
-            let mut gp = g_ptr;
-            let mut z_p = z;
-            let mut hidden_p = hidden;
-            let mut message_p = message;
-            let mut out_p = out;
-            let mut n_embd_u = n_embd as u32;
-            let mut rank_u = rank as u32;
-            let mut slots_u = n_slots as u32;
-            let mut args: [*mut c_void; 9] = [
-                &mut fp as *mut *mut c_void as *mut c_void,
-                &mut gp as *mut *mut c_void as *mut c_void,
-                &mut z_p as *mut *mut c_void as *mut c_void,
-                &mut hidden_p as *mut *mut c_void as *mut c_void,
-                &mut message_p as *mut *mut c_void as *mut c_void,
-                &mut out_p as *mut *mut c_void as *mut c_void,
-                &mut n_embd_u as *mut u32 as *mut c_void,
-                &mut rank_u as *mut u32 as *mut c_void,
-                &mut slots_u as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.msg_gate_apply4_f32,
-                        [(n_embd as u32).div_ceil(256), n_slots as u32, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.msg_gate_z4_f32,
+            [rank as u32, n_slots as u32, 1],
+            [128, 1, 1];
+            base,
+            hidden,
+            message,
+            z,
+            n_embd as u32,
+            rank as u32,
+            eps,
+            n_slots as u32,
+        )
+        .ok()?;
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.msg_gate_apply4_f32,
+            [(n_embd as u32).div_ceil(256), n_slots as u32, 1],
+            [256, 1, 1];
+            f_ptr,
+            g_ptr,
+            z,
+            hidden,
+            message,
+            out,
+            n_embd as u32,
+            rank as u32,
+            n_slots as u32,
+        )
+        .ok()?;
         Some(())
     }
 
@@ -2529,7 +1925,6 @@ impl Gpu {
             rel_in: PerSeq::pair(nseq, &seq_cur, 4096 * 4, "VRAM relative-state buffer"),
             d_pos: PerSeq::pair(nseq, &seq_cur, 4, "VRAM position scalar"),
             streams_dev: PerSeq::pair(nseq, &seq_cur, 4 * max_out * 4, "VRAM stream buffer"),
-            q_probe: DeviceBuf::alloc(max_out * 4).expect("VRAM probe query"),
             part_ml: PerSeq::pair(
                 nseq,
                 &seq_cur,
@@ -2638,13 +2033,12 @@ impl Gpu {
                 })
                 .collect(),
             stage_slot: vec![0; nseq],
-            prof_dl: 0.0,
             resident: resident + pending_gate_bytes + pending_rel_bytes,
         }
     }
 
-    /// Upload `output.weight` and the sampler scratch.
-    fn upload_head(&mut self, file: &GgufFile, vocab: usize, k: usize) -> bool {
+    /// Upload `output.weight`, `output_norm.weight`, and the sampler scratch.
+    fn upload_head(&mut self, file: &GgufFile, vocab: usize, k: usize, norm_w: &[f32]) -> bool {
         if self.head.is_some() {
             return true;
         }
@@ -2654,20 +2048,27 @@ impl Gpu {
         let Ok(logits) = DeviceBuf::alloc(vocab * 4) else {
             return false;
         };
-        let (Ok(normed), Ok(argmax_vals), Ok(argmax_idxs), Ok(argmax_out)) = (
+        let (Ok(normed), Ok(mut norm_dev), Ok(argmax_vals), Ok(argmax_idxs), Ok(argmax_out)) = (
             DeviceBuf::alloc(k * 4),
+            DeviceBuf::alloc(norm_w.len() * 4),
             DeviceBuf::alloc(ARGMAX_STAGE1_BLOCKS as usize * 4),
             DeviceBuf::alloc(ARGMAX_STAGE1_BLOCKS as usize * 4),
             DeviceBuf::alloc(4),
         ) else {
             return false;
         };
-        self.resident += w.buf.bytes() + logits.bytes() + normed.bytes();
+        let norm_bytes =
+            unsafe { std::slice::from_raw_parts(norm_w.as_ptr() as *const u8, norm_w.len() * 4) };
+        if norm_dev.copy_from_host(norm_bytes).is_err() {
+            return false;
+        }
+        self.resident += w.buf.bytes() + logits.bytes() + normed.bytes() + norm_dev.bytes();
         self.head = Some(GpuHead {
             w,
             vocab,
             logits,
             normed,
+            norm_dev,
             argmax_vals,
             argmax_idxs,
             argmax_out,
@@ -2675,7 +2076,8 @@ impl Gpu {
         true
     }
 
-    /// Apply one gate to `m` positions in a single launch: `pairs[i] = (hidden, message)`.
+    /// Apply one gate to `m` positions: the two-phase `z` projection and elementwise mix,
+    /// then one download. `pairs[i] = (hidden, message)`.
     fn apply_gate_m(
         &mut self,
         layer: usize,
@@ -2688,9 +2090,15 @@ impl Gpu {
         if m == 0 {
             return Some(Vec::new());
         }
-        let rank = self.gates.get(layer)?.as_ref()?.get(slot)?.rank;
+        let (down, forget, gain, rank) = {
+            let g = self.gates.get(layer)?.as_ref()?.get(slot)?;
+            (g.down.as_ptr(), g.forget.as_ptr(), g.gain.as_ptr(), g.rank)
+        };
+        if rank == 0 || rank > 256 {
+            return None;
+        }
         // Layout is `[m][n_embd]` hidden rows followed by `[m][n_embd]` message rows, which
-        // is what the kernel's `base + blockIdx.y * n_embd` indexing expects.
+        // is what the kernel's `p * n_embd` indexing expects.
         let mut flat = Vec::with_capacity(m * 2 * n_embd);
         for (h, _) in pairs {
             flat.extend_from_slice(h);
@@ -2701,43 +2109,42 @@ impl Gpu {
         let bytes =
             unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4) };
         self.gate_in.copy_from_host(bytes).ok()?;
-        let g = self.gates.get(layer)?.as_ref()?.get(slot)?;
-        let mut down_p = g.down.as_ptr();
-        let mut forget_p = g.forget.as_ptr();
-        let mut gain_p = g.gain.as_ptr();
-        let mut hidden_p = self.gate_in.as_ptr();
-        let mut message_p =
+        let hidden_p = self.gate_in.as_ptr();
+        let message_p =
             unsafe { (self.gate_in.as_ptr() as *mut u8).add(m * n_embd * 4) as *mut c_void };
-        let mut out_p = self.gate_out.as_ptr();
-        let mut n_embd_u = n_embd as u32;
-        let mut rank_u = rank as u32;
-        let mut eps_f = eps;
-        let mut m_u = m as u32;
-        let mut args: [*mut c_void; 10] = [
-            &mut down_p as *mut *mut c_void as *mut c_void,
-            &mut forget_p as *mut *mut c_void as *mut c_void,
-            &mut gain_p as *mut *mut c_void as *mut c_void,
-            &mut hidden_p as *mut *mut c_void as *mut c_void,
-            &mut message_p as *mut *mut c_void as *mut c_void,
-            &mut out_p as *mut *mut c_void as *mut c_void,
-            &mut n_embd_u as *mut u32 as *mut c_void,
-            &mut rank_u as *mut u32 as *mut c_void,
-            &mut eps_f as *mut f32 as *mut c_void,
-            &mut m_u as *mut u32 as *mut c_void,
-        ];
-        unsafe {
-            self.ctx
-                .infer_module
-                .launch_handle(
-                    self.ctx.infer.inkling2_msg_gate_f32,
-                    [1, m as u32, 1],
-                    [256, 1, 1],
-                    0,
-                    &self.stream,
-                    &mut args,
-                )
-                .ok()?;
-        }
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.msg_gate_z_f32,
+            [rank as u32, m as u32, 1],
+            [128, 1, 1];
+            down,
+            hidden_p,
+            message_p,
+            self.gate_z.as_ptr(),
+            n_embd as u32,
+            rank as u32,
+            eps,
+            m as u32,
+        )
+        .ok()?;
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.msg_gate_apply_f32,
+            [(n_embd as u32).div_ceil(256), m as u32, 1],
+            [256, 1, 1];
+            forget,
+            gain,
+            self.gate_z.as_ptr(),
+            hidden_p,
+            message_p,
+            self.gate_out.as_ptr(),
+            n_embd as u32,
+            rank as u32,
+            m as u32,
+        )
+        .ok()?;
         self.stream.synchronize().ok()?;
         let total = m * n_embd;
         let mut outs = vec![0f32; total];
@@ -2750,95 +2157,6 @@ impl Gpu {
     /// Whether this layer's four message gates are resident.
     fn gates_resident(&self, layer: usize) -> bool {
         self.gates.get(layer).is_some_and(|g| g.is_some())
-    }
-
-    /// Apply several message gates of one layer in a single round trip: one upload of the
-    /// `(hidden, message)` pairs, one launch per gate back to back, one synchronise, one
-    /// download of the results. The host version allocated ~8 vectors and ran three scalar
-    /// matvecs per gate; 72 gates per token measured 0.034 s.
-    fn apply_gates(
-        &mut self,
-        layer: usize,
-        slots: &[usize],
-        inputs: &[(&[f32], &[f32])],
-        n_embd: usize,
-        eps: f32,
-    ) -> Option<Vec<Vec<f32>>> {
-        let ranks: Vec<usize> = {
-            let gs = self.gates.get(layer)?.as_ref()?;
-            slots
-                .iter()
-                .map(|&s| gs.get(s).map(|g| g.rank))
-                .collect::<Option<Vec<usize>>>()?
-        };
-        debug_assert_eq!(inputs.len(), slots.len());
-        let pair = 2 * n_embd * 4;
-        let mut flat = Vec::with_capacity(inputs.len() * 2 * n_embd);
-        for (h, m) in inputs {
-            flat.extend_from_slice(h);
-            flat.extend_from_slice(m);
-        }
-        let bytes =
-            unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4) };
-        self.gate_in.copy_from_host(bytes).ok()?;
-
-        // Each launch's arguments are addresses of locals, so they must be built and
-        // consumed in the same scope: collecting them first leaves dangling pointers and
-        // the kernel reads its operand pointers out of freed stack (this faulted at
-        // 0x100000000 the first time).
-        for (i, &slot) in slots.iter().enumerate() {
-            let g = self.gates.get(layer)?.as_ref()?.get(slot)?;
-            let mut down_p = g.down.as_ptr();
-            let mut forget_p = g.forget.as_ptr();
-            let mut gain_p = g.gain.as_ptr();
-            let mut hidden_p =
-                unsafe { (self.gate_in.as_ptr() as *mut u8).add(i * pair) as *mut c_void };
-            let mut message_p = unsafe {
-                (self.gate_in.as_ptr() as *mut u8).add(i * pair + n_embd * 4) as *mut c_void
-            };
-            let mut out_p =
-                unsafe { (self.gate_out.as_ptr() as *mut u8).add(i * n_embd * 4) as *mut c_void };
-            let mut n_embd_u = n_embd as u32;
-            let mut rank_u = ranks[i] as u32;
-            let mut eps_f = eps;
-            let mut one_u = 1u32;
-            let mut args: [*mut c_void; 10] = [
-                &mut down_p as *mut *mut c_void as *mut c_void,
-                &mut forget_p as *mut *mut c_void as *mut c_void,
-                &mut gain_p as *mut *mut c_void as *mut c_void,
-                &mut hidden_p as *mut *mut c_void as *mut c_void,
-                &mut message_p as *mut *mut c_void as *mut c_void,
-                &mut out_p as *mut *mut c_void as *mut c_void,
-                &mut n_embd_u as *mut u32 as *mut c_void,
-                &mut rank_u as *mut u32 as *mut c_void,
-                &mut eps_f as *mut f32 as *mut c_void,
-                &mut one_u as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.inkling2_msg_gate_f32,
-                        [1, 1, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
-        self.stream.synchronize().ok()?;
-        let total = slots.len() * n_embd;
-        let mut outs = vec![0f32; total];
-        let dst =
-            unsafe { std::slice::from_raw_parts_mut(outs.as_mut_ptr() as *mut u8, total * 4) };
-        self.gate_out.copy_to_host(dst).ok()?;
-        Some(
-            outs.chunks(n_embd)
-                .map(|c| c.to_vec())
-                .collect::<Vec<Vec<f32>>>(),
-        )
     }
 
     /// Upload every layer's attention tables and create the per-visit KV ring and
@@ -2982,28 +2300,85 @@ impl Gpu {
         let nseq = self.nseq;
         self.dev_visits = (0..nseq).map(|_| build_visits()).collect();
         self.resident += bytes_added;
-        if std::env::var_os("SCORIA_VRAM_REPORT").is_some() {
-            // What a second decode sequence would cost: its own KV rings, convolution
-            // histories and ffn caches, since those are per (layer, visit).
-            let (free, total) = scoria_hip_rt::mem_info().unwrap_or((0, 0));
-            eprintln!(
-                "[vram] visit state {:.1} MiB ({nseq} sequences), resident total {:.1} MiB, free {:.1} MiB of {:.1} MiB",
-                bytes_added as f64 / (1u64 << 20) as f64,
-                self.resident as f64 / (1u64 << 20) as f64,
-                free as f64 / (1u64 << 20) as f64,
-                total as f64 / (1u64 << 20) as f64
-            );
+    }
+
+    /// Keep every expert tensor the device can decode resident, one allocation at a time,
+    /// and give up on a tensor (not on the whole run) if VRAM runs out. This is the
+    /// residency half of a tiered store: the hot set is whatever fits, the cold set is the
+    /// GGUF mmap, and residency is decided per tensor because half an expert tensor is
+    /// never useful.
+    fn upload_experts(&mut self, file: &GgufFile, moes: &[Moe], residency: bool) -> usize {
+        if !residency || std::env::var_os("SCORIA_NO_EXPERT_UPLOAD").is_some() {
+            self.experts = (0..moes.len()).map(|_| None).collect();
+            return 0;
         }
-        if std::env::var_os("SCORIA_TRACE_CHUNK").is_some() {
-            eprintln!(
-                "[dev-attn] tables {}/{}, visits {}/{}, pos_cap {}",
-                self.dev_attn.iter().filter(|t| t.is_some()).count(),
-                layers.len(),
-                self.dev_visits[0].iter().filter(|v| v.is_some()).count(),
-                visits.len(),
-                pos_cap
+        let mut resident = 0;
+        self.experts = Vec::with_capacity(moes.len());
+        for moe in moes {
+            let gu = moe.gate_up_tensor();
+            let dn = moe.down_tensor();
+            let gu_buf = upload_if_supported(
+                file,
+                &gu.info,
+                &self.ctx,
+                gu.out_dim,
+                gu.in_dim,
+                gu.outer.clone(),
             );
+            let dn_buf = upload_if_supported(
+                file,
+                &dn.info,
+                &self.ctx,
+                dn.out_dim,
+                dn.in_dim,
+                dn.outer.clone(),
+            );
+            resident += gu_buf.as_ref().map(|t| t.buf.bytes()).unwrap_or(0);
+            resident += dn_buf.as_ref().map(|t| t.buf.bytes()).unwrap_or(0);
+            // The router is only worth uploading if both expert matrices landed.
+            let router = if gu_buf.is_some() && dn_buf.is_some() {
+                let (w, bias, scale, n_experts, top_k, softmax) = moe.router_parts();
+                let wb = DeviceBuf::alloc(w.len() * 4).ok().and_then(|mut b| {
+                    b.copy_from_host(unsafe {
+                        std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 4)
+                    })
+                    .ok()
+                    .map(|()| b)
+                });
+                let bb = DeviceBuf::alloc(bias.len() * 4).ok().and_then(|mut b| {
+                    b.copy_from_host(unsafe {
+                        std::slice::from_raw_parts(bias.as_ptr() as *const u8, bias.len() * 4)
+                    })
+                    .ok()
+                    .map(|()| b)
+                });
+                match (wb, bb) {
+                    (Some(wb), Some(bb)) => {
+                        resident += wb.bytes() + bb.bytes();
+                        let (gate_cap, up_cap) = moe.caps();
+                        Some(MoeRouter {
+                            w: wb,
+                            bias: bb,
+                            scale,
+                            n_experts,
+                            top_k,
+                            softmax,
+                            gate_cap,
+                            up_cap,
+                        })
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            self.experts.push(Some(GpuExperts {
+                gate_up: gu_buf,
+                down: dn_buf,
+                router,
+            }));
         }
+        resident
     }
 
     /// Clear every per-visit KV ring and convolution history. `Model::reset` rebuilds the
@@ -3115,6 +2490,8 @@ impl Gpu {
             let bytes =
                 unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4) };
             self.stage_upload(self.x.as_ptr(), bytes)?;
+            let kv_pos_u32 = kv_pos as u32;
+            self.stage_upload(self.d_pos.as_ptr(), &kv_pos_u32.to_le_bytes())?;
         }
 
         // 1b. The message gates (loop visits) and the input norms run here, into `streams_dev`.
@@ -3153,7 +2530,6 @@ impl Gpu {
                     }
                     None => self.msg_dev.as_ptr(),
                 };
-                let mut done = false;
                 if self
                     .msg_gate_launch_grp(
                         layer,
@@ -3164,12 +2540,9 @@ impl Gpu {
                         n_embd,
                         eps,
                     )
-                    .is_some()
+                    .is_none()
                 {
-                    done = true;
-                }
-                if !done {
-                    // Ranks differ across the layer's gates: fall back to one launch per slot.
+                    // Ranks differ across the layer's gates: one launch per slot.
                     for slot in 0..3 {
                         let hidden_p = unsafe {
                             (hidden_base as *mut u8).add(slot * n_embd * 4) as *mut c_void
@@ -3180,8 +2553,14 @@ impl Gpu {
                             (self.streams_dev.as_ptr() as *mut u8).add(slot * n_embd * 4)
                                 as *mut c_void
                         };
-                        self.msg_gate_launch(
-                            layer, slot, hidden_p, message_p, out_p, n_embd, eps, 1,
+                        self.msg_gate_launch_grp(
+                            layer,
+                            &[slot],
+                            hidden_p,
+                            message_p,
+                            out_p,
+                            n_embd,
+                            eps,
                         )?;
                     }
                 }
@@ -3194,35 +2573,21 @@ impl Gpu {
                 _ => (std::ptr::null_mut(), 0usize),
             };
             if !w_ptr.is_null() {
-                let mut x_in = self.streams_dev.as_ptr();
-                let mut w_arg = w_ptr;
-                let mut x_out = self.streams_dev.as_ptr();
-                let mut n_slots = 3u32;
-                let mut n_embd_u = n_embd as u32;
-                let mut stride_u = w_stride as u32;
-                let mut eps_f = eps;
-                let mut args: [*mut c_void; 7] = [
-                    &mut x_in as *mut *mut c_void as *mut c_void,
-                    &mut w_arg as *mut *mut c_void as *mut c_void,
-                    &mut x_out as *mut *mut c_void as *mut c_void,
-                    &mut n_slots as *mut u32 as *mut c_void,
-                    &mut n_embd_u as *mut u32 as *mut c_void,
-                    &mut stride_u as *mut u32 as *mut c_void,
-                    &mut eps_f as *mut f32 as *mut c_void,
-                ];
-                unsafe {
-                    self.ctx
-                        .infer_module
-                        .launch_handle(
-                            self.ctx.infer.rmsnorm_slots_f32,
-                            [3, 1, 1],
-                            [256, 1, 1],
-                            0,
-                            &self.stream,
-                            &mut args,
-                        )
-                        .ok()?;
-                }
+                hip_launch!(
+                    self.ctx,
+                    &self.stream,
+                    self.ctx.infer.rmsnorm_slots_f32,
+                    [3, 1, 1],
+                    [256, 1, 1];
+                    self.streams_dev.as_ptr(),
+                    w_ptr,
+                    self.streams_dev.as_ptr(),
+                    3u32,
+                    n_embd as u32,
+                    w_stride as u32,
+                    eps,
+                )
+                .ok()?;
             }
             x_base = self.streams_dev.as_ptr();
             let _ = (log_alpha, log_floor);
@@ -3236,73 +2601,52 @@ impl Gpu {
         // The six projections are independent (disjoint outputs, one shared input), so the
         // first three go on the main stream and the last three on a second one: a fork/join
         // pair lets their ramp and drain overlap.
-        let split = !self.pair_mode && std::env::var_os("SCORIA_ONE_STREAM").is_none();
+        let split = !self.pair_mode;
         let seqf = self.seq_cur.get();
         if split {
             self.ev_fork[seqf].record(&self.stream).ok()?;
             self.proj_stream.wait_event(&self.ev_fork[seqf]).ok()?;
         }
         for i in 0..6 {
-            if skip_stage("proj") {
-                continue;
-            }
             let stream = if split && i >= 3 {
                 &self.proj_stream
             } else {
                 &self.stream
             };
-            let mut arg_w = weights[i].ptr;
-            let mut arg_x = unsafe { (x_base as *mut u8).add(x_off[i] * 4) as *mut c_void };
-            let mut arg_bias: *mut c_void = std::ptr::null_mut();
-            let mut arg_y = unsafe { (self.y.as_ptr() as *mut u8).add(off[i] * 4) as *mut c_void };
-            let mut arg_n = dims[i] as u32;
-            let mut arg_k = n_embd as u32;
+            let x_arg = unsafe { (x_base as *mut u8).add(x_off[i] * 4) as *mut c_void };
+            let y_arg = unsafe { (self.y.as_ptr() as *mut u8).add(off[i] * 4) as *mut c_void };
+            let bias_null: *mut c_void = std::ptr::null_mut();
             if let Some((handle, rows)) = weights[i].gemv {
-                let mut args: [*mut c_void; 6] = [
-                    &mut arg_w as *mut *mut c_void as *mut c_void,
-                    &mut arg_x as *mut *mut c_void as *mut c_void,
-                    &mut arg_bias as *mut *mut c_void as *mut c_void,
-                    &mut arg_y as *mut *mut c_void as *mut c_void,
-                    &mut arg_n as *mut u32 as *mut c_void,
-                    &mut arg_k as *mut u32 as *mut c_void,
-                ];
-                unsafe {
-                    self.ctx
-                        .infer_module
-                        .launch_handle(
-                            handle,
-                            [((dims[i] as u32).div_ceil(rows)), 1, 1],
-                            [128, 1, 1],
-                            0,
-                            stream,
-                            &mut args,
-                        )
-                        .ok()?;
-                }
-                continue;
-            }
-            let mut arg_m = 1u32;
-            let mut args: [*mut c_void; 7] = [
-                &mut arg_w as *mut *mut c_void as *mut c_void,
-                &mut arg_x as *mut *mut c_void as *mut c_void,
-                &mut arg_bias as *mut *mut c_void as *mut c_void,
-                &mut arg_y as *mut *mut c_void as *mut c_void,
-                &mut arg_m as *mut u32 as *mut c_void,
-                &mut arg_n as *mut u32 as *mut c_void,
-                &mut arg_k as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        weights[i].handle,
-                        [(dims[i] as u32).div_ceil(waves_per_wg), 1, 1],
-                        [256, 1, 1],
-                        0,
-                        stream,
-                        &mut args,
-                    )
-                    .ok()?;
+                hip_launch!(
+                    self.ctx,
+                    stream,
+                    handle,
+                    [(dims[i] as u32).div_ceil(rows), 1, 1],
+                    [128, 1, 1];
+                    weights[i].ptr,
+                    x_arg,
+                    bias_null,
+                    y_arg,
+                    dims[i] as u32,
+                    n_embd as u32,
+                )
+                .ok()?;
+            } else {
+                hip_launch!(
+                    self.ctx,
+                    stream,
+                    weights[i].handle,
+                    [(dims[i] as u32).div_ceil(waves_per_wg), 1, 1],
+                    [256, 1, 1];
+                    weights[i].ptr,
+                    x_arg,
+                    bias_null,
+                    y_arg,
+                    1u32,
+                    dims[i] as u32,
+                    n_embd as u32,
+                )
+                .ok()?;
             }
         }
 
@@ -3311,16 +2655,10 @@ impl Gpu {
             self.stream.wait_event(&self.ev_join[seqf]).ok()?;
         }
 
-        let _ = &self.y;
-        // 3-7. The independent preparation as one launch, then the two dependent stages:
-        // `prep` (query prep, relative-state prep, and the dynamic tap projections for a full
-        // layer), `conv4_kv` (both 4-tap convolutions), `kv_finalize` (K clip, V RMSNorm and
-        // the append into this visit's ring). Nine launches and two device-to-device copies
-        // become three launches; a lone launch of this size costs more than its arithmetic
-        // because a visit is a dependent chain.
+        // 3-7. `prep` (query/rel prep + dynamic tap projections), `conv4_kv`, and `kv_finalize`.
         let has_dyn = self.dev_attn.get(layer)?.as_ref()?.conv_k_proj.is_some();
         let n_tap = kv_heads * 4;
-        if !skip_stage("prep") {
+        {
             let tables = self.dev_attn.get(layer)?.as_ref()?;
             let (dyn_k, dyn_v) = if has_dyn {
                 (
@@ -3330,408 +2668,208 @@ impl Gpu {
             } else {
                 (std::ptr::null_mut(), std::ptr::null_mut())
             };
-            let mut arg_q = unsafe { (self.y.as_ptr() as *mut u8).add(off[0] * 4) as *mut c_void };
-            let mut arg_qs = tables.q_clip.as_ptr();
-            let mut arg_rel =
-                unsafe { (self.y.as_ptr() as *mut u8).add(off[3] * 4) as *mut c_void };
-            let mut arg_rs = tables.rel_scale.as_ptr();
-            let mut arg_dk = dyn_k;
-            let mut arg_dv = dyn_v;
-            let mut arg_x = x_base;
-            let mut arg_dout = self.dyn_buf.as_ptr();
-            let mut n_heads_u = n_heads as u32;
-            let mut d_rel_u = d_rel as u32;
-            let mut q_clip_f = qk_clip;
-            let mut rel_clip_f = tables.rel_clip;
-            let mut n_embd_u = n_embd as u32;
-            let mut n_tap_u = if has_dyn { n_tap as u32 } else { 0u32 };
-            let mut head_dim_u = head_dim as u32;
-            // The log-scale factor is computed on the card from the visit's position, so a
-            // captured graph knows no host scalar. `alpha == 0` is the sliding case (tau = 1).
-            let mut pos_arg = self.d_pos.as_ptr();
-            let mut alpha_f = if sliding { 0.0f32 } else { tables.log_alpha };
-            let mut floor_u = tables.log_floor as u32;
-            let mut args: [*mut c_void; 18] = [
-                &mut arg_q as *mut *mut c_void as *mut c_void,
-                &mut arg_qs as *mut *mut c_void as *mut c_void,
-                &mut arg_rel as *mut *mut c_void as *mut c_void,
-                &mut arg_rs as *mut *mut c_void as *mut c_void,
-                &mut arg_dk as *mut *mut c_void as *mut c_void,
-                &mut arg_dv as *mut *mut c_void as *mut c_void,
-                &mut arg_x as *mut *mut c_void as *mut c_void,
-                &mut arg_dout as *mut *mut c_void as *mut c_void,
-                &mut n_heads_u as *mut u32 as *mut c_void,
-                &mut d_rel_u as *mut u32 as *mut c_void,
-                &mut q_clip_f as *mut f32 as *mut c_void,
-                &mut rel_clip_f as *mut f32 as *mut c_void,
-                &mut n_embd_u as *mut u32 as *mut c_void,
-                &mut n_tap_u as *mut u32 as *mut c_void,
-                &mut head_dim_u as *mut u32 as *mut c_void,
-                &mut pos_arg as *mut *mut c_void as *mut c_void,
-                &mut alpha_f as *mut f32 as *mut c_void,
-                &mut floor_u as *mut u32 as *mut c_void,
-            ];
+            let n_tap_u = if has_dyn { n_tap as u32 } else { 0u32 };
+            let alpha_f = if sliding { 0.0f32 } else { tables.log_alpha };
             let blocks = 2 * n_heads as u32 + 2 * n_tap_u;
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.prep_f32,
-                        [blocks, 1, 1],
-                        [32, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
+            let q_ptr = unsafe { (self.y.as_ptr() as *mut u8).add(off[0] * 4) as *mut c_void };
+            let rel_ptr = unsafe { (self.y.as_ptr() as *mut u8).add(off[3] * 4) as *mut c_void };
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                self.ctx.infer.prep_f32,
+                [blocks, 1, 1],
+                [32, 1, 1];
+                q_ptr,
+                tables.q_clip.as_ptr(),
+                rel_ptr,
+                tables.rel_scale.as_ptr(),
+                dyn_k,
+                dyn_v,
+                x_base,
+                self.dyn_buf.as_ptr(),
+                n_heads as u32,
+                d_rel as u32,
+                qk_clip,
+                tables.rel_clip,
+                n_embd as u32,
+                n_tap_u,
+                head_dim as u32,
+                self.d_pos.as_ptr(),
+                alpha_f,
+                tables.log_floor as u32,
+            )
+            .ok()?;
 
-        // Both 4-tap convolutions, one launch.
-        if !skip_stage("prep") {
-            let tables = self.dev_attn.get(layer)?.as_ref()?;
             let dv = self.dev_visits[seq].get(visit)?.as_ref()?;
-            let mut arg_x = unsafe { (self.y.as_ptr() as *mut u8).add(off[1] * 4) as *mut c_void };
-            let mut arg_sk = tables.conv_k.as_ptr();
-            let mut arg_sv = tables.conv_v.as_ptr();
-            // The *projected* taps (`dyn_buf`), not the projection weights: `prep` wrote the
-            // K rows at [0, n_tap) and the V rows at [n_tap, 2*n_tap).
-            let mut arg_dk = self.dyn_buf.as_ptr();
-            let mut arg_dv =
+            let kv_x = unsafe { (self.y.as_ptr() as *mut u8).add(off[1] * 4) as *mut c_void };
+            let dyn_v_ptr =
                 unsafe { (self.dyn_buf.as_ptr() as *mut u8).add(n_tap * 4) as *mut c_void };
-            let mut arg_ck = dv.k_conv.as_ptr();
-            let mut arg_cv = dv.v_conv.as_ptr();
-            let mut channels = kv_dim as u32;
-            let mut head_dim_u = head_dim as u32;
-            let mut has_dyn_u = u32::from(has_dyn);
-            let mut args: [*mut c_void; 10] = [
-                &mut arg_x as *mut *mut c_void as *mut c_void,
-                &mut arg_sk as *mut *mut c_void as *mut c_void,
-                &mut arg_sv as *mut *mut c_void as *mut c_void,
-                &mut arg_dk as *mut *mut c_void as *mut c_void,
-                &mut arg_dv as *mut *mut c_void as *mut c_void,
-                &mut arg_ck as *mut *mut c_void as *mut c_void,
-                &mut arg_cv as *mut *mut c_void as *mut c_void,
-                &mut channels as *mut u32 as *mut c_void,
-                &mut head_dim_u as *mut u32 as *mut c_void,
-                &mut has_dyn_u as *mut u32 as *mut c_void,
-            ];
-            let _ = (&tables, has_dyn, &n_tap);
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.conv4_kv_f32,
-                        [(kv_dim as u32).div_ceil(256), 2, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                self.ctx.infer.conv4_kv_f32,
+                [(kv_dim as u32).div_ceil(256), 2, 1],
+                [256, 1, 1];
+                kv_x,
+                tables.conv_k.as_ptr(),
+                tables.conv_v.as_ptr(),
+                self.dyn_buf.as_ptr(),
+                dyn_v_ptr,
+                dv.k_conv.as_ptr(),
+                dv.v_conv.as_ptr(),
+                kv_dim as u32,
+                head_dim as u32,
+                u32::from(has_dyn),
+            )
+            .ok()?;
+
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                self.ctx.infer.kv_finalize_f32,
+                [kv_heads as u32, 2, 1],
+                [32, 1, 1];
+                kv_x,
+                kv_heads as u32,
+                head_dim as u32,
+                qk_clip,
+                eps,
+                dv.kv.as_ptr(),
+                self.d_pos.as_ptr(),
+                dv.capacity as u32,
+                u32::from(sliding),
+            )
+            .ok()?;
         }
 
-        // K clip, V RMSNorm, and the ring append, one launch.
-        let slot = if sliding { kv_pos % capacity } else { kv_pos };
-        if !skip_stage("prep") {
-            let dv = self.dev_visits[seq].get(visit)?.as_ref()?;
-            let mut arg_x = unsafe { (self.y.as_ptr() as *mut u8).add(off[1] * 4) as *mut c_void };
-            let mut n_kv_u = kv_heads as u32;
-            let mut head_dim_u = head_dim as u32;
-            let mut clip = qk_clip;
-            let mut eps_f = eps;
-            let mut ring = dv.kv.as_ptr();
-            let mut k_off = (slot * kv_dim) as u32;
-            let mut v_off = (dv.capacity * kv_dim + slot * kv_dim) as u32;
-            let mut args: [*mut c_void; 8] = [
-                &mut arg_x as *mut *mut c_void as *mut c_void,
-                &mut n_kv_u as *mut u32 as *mut c_void,
-                &mut head_dim_u as *mut u32 as *mut c_void,
-                &mut clip as *mut f32 as *mut c_void,
-                &mut eps_f as *mut f32 as *mut c_void,
-                &mut ring as *mut *mut c_void as *mut c_void,
-                &mut k_off as *mut u32 as *mut c_void,
-                &mut v_off as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.kv_finalize_f32,
-                        [kv_heads as u32, 2, 1],
-                        [32, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
+        let nk_stride = if sliding {
+            rel_extent.min(capacity)
+        } else {
+            capacity
+        };
+        let window_u = if sliding { rel_extent as u32 } else { 0u32 };
 
         // 9. Relative-position bias, from the resident relative state.
-        let bias = if skip_stage("relbias") {
-            Vec::new()
-        } else {
-            let rel_ptr = unsafe { (self.y.as_ptr() as *mut u8).add(off[3] * 4) as *mut c_void };
-            let window = if sliding { rel_extent } else { 0 };
-            self.rel_bias_at(
-                layer, rel_ptr, n_heads, d_rel, rel_extent, kv_pos, capacity, window, 0, false,
-            )?
-        };
+        let rel_ptr = unsafe { (self.y.as_ptr() as *mut u8).add(off[3] * 4) as *mut c_void };
+        let window = if sliding { rel_extent } else { 0 };
+        let bias = self.rel_bias_at(
+            layer, rel_ptr, n_heads, d_rel, rel_extent, kv_pos, capacity, window, 0, false,
+        )?;
         let _ = (&bias, n_k);
 
-        if let Some(path) = std::env::var_os("SCORIA_DEV_RING_DUMP") {
-            let n_k = kv_pos + 1;
-            let mut kvv = vec![0f32; 2 * n_k * kv_dim];
-            {
-                let dv = self.dev_visits[seq].get(visit)?.as_ref()?;
-                let bytes = n_k * kv_dim * 4;
-                let dst =
-                    unsafe { std::slice::from_raw_parts_mut(kvv.as_mut_ptr() as *mut u8, bytes) };
-                dv.kv.copy_to_host_at(0, dst).ok()?;
-                let dst2 = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        kvv.as_mut_ptr().add(n_k * kv_dim) as *mut u8,
-                        bytes,
-                    )
-                };
-                dv.kv.copy_to_host_at(dv.capacity * kv_dim * 4, dst2).ok()?;
-            }
-            let mut bytes = Vec::new();
-            for x in kvv.iter() {
-                bytes.extend_from_slice(&x.to_le_bytes());
-            }
-            std::fs::write(
-                format!("{}.{}.{}", path.to_string_lossy(), layer, visit),
-                bytes,
-            )
-            .ok();
-        }
-
-        // 9. Ring decode attention.
-        if !skip_stage("attn") {
-            let (kv_ptr, cap) = {
-                let dv = self.dev_visits[seq].get(visit)?.as_ref()?;
-                (dv.kv.as_ptr(), dv.capacity)
-            };
-            let mut arg_q = unsafe { (self.y.as_ptr() as *mut u8).add(off[0] * 4) as *mut c_void };
-            let mut arg_k = kv_ptr;
-            let mut arg_v = unsafe { (kv_ptr as *mut u8).add(cap * kv_dim * 4) as *mut c_void };
-            let mut arg_bias = self.bias_buf.as_ptr();
-            let mut arg_sink =
-                unsafe { (self.y.as_ptr() as *mut u8).add(off[5] * 4) as *mut c_void };
-            let mut arg_ml = self.part_ml.as_ptr();
-            let mut arg_pacc = self.part_acc.as_ptr();
-            let mut pos_p = self.d_pos.as_ptr();
-            let mut n_heads_u = n_heads as u32;
-            let mut n_kv_u = kv_heads as u32;
-            let mut head_dim_u = head_dim as u32;
-            let mut window = if sliding { rel_extent as u32 } else { 0u32 };
-            let mut cap_u = cap as u32;
-            let mut nk_u = n_k as u32;
-            let mut splits_u = SPLITS as u32;
-            let mut args: [*mut c_void; 15] = [
-                &mut arg_q as *mut *mut c_void as *mut c_void,
-                &mut arg_k as *mut *mut c_void as *mut c_void,
-                &mut arg_v as *mut *mut c_void as *mut c_void,
-                &mut arg_bias as *mut *mut c_void as *mut c_void,
-                &mut arg_sink as *mut *mut c_void as *mut c_void,
-                &mut arg_ml as *mut *mut c_void as *mut c_void,
-                &mut arg_pacc as *mut *mut c_void as *mut c_void,
-                &mut pos_p as *mut *mut c_void as *mut c_void,
-                &mut n_heads_u as *mut u32 as *mut c_void,
-                &mut n_kv_u as *mut u32 as *mut c_void,
-                &mut head_dim_u as *mut u32 as *mut c_void,
-                &mut window as *mut u32 as *mut c_void,
-                &mut cap_u as *mut u32 as *mut c_void,
-                &mut nk_u as *mut u32 as *mut c_void,
-                &mut splits_u as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.attn_decode_ring_split_f32,
-                        [n_heads as u32, SPLITS as u32, 1],
-                        [32, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
-        // 9b. Merge the splits and apply the output gate in one launch (they are both
-        // per-head over the same layout).
-        if !skip_stage("attn") {
-            let mut arg_ml = self.part_ml.as_ptr();
-            let mut arg_acc = self.part_acc.as_ptr();
-            let mut arg_gate =
-                unsafe { (self.y.as_ptr() as *mut u8).add(off[4] * 4) as *mut c_void };
-            let mut arg_out = self.attn_buf.as_ptr();
-            let mut n_heads_u = n_heads as u32;
-            let mut head_dim_u = head_dim as u32;
-            let mut splits_u = SPLITS as u32;
-            let mut args: [*mut c_void; 7] = [
-                &mut arg_ml as *mut *mut c_void as *mut c_void,
-                &mut arg_acc as *mut *mut c_void as *mut c_void,
-                &mut arg_gate as *mut *mut c_void as *mut c_void,
-                &mut arg_out as *mut *mut c_void as *mut c_void,
-                &mut n_heads_u as *mut u32 as *mut c_void,
-                &mut head_dim_u as *mut u32 as *mut c_void,
-                &mut splits_u as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.attn_merge_f32,
-                        [n_heads as u32, 1, 1],
-                        [32, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
+        // 9. Ring decode attention + split merge + W_o + post-conv.
+        let (kv_ptr, cap) = {
+            let dv = self.dev_visits[seq].get(visit)?.as_ref()?;
+            (dv.kv.as_ptr(), dv.capacity)
+        };
+        let q_ptr = unsafe { (self.y.as_ptr() as *mut u8).add(off[0] * 4) as *mut c_void };
+        let v_ptr = unsafe { (kv_ptr as *mut u8).add(cap * kv_dim * 4) as *mut c_void };
+        let sink_ptr = unsafe { (self.y.as_ptr() as *mut u8).add(off[5] * 4) as *mut c_void };
+        let gate_ptr = unsafe { (self.y.as_ptr() as *mut u8).add(off[4] * 4) as *mut c_void };
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.attn_decode_ring_split_f32,
+            [n_heads as u32, SPLITS as u32, 1],
+            [32, 1, 1];
+            q_ptr,
+            kv_ptr,
+            v_ptr,
+            self.bias_buf.as_ptr(),
+            sink_ptr,
+            self.part_ml.as_ptr(),
+            self.part_acc.as_ptr(),
+            self.d_pos.as_ptr(),
+            n_heads as u32,
+            kv_heads as u32,
+            head_dim as u32,
+            window_u,
+            cap as u32,
+            nk_stride as u32,
+            SPLITS as u32,
+        )
+        .ok()?;
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.attn_merge_f32,
+            [n_heads as u32, 1, 1],
+            [32, 1, 1];
+            self.part_ml.as_ptr(),
+            self.part_acc.as_ptr(),
+            gate_ptr,
+            self.attn_buf.as_ptr(),
+            n_heads as u32,
+            head_dim as u32,
+            SPLITS as u32,
+        )
+        .ok()?;
 
         // 11. `W_o` into the output buffer.
-        if !skip_stage("wo") {
-            let refs = self.layers[layer].refs();
-            let mut arg_w = refs.o.ptr;
-            let mut arg_x = self.attn_buf.as_ptr();
-            let mut arg_bias: *mut c_void = std::ptr::null_mut();
-            let mut arg_y = self.out_buf.as_ptr();
-            let mut arg_n = n_embd as u32;
-            let mut arg_k = q_dim as u32;
-            if let Some((handle, rows)) = refs.o.gemv {
-                let mut args: [*mut c_void; 6] = [
-                    &mut arg_w as *mut *mut c_void as *mut c_void,
-                    &mut arg_x as *mut *mut c_void as *mut c_void,
-                    &mut arg_bias as *mut *mut c_void as *mut c_void,
-                    &mut arg_y as *mut *mut c_void as *mut c_void,
-                    &mut arg_n as *mut u32 as *mut c_void,
-                    &mut arg_k as *mut u32 as *mut c_void,
-                ];
-                unsafe {
-                    self.ctx
-                        .infer_module
-                        .launch_handle(
-                            handle,
-                            [(n_embd as u32).div_ceil(rows), 1, 1],
-                            [128, 1, 1],
-                            0,
-                            &self.stream,
-                            &mut args,
-                        )
-                        .ok()?;
-                }
-            } else {
-                let mut arg_m = 1u32;
-                let mut args: [*mut c_void; 7] = [
-                    &mut arg_w as *mut *mut c_void as *mut c_void,
-                    &mut arg_x as *mut *mut c_void as *mut c_void,
-                    &mut arg_bias as *mut *mut c_void as *mut c_void,
-                    &mut arg_y as *mut *mut c_void as *mut c_void,
-                    &mut arg_m as *mut u32 as *mut c_void,
-                    &mut arg_n as *mut u32 as *mut c_void,
-                    &mut arg_k as *mut u32 as *mut c_void,
-                ];
-                unsafe {
-                    self.ctx
-                        .infer_module
-                        .launch_handle(
-                            refs.o.handle,
-                            [(n_embd as u32).div_ceil(waves_per_wg), 1, 1],
-                            [256, 1, 1],
-                            0,
-                            &self.stream,
-                            &mut args,
-                        )
-                        .ok()?;
-                }
-            }
+        let refs = self.layers[layer].refs();
+        let bias_null: *mut c_void = std::ptr::null_mut();
+        if let Some((handle, rows)) = refs.o.gemv {
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                handle,
+                [(n_embd as u32).div_ceil(rows), 1, 1],
+                [128, 1, 1];
+                refs.o.ptr,
+                self.attn_buf.as_ptr(),
+                bias_null,
+                self.out_buf.as_ptr(),
+                n_embd as u32,
+                q_dim as u32,
+            )
+            .ok()?;
+        } else {
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                refs.o.handle,
+                [(n_embd as u32).div_ceil(waves_per_wg), 1, 1],
+                [256, 1, 1];
+                refs.o.ptr,
+                self.attn_buf.as_ptr(),
+                bias_null,
+                self.out_buf.as_ptr(),
+                1u32,
+                n_embd as u32,
+                q_dim as u32,
+            )
+            .ok()?;
         }
 
         // 12. Post-convolution, then the single download.
-        if !skip_stage("wo") {
-            let (w, cache) = {
-                let tables = self.dev_attn.get(layer)?.as_ref()?;
-                let dv = self.dev_visits[seq].get(visit)?.as_ref()?;
-                (tables.post_conv.as_ptr(), dv.post_conv.as_ptr())
-            };
-            let mut arg_x = self.out_buf.as_ptr();
-            let mut arg_w = w;
-            let mut arg_cache = cache;
-            let mut channels = n_embd as u32;
-            let mut args: [*mut c_void; 4] = [
-                &mut arg_x as *mut *mut c_void as *mut c_void,
-                &mut arg_w as *mut *mut c_void as *mut c_void,
-                &mut arg_cache as *mut *mut c_void as *mut c_void,
-                &mut channels as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.inkling2_conv4_f32,
-                        [(n_embd as u32).div_ceil(256), 1, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
+        let (post_w, post_cache) = {
+            let tables = self.dev_attn.get(layer)?.as_ref()?;
+            let dv = self.dev_visits[seq].get(visit)?.as_ref()?;
+            (tables.post_conv.as_ptr(), dv.post_conv.as_ptr())
+        };
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.inkling2_conv4_f32,
+            [(n_embd as u32).div_ceil(256), 1, 1],
+            [256, 1, 1];
+            self.out_buf.as_ptr(),
+            post_w,
+            post_cache,
+            n_embd as u32,
+        )
+        .ok()?;
+        let _ = 0u32;
         if keep_on_card {
             return Some(Vec::new());
         }
-        let t_dl = std::time::Instant::now();
         self.stream.synchronize().ok()?;
         let mut out = vec![0f32; n_embd];
         let dst =
             unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n_embd * 4) };
         self.out_buf.copy_to_host(dst).ok()?;
-        self.prof_dl += t_dl.elapsed().as_secs_f64();
         let _ = &bias;
         Some(out)
-    }
-
-    /// The relative-position bias for one query position, on the card.
-    ///
-    /// The host version costs 6 ms/token: 24 heads x `visible` distances, each a 16-element
-    /// dot against the distance bank. The kernel keeps the bank resident and computes the
-    /// dots with 24 blocks of 256 threads, so the same work is a launch plus one 98 KB
-    /// download.
-    #[allow(clippy::too_many_arguments)]
-    fn rel_bias_device(
-        &mut self,
-        layer: usize,
-        rel: &[f32],
-        n_heads: usize,
-        d_rel: usize,
-        rel_extent: usize,
-        kv_pos: usize,
-        window: usize,
-    ) -> Option<Vec<f32>> {
-        // The row length the caller will index with: `min(kv_pos + 1, window)`, matching both
-        // the kernel and the host's `visible`.
-        let n_k = (kv_pos + 1).min(if window != 0 { window } else { usize::MAX });
-        if n_k == 0 || n_k > 4096 || n_heads * n_k * 4 > self.bias_buf.bytes() {
-            return None;
-        }
-        self.rel_in
-            .copy_from_host(unsafe {
-                std::slice::from_raw_parts(rel.as_ptr() as *const u8, rel.len() * 4)
-            })
-            .ok()?;
-        let rel_ptr = self.rel_in.as_ptr();
-        self.rel_bias_at(
-            layer, rel_ptr, n_heads, d_rel, rel_extent, kv_pos, 0, window, 0, true,
-        )
     }
 
     /// The bias launch reading the relative state straight out of the device buffer that
@@ -3752,48 +2890,40 @@ impl Gpu {
     ) -> Option<Vec<f32>> {
         let span = if window != 0 { window } else { capacity };
         let n_k = (kv_pos + 1).min(span).max(1);
-        if n_k > 4096 || n_heads * n_k * 4 > self.bias_buf.bytes() {
+        let nk_stride = if download {
+            n_k
+        } else if window != 0 {
+            window.min(capacity)
+        } else {
+            capacity
+        };
+        if n_k > 4096 || nk_stride == 0 || n_heads * nk_stride * 4 > self.bias_buf.bytes() {
             return None;
         }
-        self.stage_upload(self.d_pos.as_ptr(), unsafe {
-            std::slice::from_raw_parts(&kv_pos as *const usize as *const u8, 4)
-        })?;
-        let mut arg_rel = rel_ptr;
-        let mut arg_proj = self.rel_proj.get(layer)?.as_ref()?.as_ptr();
-        let mut arg_bias = self.bias_buf.as_ptr();
-        let mut n_heads_u = n_heads as u32;
-        let mut d_rel_u = d_rel as u32;
-        let mut extent_u = rel_extent as u32;
-        let mut pos_p = self.d_pos.as_ptr();
-        let mut cap_u = capacity as u32;
-        let mut window_u = window as u32;
-        let mut nk_u = n_k as u32;
-        let _ = n_more;
-        let mut args: [*mut c_void; 10] = [
-            &mut arg_rel as *mut *mut c_void as *mut c_void,
-            &mut arg_proj as *mut *mut c_void as *mut c_void,
-            &mut arg_bias as *mut *mut c_void as *mut c_void,
-            &mut n_heads_u as *mut u32 as *mut c_void,
-            &mut d_rel_u as *mut u32 as *mut c_void,
-            &mut extent_u as *mut u32 as *mut c_void,
-            &mut pos_p as *mut *mut c_void as *mut c_void,
-            &mut cap_u as *mut u32 as *mut c_void,
-            &mut window_u as *mut u32 as *mut c_void,
-            &mut nk_u as *mut u32 as *mut c_void,
-        ];
-        unsafe {
-            self.ctx
-                .infer_module
-                .launch_handle(
-                    self.ctx.infer.inkling2_rel_bias_f32,
-                    [n_heads as u32, 1, 1],
-                    [256, 1, 1],
-                    0,
-                    &self.stream,
-                    &mut args,
-                )
-                .ok()?;
+        if download {
+            let kv_pos_u32 = kv_pos as u32;
+            self.stage_upload(self.d_pos.as_ptr(), &kv_pos_u32.to_le_bytes())?;
         }
+        let _ = n_more;
+        let rel_proj = self.rel_proj.get(layer)?.as_ref()?.as_ptr();
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.inkling2_rel_bias_f32,
+            [n_heads as u32, 1, 1],
+            [256, 1, 1];
+            rel_ptr,
+            rel_proj,
+            self.bias_buf.as_ptr(),
+            n_heads as u32,
+            d_rel as u32,
+            rel_extent as u32,
+            self.d_pos.as_ptr(),
+            capacity as u32,
+            window as u32,
+            nk_stride as u32,
+        )
+        .ok()?;
         // The device visits read the bias straight from `bias_buf` in the attention
         // launch, so downloading it would be a synchronisation and a PCIe round trip per
         // visit for a value nobody on the host looks at.
@@ -3809,77 +2939,13 @@ impl Gpu {
         Some(out)
     }
 
-    /// The ffn message gate, its MoE input norm and the experts, as one launch sequence with
-    /// **one** synchronisation: the gate writes `gate_out`, the norm rewrites it in place, and
-    /// the indirect MoE reads it from there. The two round trips the separate calls paid (one
-    /// for the gate's download, one for the MoE) were 24 x ~0.15 ms per token.
-    fn moe_tail_device(
-        &mut self,
-        layer: usize,
-        ffn_in: &[f32],
-        msg: Option<&[f32]>,
-        n_embd: usize,
-        eps: f32,
-    ) -> Option<Vec<f32>> {
-        let ffn_norm = self.dev_attn.get(layer)?.as_ref()?.ffn_norm.as_ptr();
-        let mut x_dev = self.gate_out.as_ptr();
-        if let Some(msg) = msg {
-            let mut flat = Vec::with_capacity(2 * n_embd);
-            flat.extend_from_slice(ffn_in);
-            flat.extend_from_slice(msg);
-            let bytes =
-                unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4) };
-            self.stage_upload(self.gate_in.as_ptr(), bytes)?;
-            let hidden_p = self.gate_in.as_ptr();
-            let message_p =
-                unsafe { (self.gate_in.as_ptr() as *mut u8).add(n_embd * 4) as *mut c_void };
-            let out_p = self.gate_out.as_ptr();
-            self.msg_gate_launch(layer, 3, hidden_p, message_p, out_p, n_embd, eps, 1)?;
-        } else {
-            let bytes =
-                unsafe { std::slice::from_raw_parts(ffn_in.as_ptr() as *const u8, n_embd * 4) };
-            self.stage_upload(self.gate_out.as_ptr(), bytes)?;
-            x_dev = self.gate_out.as_ptr();
-        }
-        // MoE input norm, in place.
-        {
-            let mut x_in = self.gate_out.as_ptr();
-            let mut w = ffn_norm;
-            let mut x_out = self.gate_out.as_ptr();
-            let mut n_tokens = 1u32;
-            let mut n_embd_u = n_embd as u32;
-            let mut eps_f = eps;
-            let mut args: [*mut c_void; 6] = [
-                &mut x_in as *mut *mut c_void as *mut c_void,
-                &mut w as *mut *mut c_void as *mut c_void,
-                &mut x_out as *mut *mut c_void as *mut c_void,
-                &mut n_tokens as *mut u32 as *mut c_void,
-                &mut n_embd_u as *mut u32 as *mut c_void,
-                &mut eps_f as *mut f32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.rmsnorm_f32,
-                        [1, 1, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
-        self.run_moe_indirect_at(layer, &[], Some(x_dev), 1, n_embd, None)
-    }
-
     /// The whole MoE for `m` positions on the card: route, bucket the assignments by
     /// expert, one fused gate_up + softcapped SwiGLU launch, one fused down launch, and the
     /// slot-ordered weighted reduce. Four launches and one synchronisation at any chunk size.
     ///
     /// Returns `None` when this layer's experts are not resident in the encoding the fused
     /// kernels decode, in which case the caller keeps the verified host path.
+    #[allow(dead_code)]
     fn run_moe_indirect(
         &mut self,
         layer: usize,
@@ -3952,223 +3018,180 @@ impl Gpu {
             let cur = self.seq_cur.get();
             self.moe[cur].as_mut()?.x.copy_from_host(bytes).ok()?;
         }
-        let cur = self.seq_cur.get();
-        self.moe[cur]
-            .as_mut()?
-            .count
-            .zero_async(&self.stream)
-            .ok()?;
-
         let mt = m.min(8) as u32;
         let direct = m == 1;
-        let waves_per_wg = 256u32 / self.wave_size.max(1);
-        let mut ids_p = ids;
-        let mut wts_p = wts;
-        let mut count_p = count;
-        let mut pos_p = pos;
-        let mut awt_p = awt;
-        let mut aof_p = aof;
-        let mut act_p = act;
-        let mut down_p = down;
-        let mut xp = x_dev.unwrap_or(xbuf);
-        let mut out_p = out;
-        let mut router_w_p = router_w;
-        let mut router_b_p = router_bias;
-        let mut n_experts_u = n_experts as u32;
-        let mut n_embd_u = n_embd as u32;
-        let mut top_k_u = top_k as u32;
-        let mut m_u = m as u32;
-        let mut ff_u = ff as u32;
-        let mut k_u = gu_k as u32;
-        let mut scale_f = scale;
-        let mut softmax_u = u32::from(softmax);
-        let mut gate_cap_f = gate_cap;
-        let mut up_cap_f = up_cap;
-        let mut mt_u = mt;
-        unsafe {
-            let mut args: [*mut c_void; 10] = [
-                &mut router_w_p as *mut *mut c_void as *mut c_void,
-                &mut router_b_p as *mut *mut c_void as *mut c_void,
-                &mut xp as *mut *mut c_void as *mut c_void,
-                &mut ids_p as *mut *mut c_void as *mut c_void,
-                &mut wts_p as *mut *mut c_void as *mut c_void,
-                &mut n_experts_u as *mut u32 as *mut c_void,
-                &mut n_embd_u as *mut u32 as *mut c_void,
-                &mut top_k_u as *mut u32 as *mut c_void,
-                &mut scale_f as *mut f32 as *mut c_void,
-                &mut softmax_u as *mut u32 as *mut c_void,
-            ];
-            self.ctx
-                .infer_module
-                .launch_handle(
-                    self.ctx.infer.inkling2_router_topk_f32,
-                    [1, m as u32, 1],
-                    [n_experts as u32, 1, 1],
-                    (n_experts * 4) as u32,
-                    &self.stream,
-                    &mut args,
-                )
-                .ok()?;
-            if !direct {
-                let mut args: [*mut c_void; 9] = [
-                    &mut ids_p as *mut *mut c_void as *mut c_void,
-                    &mut wts_p as *mut *mut c_void as *mut c_void,
-                    &mut count_p as *mut *mut c_void as *mut c_void,
-                    &mut pos_p as *mut *mut c_void as *mut c_void,
-                    &mut awt_p as *mut *mut c_void as *mut c_void,
-                    &mut aof_p as *mut *mut c_void as *mut c_void,
-                    &mut m_u as *mut u32 as *mut c_void,
-                    &mut n_experts_u as *mut u32 as *mut c_void,
-                    &mut top_k_u as *mut u32 as *mut c_void,
-                ];
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.inkling2_moe_bucket_u32,
-                        [1, 1, 1],
-                        [64, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-            let mut gu_w = gu_ptr;
-            let mut gu_o = gu_outer;
-            let mut ids_gu = if direct { ids_p } else { std::ptr::null_mut() };
-            let mut args: [*mut c_void; 14] = [
-                &mut gu_w as *mut *mut c_void as *mut c_void,
-                &mut xp as *mut *mut c_void as *mut c_void,
-                &mut count_p as *mut *mut c_void as *mut c_void,
-                &mut pos_p as *mut *mut c_void as *mut c_void,
-                &mut gu_o as *mut *mut c_void as *mut c_void,
-                &mut act_p as *mut *mut c_void as *mut c_void,
-                &mut m_u as *mut u32 as *mut c_void,
-                &mut ff_u as *mut u32 as *mut c_void,
-                &mut k_u as *mut u32 as *mut c_void,
-                &mut mt_u as *mut u32 as *mut c_void,
-                &mut gate_cap_f as *mut f32 as *mut c_void,
-                &mut up_cap_f as *mut f32 as *mut c_void,
-                &mut ids_gu as *mut *mut c_void as *mut c_void,
-                &mut top_k_u as *mut u32 as *mut c_void,
-            ];
-            self.ctx
-                .infer_module
-                .launch_handle(
-                    self.ctx.infer.moe_gate_up_nvfp4,
-                    [
-                        (ff as u32).div_ceil(waves_per_wg),
-                        if direct {
-                            m as u32
-                        } else {
-                            (m as u32).div_ceil(mt)
-                        },
-                        if direct {
-                            top_k as u32
-                        } else {
-                            n_experts as u32
-                        },
-                    ],
-                    [256, 1, 1],
-                    0,
-                    &self.stream,
-                    &mut args,
-                )
-                .ok()?;
-            let mut dn_w = dn_ptr;
-            let mut dn_o = dn_outer;
-            let mut ids_dn = if direct { ids_p } else { std::ptr::null_mut() };
-            let mut args: [*mut c_void; 11] = [
-                &mut dn_w as *mut *mut c_void as *mut c_void,
-                &mut act_p as *mut *mut c_void as *mut c_void,
-                &mut count_p as *mut *mut c_void as *mut c_void,
-                &mut dn_o as *mut *mut c_void as *mut c_void,
-                &mut down_p as *mut *mut c_void as *mut c_void,
-                &mut m_u as *mut u32 as *mut c_void,
-                &mut n_embd_u as *mut u32 as *mut c_void,
-                &mut ff_u as *mut u32 as *mut c_void,
-                &mut mt_u as *mut u32 as *mut c_void,
-                &mut ids_dn as *mut *mut c_void as *mut c_void,
-                &mut top_k_u as *mut u32 as *mut c_void,
-            ];
-            self.ctx
-                .infer_module
-                .launch_handle(
-                    self.ctx.infer.moe_down_nvfp4,
-                    [
-                        (n_embd as u32).div_ceil(waves_per_wg),
-                        if direct {
-                            m as u32
-                        } else {
-                            (m as u32).div_ceil(mt)
-                        },
-                        if direct {
-                            top_k as u32
-                        } else {
-                            n_experts as u32
-                        },
-                    ],
-                    [256, 1, 1],
-                    0,
-                    &self.stream,
-                    &mut args,
-                )
-                .ok()?;
-            let mut aof_r = if direct { std::ptr::null_mut() } else { aof_p };
-            let mut args: [*mut c_void; 7] = [
-                &mut down_p as *mut *mut c_void as *mut c_void,
-                &mut wts_p as *mut *mut c_void as *mut c_void,
-                &mut aof_r as *mut *mut c_void as *mut c_void,
-                &mut out_p as *mut *mut c_void as *mut c_void,
-                &mut m_u as *mut u32 as *mut c_void,
-                &mut n_embd_u as *mut u32 as *mut c_void,
-                &mut top_k_u as *mut u32 as *mut c_void,
-            ];
-            if let Some(ep) = epilogue {
-                let mut residual_p = ep.residual;
-                let mut post_w = ep.post_w;
-                let mut post_cache = ep.post_cache;
-                let mut ep_out = ep.out;
-                let mut boundary_u = u32::from(ep.boundary);
-                let mut args: [*mut c_void; 11] = [
-                    &mut down_p as *mut *mut c_void as *mut c_void,
-                    &mut wts_p as *mut *mut c_void as *mut c_void,
-                    &mut aof_r as *mut *mut c_void as *mut c_void,
-                    &mut residual_p as *mut *mut c_void as *mut c_void,
-                    &mut post_w as *mut *mut c_void as *mut c_void,
-                    &mut post_cache as *mut *mut c_void as *mut c_void,
-                    &mut ep_out as *mut *mut c_void as *mut c_void,
-                    &mut n_embd_u as *mut u32 as *mut c_void,
-                    &mut top_k_u as *mut u32 as *mut c_void,
-                    &mut m_u as *mut u32 as *mut c_void,
-                    &mut boundary_u as *mut u32 as *mut c_void,
-                ];
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.moe_reduce_postconv_f32,
-                        [(n_embd as u32).div_ceil(256), 1, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-                return Some(Vec::new());
-            }
-            self.ctx
-                .infer_module
-                .launch_handle(
-                    self.ctx.infer.inkling2_moe_reduce_f32,
-                    [(n_embd as u32).div_ceil(256), m as u32, 1],
-                    [256, 1, 1],
-                    0,
-                    &self.stream,
-                    &mut args,
-                )
+        let cur = self.seq_cur.get();
+        if !direct {
+            self.moe[cur]
+                .as_mut()?
+                .count
+                .zero_async(&self.stream)
                 .ok()?;
         }
-        let t_moe_dl = std::time::Instant::now();
+        let waves_per_wg = 256u32 / self.wave_size.max(1);
+        let (count_p, pos_p, awt_p, aof_p) = (count, pos, awt, aof);
+        let xp = x_dev.unwrap_or(xbuf);
+        hip_launch_smem!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.inkling2_router_topk_f32,
+            [1, m as u32, 1],
+            [n_experts as u32, 1, 1],
+            (n_experts * 4) as u32;
+            router_w,
+            router_bias,
+            xp,
+            ids,
+            wts,
+            n_experts as u32,
+            n_embd as u32,
+            top_k as u32,
+            scale,
+            u32::from(softmax),
+        )
+        .ok()?;
+        if direct {
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                self.ctx.infer.moe_gate_up_nvfp4_decode,
+                [(ff as u32).div_ceil(16), 1, top_k as u32],
+                [128, 1, 1];
+                gu_ptr,
+                xp,
+                ids,
+                gu_outer,
+                act,
+                ff as u32,
+                gu_k as u32,
+                gate_cap,
+                up_cap,
+                top_k as u32,
+            )
+            .ok()?;
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                self.ctx.infer.moe_down_nvfp4_decode,
+                [(n_embd as u32).div_ceil(32), 1, top_k as u32],
+                [128, 1, 1];
+                dn_ptr,
+                act,
+                ids,
+                dn_outer,
+                down,
+                n_embd as u32,
+                ff as u32,
+                top_k as u32,
+            )
+            .ok()?;
+        } else {
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                self.ctx.infer.inkling2_moe_bucket_u32,
+                [1, 1, 1],
+                [64, 1, 1];
+                ids,
+                wts,
+                count_p,
+                pos_p,
+                awt_p,
+                aof_p,
+                m as u32,
+                n_experts as u32,
+                top_k as u32,
+            )
+            .ok()?;
+            let null_p: *mut c_void = std::ptr::null_mut();
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                self.ctx.infer.moe_gate_up_nvfp4,
+                [
+                    (ff as u32).div_ceil(waves_per_wg),
+                    (m as u32).div_ceil(mt),
+                    n_experts as u32,
+                ],
+                [256, 1, 1];
+                gu_ptr,
+                xp,
+                count_p,
+                pos_p,
+                gu_outer,
+                act,
+                m as u32,
+                ff as u32,
+                gu_k as u32,
+                mt,
+                gate_cap,
+                up_cap,
+                null_p,
+                top_k as u32,
+            )
+            .ok()?;
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                self.ctx.infer.moe_down_nvfp4,
+                [
+                    (n_embd as u32).div_ceil(waves_per_wg),
+                    (m as u32).div_ceil(mt),
+                    n_experts as u32,
+                ],
+                [256, 1, 1];
+                dn_ptr,
+                act,
+                count_p,
+                dn_outer,
+                down,
+                m as u32,
+                n_embd as u32,
+                ff as u32,
+                mt,
+                null_p,
+                top_k as u32,
+            )
+            .ok()?;
+        }
+        let aof_r = if direct { std::ptr::null_mut() } else { aof_p };
+        if let Some(ep) = epilogue {
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                self.ctx.infer.moe_reduce_postconv_f32,
+                [(n_embd as u32).div_ceil(256), 1, 1],
+                [256, 1, 1];
+                down,
+                wts,
+                aof_r,
+                ep.residual,
+                ep.post_w,
+                ep.post_cache,
+                ep.out,
+                n_embd as u32,
+                top_k as u32,
+                m as u32,
+                u32::from(ep.boundary),
+            )
+            .ok()?;
+            return Some(Vec::new());
+        }
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.inkling2_moe_reduce_f32,
+            [(n_embd as u32).div_ceil(256), m as u32, 1],
+            [256, 1, 1];
+            down,
+            wts,
+            aof_r,
+            out,
+            m as u32,
+            n_embd as u32,
+            top_k as u32,
+        )
+        .ok()?;
         self.stream.synchronize().ok()?;
         let mut outs = vec![0f32; out_len];
         let dst =
@@ -4178,7 +3201,81 @@ impl Gpu {
             .out
             .copy_to_host(dst)
             .ok()?;
-        self.prof_dl += t_moe_dl.elapsed().as_secs_f64();
+        Some(outs)
+    }
+
+    /// Bucketed NVFP4 MoE for a chunk, ending in the fused `moe_reduce_postconv_f32` epilogue.
+    fn moe_nvfp4_chunk_epilogue(
+        &mut self,
+        layer: usize,
+        moe_ins: &[Vec<f32>],
+        residuals: &[Vec<f32>],
+        post_w: *mut c_void,
+        post_cache: *mut c_void,
+        n_embd: usize,
+    ) -> Option<Vec<f32>> {
+        let m = moe_ins.len();
+        if m == 0 || m > CHUNK_MAX || residuals.len() != m {
+            return None;
+        }
+        let mut x_flat = Vec::with_capacity(m * n_embd);
+        let mut r_flat = Vec::with_capacity(m * n_embd);
+        for i in 0..m {
+            if moe_ins[i].len() != n_embd || residuals[i].len() != n_embd {
+                return None;
+            }
+            x_flat.extend_from_slice(&moe_ins[i]);
+            r_flat.extend_from_slice(&residuals[i]);
+        }
+        if 2 * m * n_embd * 4 > self.chunk_stage.bytes() {
+            return None;
+        }
+        {
+            let xb = unsafe {
+                std::slice::from_raw_parts(x_flat.as_ptr() as *const u8, x_flat.len() * 4)
+            };
+            let rb = unsafe {
+                std::slice::from_raw_parts(r_flat.as_ptr() as *const u8, r_flat.len() * 4)
+            };
+            let stage = self.chunk_stage.as_mut_slice();
+            stage[..x_flat.len() * 4].copy_from_slice(xb);
+            let off = m * n_embd * 4;
+            stage[off..off + r_flat.len() * 4].copy_from_slice(rb);
+        }
+        let x_dev = self.gate_in.as_ptr();
+        let r_dev = unsafe { (x_dev as *mut u8).add(m * n_embd * 4) as *mut c_void };
+        let base = self.chunk_stage.as_ptr();
+        unsafe {
+            scoria_hip_rt::DeviceBuf::h2d_async(x_dev, base, x_flat.len() * 4, &self.stream)
+                .ok()?;
+            scoria_hip_rt::DeviceBuf::h2d_async(
+                r_dev,
+                base.add(m * n_embd * 4),
+                r_flat.len() * 4,
+                &self.stream,
+            )
+            .ok()?;
+        }
+        let out_dev = self.chunk_out.as_ptr();
+        self.run_moe_indirect_at(
+            layer,
+            &[],
+            Some(x_dev),
+            m,
+            n_embd,
+            Some(MoeEpilogue {
+                residual: r_dev,
+                post_w,
+                post_cache,
+                out: out_dev,
+                boundary: false,
+            }),
+        )?;
+        self.stream.synchronize().ok()?;
+        let mut outs = vec![0f32; m * n_embd];
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(outs.as_mut_ptr() as *mut u8, outs.len() * 4) };
+        self.chunk_out.copy_to_host(dst).ok()?;
         Some(outs)
     }
 
@@ -4257,27 +3354,18 @@ impl Gpu {
         let mut out = vec![0f32; vocab];
         {
             let h = self.head.as_mut()?;
-            let mut arg_y = h.logits.as_ptr();
-            let mut arg_n = vocab as u32;
-            let mut cap_arg = cap;
-            let mut args: [*mut c_void; 3] = [
-                &mut arg_y as *mut *mut c_void as *mut c_void,
-                &mut arg_n as *mut u32 as *mut c_void,
-                &mut cap_arg as *mut f32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.inkling2_softcap_f32,
-                        [arg_n.div_ceil(256), 1, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
+            let n_u = vocab as u32;
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                self.ctx.infer.inkling2_softcap_f32,
+                [n_u.div_ceil(256), 1, 1],
+                [256, 1, 1];
+                h.logits.as_ptr(),
+                n_u,
+                cap,
+            )
+            .ok()?;
             self.stream.synchronize().ok()?;
             let bytes =
                 unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, vocab * 4) };
@@ -4293,51 +3381,33 @@ impl Gpu {
     /// greedy loop it is one fewer 200058-element launch per token.
     fn head_argmax(&mut self, normed: &[f32], _cap: f32) -> Option<u32> {
         let vocab = self.launch_head_gemv(normed)?;
-        let mut count = ARGMAX_STAGE1_BLOCKS;
         let out_id;
         {
             let h = self.head.as_mut()?;
-            let mut arg_in = h.logits.as_ptr();
-            let mut arg_vals = h.argmax_vals.as_ptr();
-            let mut arg_idxs = h.argmax_idxs.as_ptr();
-            let mut arg_vocab = vocab as u32;
-            let mut args: [*mut c_void; 4] = [
-                &mut arg_in as *mut *mut c_void as *mut c_void,
-                &mut arg_vals as *mut *mut c_void as *mut c_void,
-                &mut arg_idxs as *mut *mut c_void as *mut c_void,
-                &mut arg_vocab as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.argmax_stage1_f32,
-                        [ARGMAX_STAGE1_BLOCKS, 1, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-                let mut arg_out = h.argmax_out.as_ptr();
-                let mut args2: [*mut c_void; 4] = [
-                    &mut arg_vals as *mut *mut c_void as *mut c_void,
-                    &mut arg_idxs as *mut *mut c_void as *mut c_void,
-                    &mut arg_out as *mut *mut c_void as *mut c_void,
-                    &mut count as *mut u32 as *mut c_void,
-                ];
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.argmax_stage2_f32,
-                        [1, 1, 1],
-                        [64, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args2,
-                    )
-                    .ok()?;
-            }
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                self.ctx.infer.argmax_stage1_f32,
+                [ARGMAX_STAGE1_BLOCKS, 1, 1],
+                [256, 1, 1];
+                h.logits.as_ptr(),
+                h.argmax_vals.as_ptr(),
+                h.argmax_idxs.as_ptr(),
+                vocab as u32,
+            )
+            .ok()?;
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                self.ctx.infer.argmax_stage2_f32,
+                [1, 1, 1],
+                [64, 1, 1];
+                h.argmax_vals.as_ptr(),
+                h.argmax_idxs.as_ptr(),
+                h.argmax_out.as_ptr(),
+                ARGMAX_STAGE1_BLOCKS,
+            )
+            .ok()?;
             self.stream.synchronize().ok()?;
             let mut bytes = [0u8; 4];
             h.argmax_out.copy_to_host(&mut bytes).ok()?;
@@ -4351,40 +3421,145 @@ impl Gpu {
     fn launch_head_gemv(&mut self, normed: &[f32]) -> Option<usize> {
         let bytes =
             unsafe { std::slice::from_raw_parts(normed.as_ptr() as *const u8, normed.len() * 4) };
-        let h = self.head.as_mut()?;
-        h.normed.copy_from_host(bytes).ok()?;
+        let (x_ptr, k) = {
+            let h = self.head.as_mut()?;
+            h.normed.copy_from_host(bytes).ok()?;
+            (h.normed.as_ptr(), normed.len())
+        };
+        self.launch_head_gemv_from(x_ptr, k)
+    }
+
+    fn launch_head_gemv_from(&self, x_ptr: *mut c_void, k: usize) -> Option<usize> {
+        let h = self.head.as_ref()?;
         let vocab = h.vocab;
-        let waves_per_wg = 256u32 / self.wave_size.max(1);
-        let mut arg_w = h.w.buf.as_ptr();
-        let mut arg_x = h.normed.as_ptr();
-        let mut arg_bias: *mut c_void = std::ptr::null_mut();
-        let mut arg_y = h.logits.as_ptr();
-        let mut arg_m = 1u32;
-        let mut arg_n = vocab as u32;
-        let mut arg_k = normed.len() as u32;
-        let mut args: [*mut c_void; 7] = [
-            &mut arg_w as *mut *mut c_void as *mut c_void,
-            &mut arg_x as *mut *mut c_void as *mut c_void,
-            &mut arg_bias as *mut *mut c_void as *mut c_void,
-            &mut arg_y as *mut *mut c_void as *mut c_void,
-            &mut arg_m as *mut u32 as *mut c_void,
-            &mut arg_n as *mut u32 as *mut c_void,
-            &mut arg_k as *mut u32 as *mut c_void,
-        ];
-        unsafe {
-            self.ctx
-                .infer_module
-                .launch_handle(
-                    h.w.handle,
-                    [arg_n.div_ceil(waves_per_wg), 1, 1],
-                    [256, 1, 1],
-                    0,
-                    &self.stream,
-                    &mut args,
-                )
-                .ok()?;
+        let n_u = vocab as u32;
+        let bias_null: *mut c_void = std::ptr::null_mut();
+        if let Some((handle, rows)) = h.w.gemv {
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                handle,
+                [n_u.div_ceil(rows), 1, 1],
+                [128, 1, 1];
+                h.w.buf.as_ptr(),
+                x_ptr,
+                bias_null,
+                h.logits.as_ptr(),
+                n_u,
+                k as u32,
+            )
+            .ok()?;
+        } else {
+            let waves_per_wg = 256u32 / self.wave_size.max(1);
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                h.w.handle,
+                [n_u.div_ceil(waves_per_wg), 1, 1],
+                [256, 1, 1];
+                h.w.buf.as_ptr(),
+                x_ptr,
+                bias_null,
+                h.logits.as_ptr(),
+                1u32,
+                n_u,
+                k as u32,
+            )
+            .ok()?;
         }
         Some(vocab)
+    }
+
+    /// Run `output_res_query` block attention, `output_norm`, the unembedding GEMV, and either
+    /// two-stage argmax (`want_argmax == true`) or logit softcap entirely on the card, without
+    /// synchronising so the sequence is capturable in a hipGraph.
+    fn launch_head_from_device(
+        &mut self,
+        n_embd: usize,
+        eps: f32,
+        want_argmax: bool,
+        cap: f32,
+    ) -> Option<usize> {
+        let cur = self.seq_cur.get();
+        let nb = self.n_blocks[cur];
+        let (normed_ptr, norm_dev_ptr) = {
+            let h = self.head.as_ref()?;
+            (h.normed.as_ptr(), h.norm_dev.as_ptr())
+        };
+        self.block_attn_launch(
+            self.head_q_dev.as_ptr(),
+            1,
+            self.blocks_dev.as_ptr(),
+            nb,
+            self.h_dev.as_ptr(),
+            normed_ptr,
+            n_embd,
+            eps,
+        )?;
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.rmsnorm_f32,
+            [1, 1, 1],
+            [256, 1, 1];
+            normed_ptr,
+            norm_dev_ptr,
+            normed_ptr,
+            1u32,
+            n_embd as u32,
+            eps,
+        )
+        .ok()?;
+        let vocab = self.launch_head_gemv_from(normed_ptr, n_embd)?;
+        let h = self.head.as_ref()?;
+        if want_argmax {
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                self.ctx.infer.argmax_stage1_f32,
+                [ARGMAX_STAGE1_BLOCKS, 1, 1],
+                [256, 1, 1];
+                h.logits.as_ptr(),
+                h.argmax_vals.as_ptr(),
+                h.argmax_idxs.as_ptr(),
+                vocab as u32,
+            )
+            .ok()?;
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                self.ctx.infer.argmax_stage2_f32,
+                [1, 1, 1],
+                [64, 1, 1];
+                h.argmax_vals.as_ptr(),
+                h.argmax_idxs.as_ptr(),
+                h.argmax_out.as_ptr(),
+                ARGMAX_STAGE1_BLOCKS,
+            )
+            .ok()?;
+        } else if cap > 0.0 {
+            let n_u = vocab as u32;
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                self.ctx.infer.inkling2_softcap_f32,
+                [n_u.div_ceil(256), 1, 1],
+                [256, 1, 1];
+                h.logits.as_ptr(),
+                n_u,
+                cap,
+            )
+            .ok()?;
+        }
+        Some(vocab)
+    }
+
+    fn finish_head_argmax(&mut self) -> Option<u32> {
+        self.stream.synchronize().ok()?;
+        let h = self.head.as_ref()?;
+        let mut bytes = [0u8; 4];
+        h.argmax_out.copy_to_host(&mut bytes).ok()?;
+        Some(u32::from_le_bytes(bytes))
     }
 
     /// The six projections for a whole chunk: one upload per distinct input (`qn` feeds q,
@@ -4428,42 +3603,29 @@ impl Gpu {
             total += d * m;
         }
         let waves_per_wg = 256u32 / self.wave_size.max(1);
+        let bias_null: *mut c_void = std::ptr::null_mut();
         for i in 0..6 {
-            let mut arg_w = weights[i].ptr;
-            let mut arg_x =
-                unsafe { (self.x.as_ptr() as *mut u8).add(x_off[i] * 4) as *mut c_void };
-            let mut arg_bias: *mut c_void = std::ptr::null_mut();
-            let mut arg_y =
-                unsafe { (self.y.as_ptr() as *mut u8).add(offsets[i] * 4) as *mut c_void };
-            let mut arg_m = m as u32;
-            let mut arg_n = dims[i] as u32;
-            let mut arg_k = in_dim[i] as u32;
-            let mut args: [*mut c_void; 7] = [
-                &mut arg_w as *mut *mut c_void as *mut c_void,
-                &mut arg_x as *mut *mut c_void as *mut c_void,
-                &mut arg_bias as *mut *mut c_void as *mut c_void,
-                &mut arg_y as *mut *mut c_void as *mut c_void,
-                &mut arg_m as *mut u32 as *mut c_void,
-                &mut arg_n as *mut u32 as *mut c_void,
-                &mut arg_k as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        weights[i].handle,
-                        [
-                            ((dims[i] as u32).div_ceil(waves_per_wg)).max(1),
-                            m as u32,
-                            1,
-                        ],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .expect("chunked projection launch");
-            }
+            let arg_x = unsafe { (self.x.as_ptr() as *mut u8).add(x_off[i] * 4) as *mut c_void };
+            let arg_y = unsafe { (self.y.as_ptr() as *mut u8).add(offsets[i] * 4) as *mut c_void };
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                weights[i].handle,
+                [
+                    ((dims[i] as u32).div_ceil(waves_per_wg)).max(1),
+                    m as u32,
+                    1,
+                ],
+                [256, 1, 1];
+                weights[i].ptr,
+                arg_x,
+                bias_null,
+                arg_y,
+                m as u32,
+                dims[i] as u32,
+                in_dim[i] as u32,
+            )
+            .expect("chunked projection launch");
         }
         self.stream.synchronize().expect("projection sync");
         let mut all = vec![0f32; total];
@@ -4476,277 +3638,6 @@ impl Gpu {
         for i in 0..6 {
             out[i] = all[offsets[i]..offsets[i] + dims[i] * m].to_vec();
         }
-        out
-    }
-
-    /// One launch per group, one synchronisation: `groups` is
-    /// `(expert, offset, count)` and `x_flat`/`y_flat` are indexed at
-    /// `offset * k` / `offset * n_out`. This is how a batched prefill runs the experts: the
-    /// positions that chose an expert become `count` rows of one GEMV, so the expert's
-    /// weights are read once instead of once per position.
-    #[allow(clippy::too_many_arguments)]
-    fn run_groups(
-        &mut self,
-        handle: scoria_hip_rt::KernelHandle,
-        base: *mut c_void,
-        slab: usize,
-        groups: &[(usize, usize, usize)],
-        x_flat: &[f32],
-        k: usize,
-        n_out: usize,
-    ) -> Vec<f32> {
-        let bytes =
-            unsafe { std::slice::from_raw_parts(x_flat.as_ptr() as *const u8, x_flat.len() * 4) };
-        self.x.copy_from_host(bytes).expect("H2D chunk inputs");
-        let mut n = n_out as u32;
-        let mut kk = k as u32;
-        let waves_per_wg = 256u32 / self.wave_size.max(1);
-        let grid_x = n.div_ceil(waves_per_wg);
-        for (expert, offset, count) in groups {
-            if *count == 0 {
-                continue;
-            }
-            let mut arg_w = unsafe { (base as *mut u8).add(expert * slab) as *mut c_void };
-            let mut arg_x =
-                unsafe { (self.x.as_ptr() as *mut u8).add(offset * k * 4) as *mut c_void };
-            let mut arg_bias: *mut c_void = std::ptr::null_mut();
-            let mut arg_y =
-                unsafe { (self.y.as_ptr() as *mut u8).add(offset * n_out * 4) as *mut c_void };
-            let mut arg_m = *count as u32;
-            let mut args: [*mut c_void; 7] = [
-                &mut arg_w as *mut *mut c_void as *mut c_void,
-                &mut arg_x as *mut *mut c_void as *mut c_void,
-                &mut arg_bias as *mut *mut c_void as *mut c_void,
-                &mut arg_y as *mut *mut c_void as *mut c_void,
-                &mut arg_m as *mut u32 as *mut c_void,
-                &mut n as *mut u32 as *mut c_void,
-                &mut kk as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        handle,
-                        [grid_x, *count as u32, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .expect("grouped GEMV launch");
-            }
-        }
-        self.stream.synchronize().expect("stream sync");
-        let total: usize = groups.iter().map(|g| g.2 * n_out).sum();
-        let mut out = vec![0f32; total];
-        let bytes =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, total * 4) };
-        self.y.copy_to_host(bytes).expect("D2H groups");
-        out
-    }
-
-    /// Keep every expert tensor the device can decode resident, one allocation at a time,
-    /// and give up on a tensor (not on the whole run) if VRAM runs out. This is the
-    /// residency half of a tiered store: the hot set is whatever fits, the cold set is the
-    /// GGUF mmap, and residency is decided per tensor because half an expert tensor is
-    /// never useful.
-    fn upload_experts(&mut self, file: &GgufFile, moes: &[Moe], residency: bool) -> usize {
-        if !residency || std::env::var_os("SCORIA_NO_EXPERT_UPLOAD").is_some() {
-            self.experts = (0..moes.len()).map(|_| None).collect();
-            return 0;
-        }
-        let mut resident = 0;
-        self.experts = Vec::with_capacity(moes.len());
-        for moe in moes {
-            let gu = moe.gate_up_tensor();
-            let dn = moe.down_tensor();
-            let gu_buf = upload_if_supported(
-                file,
-                &gu.info,
-                &self.ctx,
-                gu.out_dim,
-                gu.in_dim,
-                gu.outer.clone(),
-            );
-            let dn_buf = upload_if_supported(
-                file,
-                &dn.info,
-                &self.ctx,
-                dn.out_dim,
-                dn.in_dim,
-                dn.outer.clone(),
-            );
-            resident += gu_buf.as_ref().map(|t| t.buf.bytes()).unwrap_or(0);
-            resident += dn_buf.as_ref().map(|t| t.buf.bytes()).unwrap_or(0);
-            // The router is only worth uploading if both expert matrices landed.
-            let router = if gu_buf.is_some() && dn_buf.is_some() {
-                let (w, bias, scale, n_experts, top_k, softmax) = moe.router_parts();
-                let wb = DeviceBuf::alloc(w.len() * 4).ok().and_then(|mut b| {
-                    b.copy_from_host(unsafe {
-                        std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 4)
-                    })
-                    .ok()
-                    .map(|()| b)
-                });
-                let bb = DeviceBuf::alloc(bias.len() * 4).ok().and_then(|mut b| {
-                    b.copy_from_host(unsafe {
-                        std::slice::from_raw_parts(bias.as_ptr() as *const u8, bias.len() * 4)
-                    })
-                    .ok()
-                    .map(|()| b)
-                });
-                match (wb, bb) {
-                    (Some(wb), Some(bb)) => {
-                        resident += wb.bytes() + bb.bytes();
-                        let (gate_cap, up_cap) = moe.caps();
-                        Some(MoeRouter {
-                            w: wb,
-                            bias: bb,
-                            scale,
-                            n_experts,
-                            top_k,
-                            softmax,
-                            gate_cap,
-                            up_cap,
-                        })
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            self.experts.push(Some(GpuExperts {
-                gate_up: gu_buf,
-                down: dn_buf,
-                router,
-            }));
-        }
-        resident
-    }
-
-    /// `y = W x` for one token through the projection's own codec.
-    fn run_proj(&mut self, p: ProjRef, x: &[f32], n_out: usize) -> Vec<f32> {
-        self.run_kernel(p.handle, p.ptr, x, n_out)
-    }
-
-    /// Several independent single-token GEMVs — one weight matrix and one input vector per
-    /// slot — as **one** host-to-device copy, one launch per slot, and **one**
-    /// synchronisation. The routed experts are independent, so this is where the launch
-    /// round-trip stops dominating: sixteen synchronisations per visit became two.
-    fn run_batch(
-        &mut self,
-        handle: scoria_hip_rt::KernelHandle,
-        weights: &[*mut c_void],
-        inputs: &[&[f32]],
-        n_out: usize,
-    ) -> Vec<f32> {
-        assert_eq!(weights.len(), inputs.len(), "one weight per input");
-        let k = inputs[0].len();
-        assert!(
-            inputs.iter().all(|i| i.len() == k),
-            "inputs must share a width"
-        );
-        let mut flat = Vec::with_capacity(inputs.len() * k);
-        for input in inputs {
-            flat.extend_from_slice(input);
-        }
-        let bytes =
-            unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4) };
-        self.x.copy_from_host(bytes).expect("H2D batch inputs");
-        let mut one = 1u32;
-        let mut n = n_out as u32;
-        let mut kk = k as u32;
-        let waves_per_wg = 256u32 / self.wave_size.max(1);
-        let grid_x = n.div_ceil(waves_per_wg);
-        for (slot, weight) in weights.iter().enumerate() {
-            let mut arg_w = *weight;
-            let mut arg_x =
-                unsafe { (self.x.as_ptr() as *mut u8).add(slot * k * 4) as *mut c_void };
-            let mut arg_bias: *mut c_void = std::ptr::null_mut();
-            let mut arg_y =
-                unsafe { (self.y.as_ptr() as *mut u8).add(slot * n_out * 4) as *mut c_void };
-            let mut args: [*mut c_void; 7] = [
-                &mut arg_w as *mut *mut c_void as *mut c_void,
-                &mut arg_x as *mut *mut c_void as *mut c_void,
-                &mut arg_bias as *mut *mut c_void as *mut c_void,
-                &mut arg_y as *mut *mut c_void as *mut c_void,
-                &mut one as *mut u32 as *mut c_void,
-                &mut n as *mut u32 as *mut c_void,
-                &mut kk as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        handle,
-                        [grid_x, 1, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .expect("batched GEMV launch");
-            }
-        }
-        self.stream.synchronize().expect("stream sync");
-        let total = weights.len() * n_out;
-        let mut out = vec![0f32; total];
-        let bytes =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, total * 4) };
-        self.y.copy_to_host(bytes).expect("D2H batch");
-        out
-    }
-
-    fn run_kernel(
-        &mut self,
-        handle: scoria_hip_rt::KernelHandle,
-        weight: *mut c_void,
-        x: &[f32],
-        n_out: usize,
-    ) -> Vec<f32> {
-        let x_bytes = unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, x.len() * 4) };
-        self.x.copy_from_host(x_bytes).expect("H2D x");
-        let mut m = 1u32;
-        let mut n = n_out as u32;
-        let mut k = x.len() as u32;
-        let waves_per_wg = 256u32 / self.wave_size.max(1);
-        let grid_x = n.div_ceil(waves_per_wg);
-        // `hipModuleLaunchKernel` copies each argument *from the address* in this array,
-        // including pointer arguments: the entry must be `&ptr`, not `ptr`. Passing the
-        // pointer value makes HIP read the kernel argument out of device memory on the host,
-        // which faults inside libamdhip64 (or, once the queue runs, raises
-        // HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION from the kernel).
-        let mut arg_w = weight;
-        let mut arg_x = self.x.as_ptr();
-        let mut arg_bias: *mut c_void = std::ptr::null_mut();
-        let mut arg_y = self.y.as_ptr();
-        let mut args: [*mut c_void; 7] = [
-            &mut arg_w as *mut *mut c_void as *mut c_void,
-            &mut arg_x as *mut *mut c_void as *mut c_void,
-            &mut arg_bias as *mut *mut c_void as *mut c_void,
-            &mut arg_y as *mut *mut c_void as *mut c_void,
-            &mut m as *mut u32 as *mut c_void,
-            &mut n as *mut u32 as *mut c_void,
-            &mut k as *mut u32 as *mut c_void,
-        ];
-        unsafe {
-            self.ctx
-                .infer_module
-                .launch_handle(
-                    handle,
-                    [grid_x, 1, 1],
-                    [256, 1, 1],
-                    0,
-                    &self.stream,
-                    &mut args,
-                )
-                .expect("linear_f32 launch");
-        }
-        self.stream.synchronize().expect("stream sync");
-        let mut out = vec![0f32; n_out];
-        let out_bytes =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n_out * 4) };
-        self.y.copy_to_host(out_bytes).expect("D2H y");
         out
     }
 }
@@ -4797,6 +3688,8 @@ pub struct Model {
     logits_last_only: bool,
     /// The argmax of the last `forward_argmax`, when the head is resident.
     last_argmax: Option<u32>,
+    /// Captured single-sequence decode graph `(max_visits, exec)` for `forward_argmax`.
+    decode_graph: Option<(usize, scoria_hip_rt::HipGraphExec)>,
 }
 
 /// Diagnostics for the last layer visited, so a wrong-looking logit can be traced back to
@@ -4943,6 +3836,7 @@ impl Model {
             last_report: None,
             logits_last_only: false,
             last_argmax: None,
+            decode_graph: None,
         })
     }
 
@@ -4957,22 +3851,17 @@ impl Model {
         let ctx = EngineContext::init(0).map_err(|e| format!("HIP init: {e:?}"))?;
         let max_in = self.cfg.n_embd;
         let max_out = (self.cfg.n_heads * self.cfg.head_dim).max(self.cfg.n_embd);
-        let t_new = std::time::Instant::now();
         let mut gpu = Gpu::new(ctx, &self.file, &self.layers, max_in, max_out, self.batch);
-        let t_proj = t_new.elapsed().as_secs_f64();
-        let t_exp = std::time::Instant::now();
         let experts = gpu.upload_experts(&self.file, &self.moes, self.expert_residency);
-        let t_experts = t_exp.elapsed().as_secs_f64();
         gpu.resident += experts;
-        if std::env::var_os("SCORIA_GPU_TIMING").is_some() {
-            eprintln!(
-                "[gpu] projections {t_proj:.2}s, experts {t_experts:.2}s ({:.2} GiB)",
-                experts as f64 / (1u64 << 30) as f64
-            );
-        }
         // The head is the last large tensor and the first thing that silently falls back to
         // the host, so whether it landed is reported by `gpu_head_active`.
-        gpu.upload_head(&self.file, self.head.vocab, self.cfg.n_embd);
+        gpu.upload_head(
+            &self.file,
+            self.head.vocab,
+            self.cfg.n_embd,
+            &self.head.norm,
+        );
         // The KV ring holds a window's worth for sliding visits and up to `pos_cap` absolute
         // positions for the ones that keep full history; beyond that the visit falls back to
         // the host path rather than wrapping a ring it does not have.
@@ -5104,35 +3993,6 @@ impl Model {
         self.logits_last_only = on;
     }
 
-    /// Pre-fault the expert bytes that will still be read from the host.
-    ///
-    /// Decided by **format**, not by what the card currently holds, so this can run *before*
-    /// `enable_gpu`. That ordering matters: copying ~2 GiB after the 12 GiB VRAM allocation
-    /// meant copying under maximum memory pressure (the box was swapping), which is how the
-    /// first attempt measured under 3.3 MB/s. Copying first, while RAM is free, is a plain
-    /// sequential read.
-    pub fn prefetch_host_experts(&mut self) -> usize {
-        let decodable = |t: &crate::inkling2_moe::ExpertTensor| {
-            matches!(
-                t.info.ggml_type,
-                GgmlType::NVFP4
-                    | GgmlType::IQ4NL
-                    | GgmlType::IQ3XXS
-                    | GgmlType::IQ2XS
-                    | GgmlType::IQ2S
-                    | GgmlType::IQ3S
-                    | GgmlType::Q3K
-            )
-        };
-        let mut total = 0;
-        for moe in self.moes.iter_mut() {
-            let gu = decodable(moe.gate_up_tensor());
-            let dn = decodable(moe.down_tensor());
-            total += moe.prefetch_experts(&self.file, !gu, !dn);
-        }
-        total
-    }
-
     pub fn gpu_active(&self) -> bool {
         self.gpu.is_some()
     }
@@ -5160,6 +4020,7 @@ impl Model {
         self.pos = 0;
         self.pos_seq.iter_mut().for_each(|p| *p = 0);
         self.last_report = None;
+        self.decode_graph = None;
         if let Some(g) = self.gpu.as_mut() {
             g.reset_device_visits();
         }
@@ -5193,6 +4054,9 @@ impl Model {
     /// The same stack, stopping at the argmax: the sampler never waits for a 800 KB logit
     /// copy back, which is what a greedy decode loop actually needs.
     pub fn forward_argmax(&mut self, token: u32) -> u32 {
+        if let Some(id) = self.forward_argmax_device(token) {
+            return id;
+        }
         let normed = self.forward_normed(token);
         match self.argmax_of(&normed) {
             Some(id) => {
@@ -5201,6 +4065,103 @@ impl Model {
             }
             None => Model::top_k(&self.logits_of(&normed), 1)[0].0 as u32,
         }
+    }
+
+    fn forward_argmax_device(&mut self, token: u32) -> Option<u32> {
+        if !self.device_token_ready() || !self.gpu_head_active() {
+            return None;
+        }
+        let prev_pos = self.pos;
+        let prev_pos0 = self.pos_seq.first().copied().unwrap_or(0);
+        self.pos += 1;
+        if self.pos_seq.is_empty() {
+            self.pos_seq.push(self.pos);
+        } else {
+            self.pos_seq[0] = self.pos;
+        }
+        if let Some(g) = self.gpu.as_mut() {
+            g.select_seq(0);
+            g.pair_mode = false;
+        }
+        let h = self.embed(token);
+        self.block_states.clear();
+        self.traces.clear();
+        self.profile = Profile::default();
+        self.profile.device_chain = true;
+        if self.gpu_upload_state(&h, &[]).is_none() {
+            self.pos = prev_pos;
+            if let Some(p) = self.pos_seq.first_mut() {
+                *p = prev_pos0;
+            }
+            return None;
+        }
+        let n_embd = self.cfg.n_embd;
+        let eps = self.head.eps;
+        let cap = self.head.cap();
+        let budget = self.max_visits;
+        let no_graph = std::env::var_os("SCORIA_NO_GRAPH").is_some();
+
+        let ran = if no_graph {
+            self.forward_visits_device(false).and_then(|_| {
+                self.gpu
+                    .as_mut()?
+                    .launch_head_from_device(n_embd, eps, true, cap)
+            })
+        } else if let Some((b, exec)) = self.decode_graph.as_ref()
+            && *b == budget
+        {
+            self.gpu
+                .as_ref()
+                .and_then(|g| exec.launch(&g.stream).ok())
+                .map(|_| 1usize)
+        } else {
+            self.decode_graph = None;
+            let cap_ok = self
+                .gpu
+                .as_ref()
+                .is_some_and(|g| g.stream.begin_capture().is_ok());
+            if !cap_ok {
+                self.pos = prev_pos;
+                if let Some(p) = self.pos_seq.first_mut() {
+                    *p = prev_pos0;
+                }
+                return None;
+            }
+            let visits_ok = self.forward_visits_device(false);
+            let head_ok = visits_ok.as_ref().and_then(|_| {
+                self.gpu
+                    .as_mut()?
+                    .launch_head_from_device(n_embd, eps, true, cap)
+            });
+            let graph = self.gpu.as_ref().and_then(|g| g.stream.end_capture().ok());
+            match (visits_ok, head_ok, graph) {
+                (Some(_), Some(_), Some(graph)) => match graph.instantiate() {
+                    Ok(exec) => {
+                        let launched = self
+                            .gpu
+                            .as_ref()
+                            .and_then(|g| exec.launch(&g.stream).ok())
+                            .map(|_| 1usize);
+                        if launched.is_some() {
+                            self.decode_graph = Some((budget, exec));
+                        }
+                        launched
+                    }
+                    Err(_) => None,
+                },
+                _ => None,
+            }
+        };
+        if ran.is_none() {
+            self.pos = prev_pos;
+            if let Some(p) = self.pos_seq.first_mut() {
+                *p = prev_pos0;
+            }
+            return None;
+        }
+        let id = self.gpu.as_mut()?.finish_head_argmax()?;
+        self.last_argmax = Some(id);
+        Some(id)
     }
 
     /// Free the host f32 copies of the attention projections once they are resident on the
@@ -5224,32 +4185,6 @@ impl Model {
                 *w = Vec::new();
             }
         }
-    }
-
-    /// The attention half of one visit on the card, if this visit can run there.
-    #[allow(clippy::too_many_arguments)]
-    fn attn_half_device(
-        &mut self,
-        layer: usize,
-        visit: usize,
-        ins: &AttnInputs,
-        pos: usize,
-        n_embd: usize,
-        eps: f32,
-        msg: Option<&[Vec<f32>]>,
-    ) -> Option<Vec<f32>> {
-        let g = self.gpu.as_mut()?;
-        let d0 = g.prof_dl;
-        let out = g.attn_finish_device(layer, visit, ins, pos, n_embd, eps, msg, false, 0);
-        let g = self.gpu.as_mut()?;
-        self.profile.attn_heads += g.prof_dl - d0;
-        out
-    }
-
-    /// Run the hipGraph capture probe: direct launch cost, replay cost, VRAM drift over
-    /// `replays` replays, and whether the captured sequence reproduces the direct output.
-    pub fn graph_probe(&mut self, replays: usize) -> Option<(f64, f64, usize, bool)> {
-        self.gpu.as_mut()?.capture_probe(replays)
     }
 
     /// Whether the unembedding is resident and the head runs on the card.
@@ -5336,13 +4271,21 @@ impl Model {
         true
     }
 
-    /// Upload `h` and the block snapshots to the card, replacing whatever was there.
+    /// Upload `h`, the block snapshots, and `d_pos` to the card, replacing whatever was there.
     fn gpu_upload_state(&mut self, h: &[f32], blocks: &[Vec<f32>]) -> Option<()> {
         let n_embd = self.cfg.n_embd;
         let g = self.gpu.as_mut()?;
+        let cur = g.seq_cur.get();
         let dst = g.h_dev.as_ptr();
         let bytes = unsafe { std::slice::from_raw_parts(h.as_ptr() as *const u8, n_embd * 4) };
         g.stage_upload(dst, bytes)?;
+        let kv_pos = self
+            .pos_seq
+            .get(cur)
+            .copied()
+            .unwrap_or(self.pos)
+            .saturating_sub(1) as u32;
+        g.stage_upload(g.d_pos.as_ptr(), &kv_pos.to_le_bytes())?;
         let mut flat = Vec::with_capacity(blocks.len() * n_embd);
         for b in blocks {
             flat.extend_from_slice(b);
@@ -5353,7 +4296,7 @@ impl Model {
                 unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4) };
             g.stage_upload(dst, bytes)?;
         }
-        g.n_blocks[g.seq_cur.get()] = blocks.len();
+        g.n_blocks[cur] = blocks.len();
         Some(())
     }
 
@@ -5559,12 +4502,6 @@ impl Model {
         self.finish_batch(n)
     }
 
-    /// Two sequences: the shape the batch-mode CLI and tests use.
-    pub fn forward_pair(&mut self, tokens: [u32; 2]) -> Option<[Vec<f32>; 2]> {
-        let out = self.forward_batch(&tokens)?;
-        Some([out[0].clone(), out[1].clone()])
-    }
-
     /// Download each slot's final state and run the head per slot.
     fn finish_batch(&mut self, n: usize) -> Option<Vec<Vec<f32>>> {
         let mut out: Vec<Vec<f32>> = vec![Vec::new(); n];
@@ -5595,6 +4532,7 @@ impl Model {
         self.pos += 1;
         self.pos_seq[0] = self.pos;
         if let Some(g) = self.gpu.as_mut() {
+            g.select_seq(0);
             g.pair_mode = false;
         }
         let h = self.embed(token);
@@ -5603,7 +4541,13 @@ impl Model {
         self.profile = Profile::default();
         self.profile.device_chain = true;
         self.gpu_upload_state(&h, &[])?;
+        self.forward_visits_device(head)
+    }
 
+    /// Launch-only 48-visit sequence after `gpu_upload_state` has already written `h_dev` and
+    /// `d_pos`. Kept separate from state upload so captured hipGraphs do not bake `h_dev` or
+    /// `d_pos` host copies into the graph.
+    fn forward_visits_device(&mut self, head: bool) -> Option<Vec<f32>> {
         let looped = matches!(
             (self.cfg.loop_count, self.cfg.loop_start, self.cfg.loop_end),
             (Some(p), Some(s), Some(e)) if p > 1 && e > s
@@ -5671,7 +4615,7 @@ impl Model {
         for pass in 1..passes {
             // The previous pass's hidden state and its snapshots from `num_pre + 1` on: the
             // context every message in this pass reads, copied device-to-device.
-            let n_prev = {
+            {
                 let g = self.gpu.as_mut()?;
                 let bytes = n_embd * 4;
                 g.prev_hidden
@@ -5692,14 +4636,6 @@ impl Model {
                         .ok()?;
                 }
                 g.n_prev_blocks[g.seq_cur.get()] = count;
-                count
-            };
-            if std::env::var_os("SCORIA_PASS_DEBUG").is_some() {
-                let g = self.gpu.as_ref()?;
-                eprintln!(
-                    "[pass] pass {pass}: num_pre {num_pre} n_prev_blocks {n_prev} n_blocks {:?}",
-                    g.n_blocks
-                );
             }
             {
                 // Restart from the pre-loop state.
@@ -5717,7 +4653,11 @@ impl Model {
             }
             for layer in start..end {
                 if done >= budget {
-                    return self.device_finish();
+                    return if head {
+                        self.device_finish()
+                    } else {
+                        Some(Vec::new())
+                    };
                 }
                 self.device_visit(layer, visit_of(layer, pass), None, true, 0)?;
                 done += 1;
@@ -5763,11 +4703,19 @@ impl Model {
         let direct = self.forward_normed(token);
         let direct_s = t0.elapsed().as_secs_f64();
 
-        // Capture the same position the direct run used: the position feeds the log-scale
-        // factor and the ring slot, so the two runs must start from the same state.
+        // Capture the same position the direct run used: upload `h` and `d_pos` before capture
+        // starts so the graph itself contains only device kernels and D2D copies.
         self.reset();
+        self.pos += 1;
+        self.pos_seq[0] = self.pos;
+        if let Some(g) = self.gpu.as_mut() {
+            g.select_seq(0);
+            g.pair_mode = false;
+        }
+        let h = self.embed(token);
+        self.gpu_upload_state(&h, &[])?;
         self.gpu.as_ref()?.stream.begin_capture().ok()?;
-        let captured = self.forward_normed_device(token, false);
+        let captured = self.forward_visits_device(false);
         let graph = self.gpu.as_ref()?.stream.end_capture().ok()?;
         captured?;
         let exec = graph.instantiate().ok()?;
@@ -5961,7 +4909,6 @@ impl Model {
     fn attn_inputs(
         &mut self,
         layer: usize,
-        visit: usize,
         h: &[f32],
         blocks: &[Vec<f32>],
         msg: Option<&[Vec<f32>]>,
@@ -5969,52 +4916,14 @@ impl Model {
         let (block_residual, mut streams) = self.attn_streams(layer, h, blocks);
         let n_embd = self.cfg.n_embd;
         let eps = self.cfg.rms_eps;
-        let device_finish = msg.is_some()
-            && self.kv_window_override.is_none()
-            && self.gpu.as_ref().is_some_and(|g| {
-                g.gates_resident(layer)
-                    && g.device_attn_ready(layer, visit, self.pos.saturating_sub(1))
-            });
-        if device_finish {
-            return AttnInputs {
-                block_residual,
-                qn: streams[0].clone(),
-                kn: streams[1].clone(),
-                vn: streams[2].clone(),
-                tau: 0.0,
-                prenorm: true,
-                streams_on_card: false,
-            };
-        }
         let t_gate = std::time::Instant::now();
-        if let Some(msg) = msg {
-            let device = self.gpu.as_ref().is_some_and(|g| g.gates_resident(layer));
-            if device {
-                let applied = self.gpu.as_mut().and_then(|g| {
-                    g.apply_gates(
-                        layer,
-                        &[0, 1, 2],
-                        &[
-                            (&streams[0], &msg[0]),
-                            (&streams[1], &msg[1]),
-                            (&streams[2], &msg[2]),
-                        ],
-                        n_embd,
-                        eps,
-                    )
-                });
-                if let Some(outs) = applied {
-                    self.profile.gate_calls_dev += 3;
-                    for (slot, out) in outs.into_iter().enumerate() {
-                        streams[slot] = out;
-                    }
-                }
-            } else if let Some(gates) = self.layers[layer].gates.as_ref() {
-                self.profile.gate_calls_host += 3;
-                streams[0] = gates[0].apply(&streams[0], &msg[0], n_embd, eps);
-                streams[1] = gates[1].apply(&streams[1], &msg[1], n_embd, eps);
-                streams[2] = gates[2].apply(&streams[2], &msg[2], n_embd, eps);
-            }
+        if let Some(msg) = msg
+            && let Some(gates) = self.layers[layer].gates.as_ref()
+        {
+            self.profile.gate_calls_host += 3;
+            streams[0] = gates[0].apply(&streams[0], &msg[0], n_embd, eps);
+            streams[1] = gates[1].apply(&streams[1], &msg[1], n_embd, eps);
+            streams[2] = gates[2].apply(&streams[2], &msg[2], n_embd, eps);
         }
         self.profile.msg_gate += t_gate.elapsed().as_secs_f64();
         let pos = self.pos;
@@ -6022,76 +4931,6 @@ impl Model {
     }
 
     /// The three projection inputs before the message gates: the block residual and the
-    /// q/k/v streams from `attention_input`. Split out so a chunk can gate every position
-    /// with one launch per gate instead of one launch per position.
-    /// Debug-only: recompute one position's inputs with the pre-split logic and report the
-    /// largest field mismatch against `attn_inputs`. Used to prove the streams/norms split is
-    /// behaviour-neutral; enabled by `SCORIA_ATTN_SELFTEST`.
-    pub fn attn_selftest(&mut self, token: u32) -> Vec<f32> {
-        let h = self.embed(token);
-        let blocks: Vec<Vec<f32>> = Vec::new();
-        (0..self.cfg.n_layers)
-            .map(|layer| self.attn_inputs_selftest(layer, &h, &blocks))
-            .collect()
-    }
-
-    fn attn_inputs_selftest(&mut self, layer: usize, h: &[f32], blocks: &[Vec<f32>]) -> f32 {
-        let cfg = &self.cfg;
-        let eps = cfg.rms_eps;
-        let lw = &self.layers[layer];
-        // The pre-split body, verbatim.
-        let mut streams: Vec<Vec<f32>> = if lw.idx == 0 {
-            vec![h.to_vec(); lw.queries]
-        } else {
-            block_attention(&lw.attn_res_query, lw.queries, blocks, h, eps)
-        };
-        let (mut q_in, mut k_in, mut v_in) = if lw.queries == 3 {
-            (streams.remove(0), streams.remove(0), streams.remove(0))
-        } else {
-            let s = streams.remove(0);
-            (s.clone(), s.clone(), s)
-        };
-        let (qn, kn, vn) = if lw.sliding {
-            let qn = {
-                let mut t = q_in.clone();
-                rmsnorm(&mut t, &lw.input_norm, eps);
-                t
-            };
-            let kn = {
-                let mut t = k_in.clone();
-                rmsnorm(&mut t, &lw.input_norm, eps);
-                t
-            };
-            let vn = {
-                let mut t = v_in.clone();
-                rmsnorm(&mut t, &lw.input_norm, eps);
-                t
-            };
-            (qn, kn, vn)
-        } else {
-            let mut a = q_in.clone();
-            let mut b = k_in.clone();
-            let mut c = v_in.clone();
-            rmsnorm(&mut a, &lw.q_norm, eps);
-            rmsnorm(&mut b, &lw.k_norm, eps);
-            rmsnorm(&mut c, &lw.v_norm, eps);
-            (a, b, c)
-        };
-        let _ = (&mut q_in, &mut k_in, &mut v_in);
-        let now = self.attn_inputs(layer, 0, h, blocks, None);
-        let mut worst = 0f32;
-        for (a, b) in now.qn.iter().zip(&qn) {
-            worst = worst.max((a - b).abs());
-        }
-        for (a, b) in now.kn.iter().zip(&kn) {
-            worst = worst.max((a - b).abs());
-        }
-        for (a, b) in now.vn.iter().zip(&vn) {
-            worst = worst.max((a - b).abs());
-        }
-        worst
-    }
-
     fn attn_streams(
         &self,
         layer: usize,
@@ -6304,18 +5143,6 @@ impl Model {
 
         let kv_pos = cache.kv.count;
         cache.kv.push(&k, &v);
-        if let Some(path) = std::env::var_os("SCORIA_HOST_RING_DUMP") {
-            let n = cache.kv.count * lw.kv_dim;
-            let mut bytes = Vec::new();
-            for x in cache.kv.k.iter().take(n).chain(cache.kv.v.iter().take(n)) {
-                bytes.extend_from_slice(&x.to_le_bytes());
-            }
-            std::fs::write(
-                format!("{}.{}.{}", path.to_string_lossy(), layer, visit),
-                bytes,
-            )
-            .ok();
-        }
 
         // The visible set is the intersection of "still retained" (the ring's window) and
         // "inside the attention window". Trimming here instead of masking inside
@@ -6336,37 +5163,16 @@ impl Model {
         let pos_k: Vec<usize> = (first_visible..=kv_pos).collect();
         let t_bias = std::time::Instant::now();
         let mut bias = vec![0f32; n_heads * visible];
-        // Only when the window is the model's own: a `configure_kv` override changes what the
-        // host considers visible, and the device kernel derives it independently.
-        let device_bias = if self.kv_window_override.is_none() {
-            let window = if lw.sliding { lw.rel_extent } else { 0 };
-            self.gpu.as_mut().and_then(|g| {
-                g.rel_bias_device(
-                    layer,
-                    &rel,
-                    n_heads,
-                    lw.d_rel,
-                    lw.rel_extent,
-                    kv_pos,
-                    window,
-                )
-            })
-        } else {
-            None
-        };
-        match device_bias {
-            Some(b) => bias = b,
-            None => relative_bias(
-                &rel,
-                n_heads,
-                lw.d_rel,
-                &lw.rel_proj,
-                lw.rel_extent,
-                kv_pos,
-                &pos_k,
-                &mut bias,
-            ),
-        }
+        relative_bias(
+            &rel,
+            n_heads,
+            lw.d_rel,
+            &lw.rel_proj,
+            lw.rel_extent,
+            kv_pos,
+            &pos_k,
+            &mut bias,
+        );
         self.profile.rel_bias += t_bias.elapsed().as_secs_f64();
 
         // Read each head straight out of the interleaved cache. The per-head copy this
@@ -6434,16 +5240,46 @@ impl Model {
 
         let gated: Vec<f32> = attn.iter().zip(&gate).map(|(a, g)| a * g).collect();
 
+        let t_w_o = std::time::Instant::now();
         let mut out = match gpu_ptrs {
             Some(ptrs) => {
-                let t = std::time::Instant::now();
                 let g = self.gpu.as_mut().expect("gpu active");
-                let out = g.run_proj(ptrs.o, &gated, n_embd);
-                self.profile.gpu_proj += t.elapsed().as_secs_f64();
+                let in_bytes = unsafe {
+                    std::slice::from_raw_parts(gated.as_ptr() as *const u8, gated.len() * 4)
+                };
+                g.x.copy_from_host(in_bytes).expect("H2D gated attention");
+                let n = n_embd as u32;
+                let k = (n_heads * head_dim) as u32;
+                let waves_per_wg = 256u32 / g.wave_size.max(1);
+                let bias_null: *mut c_void = std::ptr::null_mut();
+                hip_launch!(
+                    g.ctx,
+                    &g.stream,
+                    ptrs.o.handle,
+                    [n.div_ceil(waves_per_wg), 1, 1],
+                    [256, 1, 1];
+                    ptrs.o.ptr,
+                    g.x.as_ptr(),
+                    bias_null,
+                    g.y.as_ptr(),
+                    1u32,
+                    n,
+                    k,
+                )
+                .expect("W_o launch");
+                g.stream.synchronize().expect("W_o sync");
+                let mut out = vec![0f32; n_embd];
+                let out_bytes = unsafe {
+                    std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n_embd * 4)
+                };
+                g.y.copy_to_host(out_bytes).expect("D2H W_o");
                 out
             }
             None => matvec(&lw.w_o, &gated, n_embd, n_heads * head_dim),
         };
+        if gpu_ptrs.is_some() {
+            self.profile.gpu_proj += t_w_o.elapsed().as_secs_f64();
+        }
         short_conv1d_4tap(&mut out, &lw.post_conv, &mut cache.post_conv, n_embd);
         let block_residual = ins.block_residual.clone();
         self.attn_tail(layer, h, block_residual, out, blocks)
@@ -6480,21 +5316,11 @@ impl Model {
         let n_embd = self.cfg.n_embd;
         let eps = self.cfg.rms_eps;
         let mut x = ffn_in;
-        if let Some(msg) = msg {
-            let device = self.gpu.as_ref().is_some_and(|g| g.gates_resident(layer));
-            if device {
-                let applied = self
-                    .gpu
-                    .as_mut()
-                    .and_then(|g| g.apply_gates(layer, &[3], &[(&x, &msg[3])], n_embd, eps));
-                if let Some(mut outs) = applied {
-                    self.profile.gate_calls_dev += 1;
-                    x = outs.remove(0);
-                }
-            } else if let Some(gates) = self.layers[layer].gates.as_ref() {
-                self.profile.gate_calls_host += 1;
-                x = gates[3].apply(&x, &msg[3], n_embd, eps);
-            }
+        if let Some(msg) = msg
+            && let Some(gates) = self.layers[layer].gates.as_ref()
+        {
+            self.profile.gate_calls_host += 1;
+            x = gates[3].apply(&x, &msg[3], n_embd, eps);
         }
         rmsnorm(&mut x, &self.layers[layer].ffn_norm, eps);
         x
@@ -6546,46 +5372,6 @@ impl Model {
             .collect()
     }
 
-    /// Compare the batched projection launch against the verified per-position path. Used by
-    /// `--proj-selftest`: the batched path produced wrong logits once, and this is the
-    /// smallest possible reproduction of that failure.
-    pub fn projection_selftest(&mut self, m: usize) -> Vec<(usize, [f32; 6])> {
-        let mut worst = Vec::new();
-        let n_embd = self.cfg.n_embd;
-        for layer in [0usize, 5, 12, 23] {
-            let ins: Vec<AttnInputs> = (0..m)
-                .map(|p| {
-                    let mk = |salt: usize| -> Vec<f32> {
-                        (0..n_embd)
-                            .map(|i| (((i + salt) * 37 % 211) as f32 - 105.0) * 1e-3)
-                            .collect()
-                    };
-                    AttnInputs {
-                        block_residual: vec![0.0; n_embd],
-                        qn: mk(p),
-                        kn: mk(p + 1),
-                        vn: mk(p + 2),
-                        tau: 1.0,
-                        prenorm: false,
-                        streams_on_card: false,
-                    }
-                })
-                .collect();
-            let batched = self.project_chunk(layer, &ins);
-            let mut layer_worst = [0f32; 6];
-            for (p, i) in ins.iter().enumerate() {
-                let single = self.project_position(layer, i);
-                for j in 0..6 {
-                    for (a, b) in batched[p][j].iter().zip(&single[j]) {
-                        layer_worst[j] = layer_worst[j].max((a - b).abs());
-                    }
-                }
-            }
-            worst.push((layer, layer_worst));
-        }
-        worst
-    }
-
     /// One position through a visit: inputs, projections, then the rest.
     fn attention_half(
         &mut self,
@@ -6596,29 +5382,8 @@ impl Model {
         visit: usize,
     ) -> (Vec<f32>, Vec<f32>) {
         let t_in = std::time::Instant::now();
-        let ins = self.attn_inputs(layer, visit, h, blocks, msg);
+        let ins = self.attn_inputs(layer, h, blocks, msg);
         self.profile.attn_in += t_in.elapsed().as_secs_f64();
-        let n_embd = self.cfg.n_embd;
-        let eps = self.cfg.rms_eps;
-        let pos = self.pos;
-        let t_dev = std::time::Instant::now();
-        let dev_out = if self.kv_window_override.is_none() {
-            self.attn_half_device(layer, visit, &ins, pos, n_embd, eps, msg)
-        } else {
-            None
-        };
-        if dev_out.is_some() {
-            self.profile.gpu_proj += t_dev.elapsed().as_secs_f64();
-        }
-        if self.kv_window_override.is_none()
-            && let Some(out) = dev_out
-        {
-            let t = std::time::Instant::now();
-            let block_residual = h.to_vec();
-            let tail = self.attn_tail(layer, h, block_residual, out, blocks);
-            self.profile.gpu_proj += t.elapsed().as_secs_f64();
-            return tail;
-        }
         let proj = self.project_position(layer, &ins);
         self.attn_finish(layer, h, &ins, proj, blocks, visit, msg)
     }
@@ -6651,39 +5416,12 @@ impl Model {
     ) -> Vec<f32> {
         let t_visit = std::time::Instant::now();
         self.profile.visits += 1;
-        let n_embd = self.cfg.n_embd;
         let mut blocks = std::mem::take(&mut self.block_states);
         let (residual, ffn_in) = self.attention_half(layer, h, &mut blocks, msg, visit);
         self.block_states = blocks;
         let t_moe = std::time::Instant::now();
-        let dl_before = self.gpu.as_ref().map(|g| g.prof_dl).unwrap_or(0.0);
-        // One round trip for the ffn gate, the MoE input norm and the experts when they are
-        // all resident; the host gate + norm stay as the fallback.
-        let fused = {
-            let eps = self.cfg.rms_eps;
-            let msg3 = msg.map(|m| m[3].as_slice());
-            self.gpu
-                .as_mut()
-                .and_then(|g| g.moe_tail_device(layer, &ffn_in, msg3, n_embd, eps))
-        };
-        let moe_out = match fused {
-            Some(o) => o,
-            None => {
-                let moe_in = self.moe_input(layer, ffn_in, msg);
-                Self::moe_forward_parts(
-                    &mut self.gpu,
-                    &self.moes[layer],
-                    &self.file,
-                    layer,
-                    n_embd,
-                    &moe_in,
-                    &mut self.profile,
-                )
-            }
-        };
-        if let Some(g) = self.gpu.as_mut() {
-            self.profile.attn_heads += g.prof_dl - dl_before;
-        }
+        let moe_in = self.moe_input(layer, ffn_in, msg);
+        let moe_out = Self::moe_forward_parts(&self.moes[layer], &self.file, &moe_in);
         let moe_time = t_moe.elapsed().as_secs_f64();
         self.profile.moe += moe_time;
         let out = self.ffn_half(layer, &residual, &moe_out, visit);
@@ -6691,149 +5429,11 @@ impl Model {
         out
     }
 
-    /// The MoE half of a visit: expert GEMVs on the card when the layer's experts are
-    /// resident and NVFP4, otherwise the verified host loop. The routing, the SwiGLU and
-    /// the weighted accumulation are identical in both, so the host path stays the oracle.
-    #[allow(clippy::too_many_arguments)]
-    fn moe_forward_parts(
-        gpu: &mut Option<Gpu>,
-        moe: &Moe,
-        file: &GgufFile,
-        layer: usize,
-        n_embd: usize,
-        x: &[f32],
-        profile: &mut Profile,
-    ) -> Vec<f32> {
-        // One fused device path when this layer's experts are resident in the encoding the
-        // indirect kernels decode: route, bucket, gate_up+SwiGLU, down and reduce are four
-        // launches and one sync instead of eighteen launches plus host routing and SwiGLU.
-        if let Some(g) = gpu.as_mut() {
-            let t = std::time::Instant::now();
-            if let Some(outs) = g.run_moe_indirect(layer, x, 1, n_embd) {
-                profile.gpu_experts += t.elapsed().as_secs_f64();
-                return outs;
-            }
-        }
+    /// The host MoE half of a visit: routing, the expert GEMVs and the weighted reduce,
+    /// all in f32. This is the oracle the device expert paths are checked against.
+    fn moe_forward_parts(moe: &Moe, file: &GgufFile, x: &[f32]) -> Vec<f32> {
         let route = moe.route_pure(x);
-        // Copy out what the launches need, then release the borrow so `run_batch` can take
-        // `&mut gpu`.
-        let resident = gpu
-            .as_ref()
-            .and_then(|g| g.experts.get(layer))
-            .and_then(|e| e.as_ref());
-        let gu_p = resident.and_then(|e| e.gate_up.as_ref()).map(snapshot);
-        let dn_p = resident.and_then(|e| e.down.as_ref()).map(snapshot);
-        let (gate_cap, up_cap) = moe.caps();
-        let ff = moe.ff();
-
-        // Down resident, gate/up not: run the gate/up half on the host and the down half on
-        // the card. Before per-tensor residency these layers ran entirely on the host.
-        if let (None, Some(dn)) = (&gu_p, &dn_p) {
-            let dn = dn.clone();
-            let t = std::time::Instant::now();
-            // The host gate/up half is two thirds of the work for these layers, so it is
-            // threaded across the routed experts exactly like `forward_route`; running it
-            // serially made the per-tensor path *slower* than the all-host one.
-            let tensor = moe.gate_up_tensor();
-            let acts: Vec<Vec<f32>> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(route.indices.len());
-                for &e in &route.indices {
-                    handles.push(scope.spawn(move || {
-                        let mut gu = vec![0f32; tensor.out_dim];
-                        let mut row = Vec::new();
-                        let (mut gate, mut up, mut act) =
-                            (vec![0f32; ff], vec![0f32; ff], vec![0f32; ff]);
-                        tensor.row_matvec(file, e, x, &mut gu, &mut row);
-                        gate.copy_from_slice(&gu[..ff]);
-                        up.copy_from_slice(&gu[ff..]);
-                        swiglu_softcapped_public(&gate, &up, gate_cap, up_cap, &mut act);
-                        act
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("gate/up worker panicked"))
-                    .collect()
-            });
-            let weights: Vec<*mut c_void> = route
-                .indices
-                .iter()
-                .map(|&e| unsafe { (dn.ptr as *mut u8).add(e * dn.slab) as *mut c_void })
-                .collect();
-            let inputs: Vec<&[f32]> = acts.iter().map(|a| a.as_slice()).collect();
-            let downs = gpu
-                .as_mut()
-                .expect("gpu active")
-                .run_batch(dn.handle, &weights, &inputs, n_embd);
-            let mut acc = vec![0f32; n_embd];
-            for (slot, &e) in route.indices.iter().enumerate() {
-                let scale = dn.outer[e];
-                let w = route.weights[slot];
-                for (a, m) in acc
-                    .iter_mut()
-                    .zip(&downs[slot * n_embd..(slot + 1) * n_embd])
-                {
-                    *a += w * m * scale;
-                }
-            }
-            profile.gpu_experts += t.elapsed().as_secs_f64();
-            return acc;
-        }
-
-        if gu_p.is_none() || dn_p.is_none() {
-            return moe.forward_route(file, x, &route);
-        }
-        let (gu, dn) = (gu_p.unwrap(), dn_p.unwrap());
-
-        let t_batch = std::time::Instant::now();
-        let weights: Vec<*mut c_void> = route
-            .indices
-            .iter()
-            .map(|&e| unsafe { (gu.ptr as *mut u8).add(e * gu.slab) as *mut c_void })
-            .collect();
-        let inputs: Vec<&[f32]> = (0..route.indices.len()).map(|_| x).collect();
-        let gate_up = gpu
-            .as_mut()
-            .expect("gpu active")
-            .run_batch(gu.handle, &weights, &inputs, gu.rows);
-
-        let mut acts: Vec<Vec<f32>> = Vec::with_capacity(route.indices.len());
-        let (mut g, mut u, mut act) = (vec![0f32; ff], vec![0f32; ff], vec![0f32; ff]);
-        for (slot, &expert) in route.indices.iter().enumerate() {
-            let scale = gu.outer[expert];
-            let row = &gate_up[slot * gu.rows..(slot + 1) * gu.rows];
-            for (dst, src) in g.iter_mut().zip(&row[..ff]) {
-                *dst = src * scale;
-            }
-            for (dst, src) in u.iter_mut().zip(&row[ff..]) {
-                *dst = src * scale;
-            }
-            swiglu_softcapped_public(&g, &u, gate_cap, up_cap, &mut act);
-            acts.push(act.clone());
-        }
-
-        let weights: Vec<*mut c_void> = route
-            .indices
-            .iter()
-            .map(|&e| unsafe { (dn.ptr as *mut u8).add(e * dn.slab) as *mut c_void })
-            .collect();
-        let inputs: Vec<&[f32]> = acts.iter().map(|a| a.as_slice()).collect();
-        let downs = gpu
-            .as_mut()
-            .expect("gpu active")
-            .run_batch(dn.handle, &weights, &inputs, n_embd);
-        profile.gpu_experts += t_batch.elapsed().as_secs_f64();
-
-        let mut acc = vec![0f32; n_embd];
-        for (slot, &expert) in route.indices.iter().enumerate() {
-            let scale = dn.outer[expert];
-            let w = route.weights[slot];
-            let row = &downs[slot * n_embd..(slot + 1) * n_embd];
-            for (a, m) in acc.iter_mut().zip(row) {
-                *a += w * m * scale;
-            }
-        }
-        acc
+        moe.forward_route(file, x, &route)
     }
 
     /// Prefill a token sequence in chunks of `chunk` positions, returning the logits of the
@@ -7048,28 +5648,6 @@ impl Model {
         } else {
             None
         };
-        if std::env::var_os("SCORIA_TRACE_CHUNK").is_some() {
-            let ready0 = self
-                .gpu
-                .as_ref()
-                .is_some_and(|g| g.device_attn_ready(layer, visit, base_pos));
-            if std::env::var_os("SCORIA_TRACE_CHUNK").is_some()
-                && let Some(g) = self.gpu.as_ref()
-            {
-                eprintln!(
-                    "[dbg] tables {} visits {} t0 {} v0 {}",
-                    g.dev_attn.len(),
-                    g.dev_visits[0].len(),
-                    g.dev_attn.get(layer).is_some_and(|t| t.is_some()),
-                    g.dev_visits[0].get(visit).is_some_and(|v| v.is_some())
-                );
-            }
-            eprintln!(
-                "  attn chunk layer {layer} visit {visit}: device_ok={device_ok} out={} ready0={ready0} win={} n={n}",
-                chunk_outs.is_some(),
-                self.kv_window_override.is_none(),
-            );
-        }
         if let Some(outs) = chunk_outs {
             for i in 0..n {
                 let mut blk = std::mem::take(&mut blocks[i]);
@@ -7137,11 +5715,13 @@ impl Model {
         let n_embd = self.cfg.n_embd;
         let t_moe = std::time::Instant::now();
         // The epilogue path writes the next visit's `h` itself, replacing both the MoE and
-        // `ffn_half`; it is only taken for codecs with an indirect expert GEMV.
+        // `ffn_half`; bucketed NVFP4 comes first when `n > 1` so shared experts are read once
+        // per tile instead of once per position.
         let fused = {
-            let (post_w, post_cache, ff, ready) = match self.gpu.as_ref() {
+            let (post_w, post_cache, ff, indirect_ready, generic_ready) = match self.gpu.as_ref() {
                 Some(g) => {
-                    let ready = g.moe_generic_ready(layer);
+                    let indirect_ready = g.moe_indirect_ready(layer);
+                    let generic_ready = g.moe_generic_ready(layer);
                     let t = g.dev_attn.get(layer).and_then(|t| t.as_ref());
                     let dv = g.dev_visits[0].get(visit).and_then(|v| v.as_ref());
                     let ff = g
@@ -7152,15 +5732,25 @@ impl Model {
                         .map(|t| t.rows / 2)
                         .unwrap_or(0);
                     match (t, dv) {
-                        (Some(t), Some(dv)) => {
-                            (t.ffn_post_conv.as_ptr(), dv.ffn_conv.as_ptr(), ff, ready)
-                        }
-                        _ => (std::ptr::null_mut(), std::ptr::null_mut(), ff, false),
+                        (Some(t), Some(dv)) => (
+                            t.ffn_post_conv.as_ptr(),
+                            dv.ffn_conv.as_ptr(),
+                            ff,
+                            indirect_ready,
+                            generic_ready,
+                        ),
+                        _ => (std::ptr::null_mut(), std::ptr::null_mut(), ff, false, false),
                     }
                 }
-                None => (std::ptr::null_mut(), std::ptr::null_mut(), 0, false),
+                None => (std::ptr::null_mut(), std::ptr::null_mut(), 0, false, false),
             };
-            if ready && ff > 0 {
+            if n > 1 && indirect_ready && ff > 0 {
+                self.gpu.as_mut().and_then(|g| {
+                    g.moe_nvfp4_chunk_epilogue(
+                        layer, &moe_ins, &residuals, post_w, post_cache, n_embd,
+                    )
+                })
+            } else if generic_ready && ff > 0 {
                 self.gpu.as_mut().and_then(|g| {
                     g.moe_generic_chunk_m(
                         layer, &moe_ins, &residuals, post_w, post_cache, n_embd, ff,
@@ -7176,15 +5766,8 @@ impl Model {
                 h[i].copy_from_slice(&flat_h[i * n_embd..(i + 1) * n_embd]);
             }
         } else {
-            let moe_outs = Self::moe_chunk_parts(
-                &mut self.gpu,
-                &mut self.moes[layer],
-                &self.file,
-                layer,
-                n_embd,
-                &moe_ins,
-                &mut self.profile,
-            );
+            let moe_outs =
+                Self::moe_chunk_parts(&mut self.moes[layer], &self.file, n_embd, &moe_ins);
             for i in 0..n {
                 h[i] = self.ffn_half(layer, &residuals[i], &moe_outs[i], visit);
             }
@@ -7194,211 +5777,18 @@ impl Model {
         self.profile.attention += t_visit.elapsed().as_secs_f64() - t_moe.elapsed().as_secs_f64();
     }
 
-    /// A chunk of positions through the MoE of one layer.
-    ///
-    /// Positions that routed to the same expert are gathered, so either path pays the
-    /// expert's dequantisation/weight read once per expert instead of once per position.
-    #[allow(clippy::too_many_arguments)]
+    /// A chunk of positions through the host MoE of one layer.
     fn moe_chunk_parts(
-        gpu: &mut Option<Gpu>,
         moe: &mut Moe,
         file: &GgufFile,
-        layer: usize,
         n_embd: usize,
         xs: &[Vec<f32>],
-        profile: &mut Profile,
     ) -> Vec<Vec<f32>> {
         let mut outs = vec![vec![0f32; n_embd]; xs.len()];
-        let trace = std::env::var_os("SCORIA_TRACE_CHUNK").is_some();
-        let t_entry = std::time::Instant::now();
-
-        // The device MoE is one code path for decode (m = 1) and prefill (m = chunk), so a
-        // chunk reads each selected expert's weights once per tile instead of either
-        // dispatching ~100 tiny launches or reading all 128 experts off the host.
-        if let Some(g) = gpu.as_mut() {
-            let mut flat = Vec::with_capacity(xs.len() * n_embd);
-            for x in xs {
-                flat.extend_from_slice(x);
-            }
-            if let Some(flat_out) = g.run_moe_indirect(layer, &flat, xs.len(), n_embd) {
-                for (dst, src) in outs.iter_mut().zip(flat_out.chunks(n_embd)) {
-                    dst.copy_from_slice(src);
-                }
-                return outs;
-            }
-        }
-        // Gathering only pays when positions *share* experts: with 128 experts and 8 routed
-        // per position, a chunk of C positions makes `C * 8` draws whose distinct count is
-        // 128 * (1 - (1 - 8/128)^C). Measured: at C=1 the per-position path is faster
-        // (1.63 vs 1.86 s/token), at C=8 the gathered path is much faster (0.70 vs 1.47).
-        // So: one position is decode, anything larger gathers.
         if xs.len() == 1 {
-            for (i, x) in xs.iter().enumerate() {
-                outs[i] = Self::moe_forward_parts(gpu, moe, file, layer, n_embd, x, profile);
-            }
-            if trace {
-                eprintln!(
-                    "  chunk n=1 layer {layer}: {:.4}s (per-position)",
-                    t_entry.elapsed().as_secs_f64()
-                );
-            }
-            return outs;
-        }
-        let gpu_ready = gpu
-            .as_ref()
-            .and_then(|g| g.experts.get(layer))
-            .and_then(|e| e.as_ref())
-            .map(|e| e.complete())
-            .unwrap_or(false);
-        if !gpu_ready {
-            if std::env::var_os("SCORIA_TRACE_CHUNK").is_some() {
-                eprintln!(
-                    "  chunk moe layer {layer}: HOST (resident={})",
-                    gpu.as_ref().map(|g| g.experts.len()).unwrap_or(0)
-                );
-            }
+            outs[0] = Self::moe_forward_parts(moe, file, &xs[0]);
+        } else {
             moe.forward_chunk(file, xs, &mut outs);
-            if trace {
-                eprintln!(
-                    "  chunk n={} layer {layer}: {:.4}s HOST",
-                    xs.len(),
-                    t_entry.elapsed().as_secs_f64()
-                );
-            }
-            return outs;
-        }
-
-        let t_batch = std::time::Instant::now();
-        let (gate_cap, up_cap) = moe.caps();
-        let ff = moe.ff();
-        let e = gpu.as_ref().unwrap().experts[layer].as_ref().unwrap();
-        let (gu_snap, dn_snap) = (
-            snapshot(e.gate_up.as_ref().unwrap()),
-            snapshot(e.down.as_ref().unwrap()),
-        );
-        let (gu_rows, gu_k) = (gu_snap.rows, e.gate_up.as_ref().unwrap().k);
-        let (dn_rows, dn_k) = (dn_snap.rows, e.down.as_ref().unwrap().k);
-        let gu_slab = gu_snap.slab;
-        let dn_slab = dn_snap.slab;
-        let gu_ptr = gu_snap.ptr;
-        let dn_ptr = dn_snap.ptr;
-        let gu_outer = gu_snap.outer.clone();
-        let dn_outer = dn_snap.outer.clone();
-
-        // Routing for every position, then a gather per expert.
-        let routes: Vec<crate::inkling2_moe::Route> =
-            xs.iter().map(|x| moe.route_pure(x)).collect();
-        let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); gu_outer.len()];
-        for (pos, route) in routes.iter().enumerate() {
-            for (slot, &expert) in route.indices.iter().enumerate() {
-                buckets[expert].push((pos, route.weights[slot]));
-            }
-        }
-        let mut groups: Vec<(usize, usize, usize)> = Vec::new();
-        let mut flat: Vec<f32> = Vec::new();
-        let mut offset = 0usize;
-        for (expert, hits) in buckets.iter().enumerate() {
-            if hits.is_empty() {
-                continue;
-            }
-            groups.push((expert, offset, hits.len()));
-            for (pos, _) in hits {
-                flat.extend_from_slice(&xs[*pos]);
-            }
-            offset += hits.len();
-        }
-        let gate_up = gpu.as_mut().unwrap().run_groups(
-            gu_snap.handle,
-            gu_ptr,
-            gu_slab,
-            &groups,
-            &flat,
-            gu_k,
-            gu_rows,
-        );
-
-        // SwiGLU per (position, expert), with the outer scale applied where the CPU does.
-        let mut per_position: Vec<Vec<(usize, Vec<f32>)>> = vec![Vec::new(); xs.len()];
-        let (mut g, mut u, mut act) = (vec![0f32; ff], vec![0f32; ff], vec![0f32; ff]);
-        let mut base = 0usize;
-        for (expert, hits) in buckets.iter().enumerate() {
-            if hits.is_empty() {
-                continue;
-            }
-            let scale = gu_outer[expert];
-            for (which, (pos, weight)) in hits.iter().enumerate() {
-                let row = &gate_up[(base + which) * gu_rows..(base + which + 1) * gu_rows];
-                for (dst, src) in g.iter_mut().zip(&row[..ff]) {
-                    *dst = src * scale;
-                }
-                for (dst, src) in u.iter_mut().zip(&row[ff..]) {
-                    *dst = src * scale;
-                }
-                swiglu_softcapped_public(&g, &u, gate_cap, up_cap, &mut act);
-                per_position[*pos].push((expert, {
-                    let mut a = act.clone();
-                    a.push(*weight);
-                    a
-                }));
-            }
-            base += hits.len();
-        }
-
-        // Down phase: gather the activations the same way.
-        // Group the gathered activations in expert order.
-        let mut by_expert: Vec<Vec<(usize, &[f32], f32)>> = vec![Vec::new(); gu_outer.len()];
-        for (pos, entries) in per_position.iter().enumerate() {
-            for (expert, payload) in entries {
-                let weight = payload[ff];
-                by_expert[*expert].push((pos, &payload[..ff], weight));
-            }
-        }
-        let mut flat_acts: Vec<f32> = Vec::new();
-        let mut offsets: Vec<(usize, usize, usize)> = Vec::new();
-        // The second gather starts at zero again: `offset` is an index into the batch
-        // buffers, and carrying it over from the gate/up gather writes the down outputs past
-        // the region that is downloaded, so the caller reads back stale gate/up values.
-        offset = 0;
-        for (expert, hits) in by_expert.iter().enumerate() {
-            if hits.is_empty() {
-                continue;
-            }
-            offsets.push((expert, offset, hits.len()));
-            for (_, act_slice, _) in hits {
-                flat_acts.extend_from_slice(act_slice);
-            }
-            offset += hits.len();
-        }
-        let downs = gpu.as_mut().unwrap().run_groups(
-            dn_snap.handle,
-            dn_ptr,
-            dn_slab,
-            &offsets,
-            &flat_acts,
-            dn_k,
-            dn_rows,
-        );
-        let mut base = 0usize;
-        for (expert, hits) in by_expert.iter().enumerate() {
-            if hits.is_empty() {
-                continue;
-            }
-            let scale = dn_outer[expert];
-            for (which, (pos, _, weight)) in hits.iter().enumerate() {
-                let row = &downs[(base + which) * dn_rows..(base + which + 1) * dn_rows];
-                for (a, m) in outs[*pos].iter_mut().zip(row) {
-                    *a += weight * m * scale;
-                }
-            }
-            base += hits.len();
-        }
-        profile.gpu_experts += t_batch.elapsed().as_secs_f64();
-        if trace {
-            eprintln!(
-                "  chunk n={} layer {layer}: {:.4}s GATHERED",
-                xs.len(),
-                t_entry.elapsed().as_secs_f64()
-            );
         }
         outs
     }
@@ -7488,37 +5878,25 @@ impl Gpu {
         let refs = self.layers[layer].refs();
         let weights = [refs.q, refs.k, refs.v, refs.rel, refs.gate, refs.sink];
         let x_off = [0usize, m * n_embd, 2 * m * n_embd, 0usize, 0usize, 0usize];
+        let bias_null: *mut c_void = std::ptr::null_mut();
         for i in 0..6 {
-            let mut arg_w = weights[i].ptr;
-            let mut arg_x =
-                unsafe { (self.x.as_ptr() as *mut u8).add(x_off[i] * 4) as *mut c_void };
-            let mut arg_bias: *mut c_void = std::ptr::null_mut();
-            let mut arg_y = unsafe { (self.y.as_ptr() as *mut u8).add(roff[i] * 4) as *mut c_void };
-            let mut arg_m = m as u32;
-            let mut arg_n = dims[i] as u32;
-            let mut arg_k = n_embd as u32;
-            let mut args: [*mut c_void; 7] = [
-                &mut arg_w as *mut *mut c_void as *mut c_void,
-                &mut arg_x as *mut *mut c_void as *mut c_void,
-                &mut arg_bias as *mut *mut c_void as *mut c_void,
-                &mut arg_y as *mut *mut c_void as *mut c_void,
-                &mut arg_m as *mut u32 as *mut c_void,
-                &mut arg_n as *mut u32 as *mut c_void,
-                &mut arg_k as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        weights[i].handle,
-                        [(dims[i] as u32).div_ceil(waves_per_wg), m as u32, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
+            let arg_x = unsafe { (self.x.as_ptr() as *mut u8).add(x_off[i] * 4) as *mut c_void };
+            let arg_y = unsafe { (self.y.as_ptr() as *mut u8).add(roff[i] * 4) as *mut c_void };
+            hip_launch!(
+                self.ctx,
+                &self.stream,
+                weights[i].handle,
+                [(dims[i] as u32).div_ceil(waves_per_wg), m as u32, 1],
+                [256, 1, 1];
+                weights[i].ptr,
+                arg_x,
+                bias_null,
+                arg_y,
+                m as u32,
+                dims[i] as u32,
+                n_embd as u32,
+            )
+            .ok()?;
         }
 
         let has_dyn = self.dev_attn.get(layer)?.as_ref()?.conv_k_proj.is_some();
@@ -7531,38 +5909,26 @@ impl Gpu {
                 )
             };
             for (i, w) in [(0usize, wk), (1usize, wv)] {
-                let mut arg_w = w;
-                let mut arg_x =
+                let arg_x =
                     unsafe { (self.x.as_ptr() as *mut u8).add(x_off[i + 1] * 4) as *mut c_void };
-                let mut arg_bias: *mut c_void = std::ptr::null_mut();
-                let mut arg_y = unsafe {
+                let arg_y = unsafe {
                     (self.dyn_buf.as_ptr() as *mut u8).add(i * m * kv_heads * 4 * 4) as *mut c_void
                 };
-                let mut arg_m = m as u32;
-                let mut arg_n = (kv_heads * 4) as u32;
-                let mut arg_k = n_embd as u32;
-                let mut args: [*mut c_void; 7] = [
-                    &mut arg_w as *mut *mut c_void as *mut c_void,
-                    &mut arg_x as *mut *mut c_void as *mut c_void,
-                    &mut arg_bias as *mut *mut c_void as *mut c_void,
-                    &mut arg_y as *mut *mut c_void as *mut c_void,
-                    &mut arg_m as *mut u32 as *mut c_void,
-                    &mut arg_n as *mut u32 as *mut c_void,
-                    &mut arg_k as *mut u32 as *mut c_void,
-                ];
-                unsafe {
-                    self.ctx
-                        .infer_module
-                        .launch_handle(
-                            self.ctx.infer.linear_f32,
-                            [((kv_heads * 4) as u32).div_ceil(waves_per_wg), m as u32, 1],
-                            [256, 1, 1],
-                            0,
-                            &self.stream,
-                            &mut args,
-                        )
-                        .ok()?;
-                }
+                hip_launch!(
+                    self.ctx,
+                    &self.stream,
+                    self.ctx.infer.linear_f32,
+                    [((kv_heads * 4) as u32).div_ceil(waves_per_wg), m as u32, 1],
+                    [256, 1, 1];
+                    w,
+                    arg_x,
+                    bias_null,
+                    arg_y,
+                    m as u32,
+                    (kv_heads * 4) as u32,
+                    n_embd as u32,
+                )
+                .ok()?;
             }
         }
 
@@ -7576,216 +5942,128 @@ impl Gpu {
                     (t.conv_k.as_ptr(), dv.k_conv.as_ptr())
                 }
             };
-            let mut arg_x =
-                unsafe { (self.y.as_ptr() as *mut u8).add(roff[1 + i] * 4) as *mut c_void };
-            let mut arg_static = static_ptr;
-            let mut arg_cache = cache_ptr;
-            let mut arg_dyn = unsafe {
+            let arg_x = unsafe { (self.y.as_ptr() as *mut u8).add(roff[1 + i] * 4) as *mut c_void };
+            let arg_dyn = unsafe {
                 (self.dyn_buf.as_ptr() as *mut u8).add(i * m * kv_heads * 4 * 4) as *mut c_void
             };
-            let mut channels = kv_dim as u32;
-            let mut head_dim_u = head_dim as u32;
-            let mut m_u = m as u32;
             let grid = [(kv_dim as u32).div_ceil(256), 1, 1];
-            unsafe {
-                if has_dyn {
-                    let mut args: [*mut c_void; 7] = [
-                        &mut arg_x as *mut *mut c_void as *mut c_void,
-                        &mut arg_static as *mut *mut c_void as *mut c_void,
-                        &mut arg_dyn as *mut *mut c_void as *mut c_void,
-                        &mut arg_cache as *mut *mut c_void as *mut c_void,
-                        &mut channels as *mut u32 as *mut c_void,
-                        &mut head_dim_u as *mut u32 as *mut c_void,
-                        &mut m_u as *mut u32 as *mut c_void,
-                    ];
-                    self.ctx
-                        .infer_module
-                        .launch_handle(
-                            self.ctx.infer.conv4_dyn_chunk_f32,
-                            grid,
-                            [256, 1, 1],
-                            0,
-                            &self.stream,
-                            &mut args,
-                        )
-                        .ok()?;
-                } else {
-                    let mut args: [*mut c_void; 5] = [
-                        &mut arg_x as *mut *mut c_void as *mut c_void,
-                        &mut arg_static as *mut *mut c_void as *mut c_void,
-                        &mut arg_cache as *mut *mut c_void as *mut c_void,
-                        &mut channels as *mut u32 as *mut c_void,
-                        &mut m_u as *mut u32 as *mut c_void,
-                    ];
-                    self.ctx
-                        .infer_module
-                        .launch_handle(
-                            self.ctx.infer.conv4_chunk_f32,
-                            grid,
-                            [256, 1, 1],
-                            0,
-                            &self.stream,
-                            &mut args,
-                        )
-                        .ok()?;
-                }
+            if has_dyn {
+                hip_launch!(
+                    self.ctx,
+                    &self.stream,
+                    self.ctx.infer.conv4_dyn_chunk_f32,
+                    grid,
+                    [256, 1, 1];
+                    arg_x,
+                    static_ptr,
+                    arg_dyn,
+                    cache_ptr,
+                    kv_dim as u32,
+                    head_dim as u32,
+                    m as u32,
+                )
+                .ok()?;
+            } else {
+                hip_launch!(
+                    self.ctx,
+                    &self.stream,
+                    self.ctx.infer.conv4_chunk_f32,
+                    grid,
+                    [256, 1, 1];
+                    arg_x,
+                    static_ptr,
+                    cache_ptr,
+                    kv_dim as u32,
+                    m as u32,
+                )
+                .ok()?;
             }
         }
 
-        {
-            let mut arg_k = unsafe { (self.y.as_ptr() as *mut u8).add(roff[1] * 4) as *mut c_void };
-            let mut arg_null: *mut c_void = std::ptr::null_mut();
-            let mut n_kv_u = kv_heads as u32;
-            let mut head_dim_u = head_dim as u32;
-            let mut clip = qk_clip;
-            let mut m_u = m as u32;
-            let mut args: [*mut c_void; 6] = [
-                &mut arg_k as *mut *mut c_void as *mut c_void,
-                &mut arg_null as *mut *mut c_void as *mut c_void,
-                &mut n_kv_u as *mut u32 as *mut c_void,
-                &mut head_dim_u as *mut u32 as *mut c_void,
-                &mut clip as *mut f32 as *mut c_void,
-                &mut m_u as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.head_clip_chunk_f32,
-                        [kv_heads as u32, m as u32, 1],
-                        [32, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-            let mut arg_v = unsafe { (self.y.as_ptr() as *mut u8).add(roff[2] * 4) as *mut c_void };
-            let mut eps_f = eps;
-            let mut args: [*mut c_void; 5] = [
-                &mut arg_v as *mut *mut c_void as *mut c_void,
-                &mut n_kv_u as *mut u32 as *mut c_void,
-                &mut head_dim_u as *mut u32 as *mut c_void,
-                &mut eps_f as *mut f32 as *mut c_void,
-                &mut m_u as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.head_rmsnorm_chunk_f32,
-                        [kv_heads as u32, m as u32, 1],
-                        [32, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
+        let k_ptr = unsafe { (self.y.as_ptr() as *mut u8).add(roff[1] * 4) as *mut c_void };
+        let v_ptr = unsafe { (self.y.as_ptr() as *mut u8).add(roff[2] * 4) as *mut c_void };
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.head_clip_chunk_f32,
+            [kv_heads as u32, m as u32, 1],
+            [32, 1, 1];
+            k_ptr,
+            bias_null,
+            kv_heads as u32,
+            head_dim as u32,
+            qk_clip,
+            m as u32,
+        )
+        .ok()?;
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.head_rmsnorm_chunk_f32,
+            [kv_heads as u32, m as u32, 1],
+            [32, 1, 1];
+            v_ptr,
+            kv_heads as u32,
+            head_dim as u32,
+            eps,
+            m as u32,
+        )
+        .ok()?;
 
-        {
-            let kv_ptr = self.dev_visits[0].get(visit)?.as_ref()?.kv.as_ptr();
-            let mut arg_k = unsafe { (self.y.as_ptr() as *mut u8).add(roff[1] * 4) as *mut c_void };
-            let mut arg_v = unsafe { (self.y.as_ptr() as *mut u8).add(roff[2] * 4) as *mut c_void };
-            let mut arg_kv = kv_ptr;
-            let mut pos0_u = pos0 as u32;
-            let mut m_u = m as u32;
-            let mut cap_u = capacity as u32;
-            let mut kv_dim_u = kv_dim as u32;
-            let mut args: [*mut c_void; 7] = [
-                &mut arg_k as *mut *mut c_void as *mut c_void,
-                &mut arg_v as *mut *mut c_void as *mut c_void,
-                &mut arg_kv as *mut *mut c_void as *mut c_void,
-                &mut pos0_u as *mut u32 as *mut c_void,
-                &mut m_u as *mut u32 as *mut c_void,
-                &mut cap_u as *mut u32 as *mut c_void,
-                &mut kv_dim_u as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.kv_append_ring_chunk,
-                        [(kv_dim as u32).div_ceil(256), m as u32, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
+        let kv_ptr = self.dev_visits[0].get(visit)?.as_ref()?.kv.as_ptr();
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.kv_append_ring_chunk,
+            [(kv_dim as u32).div_ceil(256), m as u32, 1],
+            [256, 1, 1];
+            k_ptr,
+            v_ptr,
+            kv_ptr,
+            pos0 as u32,
+            m as u32,
+            capacity as u32,
+            kv_dim as u32,
+        )
+        .ok()?;
 
         let alpha = if sliding { 0.0f32 } else { log_alpha };
-        {
-            let q_clip = self.dev_attn.get(layer)?.as_ref()?.q_clip.as_ptr();
-            let mut arg_q = unsafe { (self.y.as_ptr() as *mut u8).add(roff[0] * 4) as *mut c_void };
-            let mut arg_s = q_clip;
-            let mut n_heads_u = n_heads as u32;
-            let mut head_dim_u = head_dim as u32;
-            let mut clip = qk_clip;
-            let mut pos1 = (pos0 + 1) as u32;
-            let mut alpha_f = alpha;
-            let mut floor_u = log_floor as u32;
-            let mut args: [*mut c_void; 8] = [
-                &mut arg_q as *mut *mut c_void as *mut c_void,
-                &mut arg_s as *mut *mut c_void as *mut c_void,
-                &mut n_heads_u as *mut u32 as *mut c_void,
-                &mut head_dim_u as *mut u32 as *mut c_void,
-                &mut clip as *mut f32 as *mut c_void,
-                &mut pos1 as *mut u32 as *mut c_void,
-                &mut alpha_f as *mut f32 as *mut c_void,
-                &mut floor_u as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.q_prep_chunk_f32,
-                        [n_heads as u32, m as u32, 1],
-                        [32, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
-        {
-            let rel_scale = self.dev_attn.get(layer)?.as_ref()?.rel_scale.as_ptr();
-            let mut arg_r = unsafe { (self.y.as_ptr() as *mut u8).add(roff[3] * 4) as *mut c_void };
-            let mut arg_rs = rel_scale;
-            let mut n_heads_u = n_heads as u32;
-            let mut d_rel_u = d_rel as u32;
-            let mut rel_clip_f = rel_clip;
-            let mut pos1 = (pos0 + 1) as u32;
-            let mut alpha_f = alpha;
-            let mut floor_u = log_floor as u32;
-            let mut args: [*mut c_void; 8] = [
-                &mut arg_r as *mut *mut c_void as *mut c_void,
-                &mut arg_rs as *mut *mut c_void as *mut c_void,
-                &mut n_heads_u as *mut u32 as *mut c_void,
-                &mut d_rel_u as *mut u32 as *mut c_void,
-                &mut rel_clip_f as *mut f32 as *mut c_void,
-                &mut pos1 as *mut u32 as *mut c_void,
-                &mut alpha_f as *mut f32 as *mut c_void,
-                &mut floor_u as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.rel_prep_chunk_f32,
-                        [n_heads as u32, m as u32, 1],
-                        [32, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
+        let q_ptr = unsafe { (self.y.as_ptr() as *mut u8).add(roff[0] * 4) as *mut c_void };
+        let rel_ptr = unsafe { (self.y.as_ptr() as *mut u8).add(roff[3] * 4) as *mut c_void };
+        let q_clip = self.dev_attn.get(layer)?.as_ref()?.q_clip.as_ptr();
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.q_prep_chunk_f32,
+            [n_heads as u32, m as u32, 1],
+            [32, 1, 1];
+            q_ptr,
+            q_clip,
+            n_heads as u32,
+            head_dim as u32,
+            qk_clip,
+            (pos0 + 1) as u32,
+            alpha,
+            log_floor as u32,
+        )
+        .ok()?;
+        let rel_scale = self.dev_attn.get(layer)?.as_ref()?.rel_scale.as_ptr();
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.rel_prep_chunk_f32,
+            [n_heads as u32, m as u32, 1],
+            [32, 1, 1];
+            rel_ptr,
+            rel_scale,
+            n_heads as u32,
+            d_rel as u32,
+            rel_clip,
+            (pos0 + 1) as u32,
+            alpha,
+            log_floor as u32,
+        )
+        .ok()?;
 
         let span = if sliding { rel_extent } else { capacity };
         let nk_stride = span.min(pos0 + m).max(1);
@@ -7793,179 +6071,98 @@ impl Gpu {
             return None;
         }
         let sink_ptr = unsafe { (self.y.as_ptr() as *mut u8).add(roff[5] * 4) as *mut c_void };
-        {
-            let proj_ptr = self.dev_attn.get(layer)?.as_ref()?.rel_proj.as_ptr();
-            let mut arg_rel =
-                unsafe { (self.y.as_ptr() as *mut u8).add(roff[3] * 4) as *mut c_void };
-            let mut arg_proj = proj_ptr;
-            let mut arg_bias = self.bias_buf.as_ptr();
-            let mut n_heads_u = n_heads as u32;
-            let mut d_rel_u = d_rel as u32;
-            let mut extent_u = rel_extent as u32;
-            let mut pos0_u = pos0 as u32;
-            let mut m_u = m as u32;
-            let mut cap_u = capacity as u32;
-            let mut window = if sliding { rel_extent as u32 } else { 0u32 };
-            let mut nk_u = nk_stride as u32;
-            let mut args: [*mut c_void; 11] = [
-                &mut arg_rel as *mut *mut c_void as *mut c_void,
-                &mut arg_proj as *mut *mut c_void as *mut c_void,
-                &mut arg_bias as *mut *mut c_void as *mut c_void,
-                &mut n_heads_u as *mut u32 as *mut c_void,
-                &mut d_rel_u as *mut u32 as *mut c_void,
-                &mut extent_u as *mut u32 as *mut c_void,
-                &mut pos0_u as *mut u32 as *mut c_void,
-                &mut m_u as *mut u32 as *mut c_void,
-                &mut cap_u as *mut u32 as *mut c_void,
-                &mut window as *mut u32 as *mut c_void,
-                &mut nk_u as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.rel_bias_chunk_f32,
-                        [n_heads as u32, m as u32, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
-        {
-            let kv_ptr = self.dev_visits[0].get(visit)?.as_ref()?.kv.as_ptr();
-            let mut arg_q = unsafe { (self.y.as_ptr() as *mut u8).add(roff[0] * 4) as *mut c_void };
-            let mut arg_k = kv_ptr;
-            let mut arg_v =
-                unsafe { (kv_ptr as *mut u8).add(capacity * kv_dim * 4) as *mut c_void };
-            let mut arg_b = self.bias_buf.as_ptr();
-            let mut arg_sink = sink_ptr;
-            let mut arg_out = self.attn_buf.as_ptr();
-            let mut pos0_u = pos0 as u32;
-            let mut n_heads_u = n_heads as u32;
-            let mut n_kv_u = kv_heads as u32;
-            let mut head_dim_u = head_dim as u32;
-            let mut window = if sliding { rel_extent as u32 } else { 0u32 };
-            let mut cap_u = capacity as u32;
-            let mut nk_u = nk_stride as u32;
-            let mut m_u = m as u32;
-            let mut args: [*mut c_void; 14] = [
-                &mut arg_q as *mut *mut c_void as *mut c_void,
-                &mut arg_k as *mut *mut c_void as *mut c_void,
-                &mut arg_v as *mut *mut c_void as *mut c_void,
-                &mut arg_b as *mut *mut c_void as *mut c_void,
-                &mut arg_sink as *mut *mut c_void as *mut c_void,
-                &mut arg_out as *mut *mut c_void as *mut c_void,
-                &mut pos0_u as *mut u32 as *mut c_void,
-                &mut n_heads_u as *mut u32 as *mut c_void,
-                &mut n_kv_u as *mut u32 as *mut c_void,
-                &mut head_dim_u as *mut u32 as *mut c_void,
-                &mut window as *mut u32 as *mut c_void,
-                &mut cap_u as *mut u32 as *mut c_void,
-                &mut nk_u as *mut u32 as *mut c_void,
-                &mut m_u as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.attn_decode_ring_chunk_f32,
-                        [n_heads as u32, m as u32, 1],
-                        [32, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-            let mut arg_attn = self.attn_buf.as_ptr();
-            let mut arg_gate =
-                unsafe { (self.y.as_ptr() as *mut u8).add(roff[4] * 4) as *mut c_void };
-            let mut n_u = q_dim as u32;
-            let mut m_u2 = m as u32;
-            let mut args: [*mut c_void; 4] = [
-                &mut arg_attn as *mut *mut c_void as *mut c_void,
-                &mut arg_gate as *mut *mut c_void as *mut c_void,
-                &mut n_u as *mut u32 as *mut c_void,
-                &mut m_u2 as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.mul_sigmoid_chunk_f32,
-                        [(q_dim as u32).div_ceil(256), m as u32, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
-        {
-            let mut arg_w = refs.o.ptr;
-            let mut arg_x = self.attn_buf.as_ptr();
-            let mut arg_bias: *mut c_void = std::ptr::null_mut();
-            let mut arg_y = self.out_buf.as_ptr();
-            let mut m_u = m as u32;
-            let mut arg_n = n_embd as u32;
-            let mut arg_k = q_dim as u32;
-            let mut args: [*mut c_void; 7] = [
-                &mut arg_w as *mut *mut c_void as *mut c_void,
-                &mut arg_x as *mut *mut c_void as *mut c_void,
-                &mut arg_bias as *mut *mut c_void as *mut c_void,
-                &mut arg_y as *mut *mut c_void as *mut c_void,
-                &mut m_u as *mut u32 as *mut c_void,
-                &mut arg_n as *mut u32 as *mut c_void,
-                &mut arg_k as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        refs.o.handle,
-                        [(n_embd as u32).div_ceil(waves_per_wg), m as u32, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-            let (w, cache) = {
-                let t = self.dev_attn.get(layer)?.as_ref()?;
-                let dv = self.dev_visits[0].get(visit)?.as_ref()?;
-                (t.post_conv.as_ptr(), dv.post_conv.as_ptr())
-            };
-            let mut arg_x = self.out_buf.as_ptr();
-            let mut arg_w = w;
-            let mut arg_cache = cache;
-            let mut channels = n_embd as u32;
-            let mut m_u3 = m as u32;
-            let mut args: [*mut c_void; 5] = [
-                &mut arg_x as *mut *mut c_void as *mut c_void,
-                &mut arg_w as *mut *mut c_void as *mut c_void,
-                &mut arg_cache as *mut *mut c_void as *mut c_void,
-                &mut channels as *mut u32 as *mut c_void,
-                &mut m_u3 as *mut u32 as *mut c_void,
-            ];
-            unsafe {
-                self.ctx
-                    .infer_module
-                    .launch_handle(
-                        self.ctx.infer.conv4_chunk_f32,
-                        [(n_embd as u32).div_ceil(256), 1, 1],
-                        [256, 1, 1],
-                        0,
-                        &self.stream,
-                        &mut args,
-                    )
-                    .ok()?;
-            }
-        }
+        let proj_ptr = self.dev_attn.get(layer)?.as_ref()?.rel_proj.as_ptr();
+        let window = if sliding { rel_extent as u32 } else { 0u32 };
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.rel_bias_chunk_f32,
+            [n_heads as u32, m as u32, 1],
+            [256, 1, 1];
+            rel_ptr,
+            proj_ptr,
+            self.bias_buf.as_ptr(),
+            n_heads as u32,
+            d_rel as u32,
+            rel_extent as u32,
+            pos0 as u32,
+            m as u32,
+            capacity as u32,
+            window,
+            nk_stride as u32,
+        )
+        .ok()?;
+
+        let ring_v_ptr = unsafe { (kv_ptr as *mut u8).add(capacity * kv_dim * 4) as *mut c_void };
+        let gate_ptr = unsafe { (self.y.as_ptr() as *mut u8).add(roff[4] * 4) as *mut c_void };
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.attn_decode_ring_chunk_f32,
+            [n_heads as u32, m as u32, 1],
+            [32, 1, 1];
+            q_ptr,
+            kv_ptr,
+            ring_v_ptr,
+            self.bias_buf.as_ptr(),
+            sink_ptr,
+            self.attn_buf.as_ptr(),
+            pos0 as u32,
+            n_heads as u32,
+            kv_heads as u32,
+            head_dim as u32,
+            window,
+            capacity as u32,
+            nk_stride as u32,
+            m as u32,
+        )
+        .ok()?;
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.mul_sigmoid_chunk_f32,
+            [(q_dim as u32).div_ceil(256), m as u32, 1],
+            [256, 1, 1];
+            self.attn_buf.as_ptr(),
+            gate_ptr,
+            q_dim as u32,
+            m as u32,
+        )
+        .ok()?;
+
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            refs.o.handle,
+            [(n_embd as u32).div_ceil(waves_per_wg), m as u32, 1],
+            [256, 1, 1];
+            refs.o.ptr,
+            self.attn_buf.as_ptr(),
+            bias_null,
+            self.out_buf.as_ptr(),
+            m as u32,
+            n_embd as u32,
+            q_dim as u32,
+        )
+        .ok()?;
+        let (w, cache) = {
+            let t = self.dev_attn.get(layer)?.as_ref()?;
+            let dv = self.dev_visits[0].get(visit)?.as_ref()?;
+            (t.post_conv.as_ptr(), dv.post_conv.as_ptr())
+        };
+        hip_launch!(
+            self.ctx,
+            &self.stream,
+            self.ctx.infer.conv4_chunk_f32,
+            [(n_embd as u32).div_ceil(256), 1, 1],
+            [256, 1, 1];
+            self.out_buf.as_ptr(),
+            w,
+            cache,
+            n_embd as u32,
+            m as u32,
+        )
+        .ok()?;
         self.stream.synchronize().ok()?;
         let total_out = m * n_embd;
         let mut out = vec![0f32; total_out];
@@ -7973,168 +6170,6 @@ impl Gpu {
             unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, total_out * 4) };
         self.out_buf.copy_to_host(dst).ok()?;
         Some(out)
-    }
-}
-
-impl Gpu {
-    /// Capture one visit's worth of the split attention as a graph and measure three things the
-    /// objective asks for: what a replay costs against the same launches issued from the host,
-    /// whether 1000 replays drift in VRAM, and whether the captured sequence reproduces the
-    /// direct one. The probe uses the buffers of visit 0 with the position left where it is, so
-    /// every replay is the same arithmetic — a soak of the launch machinery, not of the model.
-    ///
-    /// Returns `(direct_us, replay_us, drift_bytes, matches)`.
-    pub fn capture_probe(&mut self, replays: usize) -> Option<(f64, f64, usize, bool)> {
-        let (n_heads, head_dim, kv_heads, kv_dim) = {
-            let t = self.dev_attn.iter().flatten().next()?;
-            (t.n_heads, t.head_dim, t.kv_heads, t.kv_dim)
-        };
-        let dv = self.dev_visits.iter().flatten().next()?;
-        let dv = dv.as_ref()?;
-        let capacity = dv.capacity;
-        let kv_ptr = dv.kv.as_ptr();
-        // A fixed reference vector stands in for the query; the probe is about launch cost.
-        let n_q = n_heads * head_dim;
-        let mut q = vec![0f32; n_q];
-        for (i, v) in q.iter_mut().enumerate() {
-            *v = ((i % 37) as f32 - 18.0) * 0.01;
-        }
-        let qbytes = unsafe { std::slice::from_raw_parts(q.as_ptr() as *const u8, n_q * 4) };
-        self.q_probe.copy_from_host(qbytes).ok()?;
-        self.d_pos.copy_from_host(&1u32.to_le_bytes()).ok()?;
-
-        let nk_stride = capacity.clamp(1, 1024);
-        let window = if capacity < 4096 { 1024u32 } else { 0u32 };
-        let waves = [n_heads as u32, SPLITS as u32, 1];
-        let one = [n_heads as u32, 1, 1];
-
-        // One "visit": the split attention plus its merge.
-        macro_rules! issue {
-            () => {{
-                let (mut arg_q, mut arg_k, mut arg_v) = (self.q_probe.as_ptr(), kv_ptr, unsafe {
-                    (kv_ptr as *mut u8).add(capacity * kv_dim * 4) as *mut c_void
-                });
-                let (mut arg_b, mut arg_s) = (self.bias_buf.as_ptr(), self.q_probe.as_ptr());
-                // `attn_buf` is written by the merge, never read as an argument here.
-                let (mut arg_ml, mut arg_pacc) = (self.part_ml.as_ptr(), self.part_acc.as_ptr());
-                let mut arg_pos = self.d_pos.as_ptr();
-                let (mut nh, mut nkv) = (n_heads as u32, kv_heads as u32);
-                let (mut hd, mut win, mut cap) = (head_dim as u32, window, capacity as u32);
-                let (mut nk, mut sp) = (nk_stride as u32, SPLITS as u32);
-                let mut args: [*mut c_void; 15] = [
-                    &mut arg_q as *mut *mut c_void as *mut c_void,
-                    &mut arg_k as *mut *mut c_void as *mut c_void,
-                    &mut arg_v as *mut *mut c_void as *mut c_void,
-                    &mut arg_b as *mut *mut c_void as *mut c_void,
-                    &mut arg_s as *mut *mut c_void as *mut c_void,
-                    &mut arg_ml as *mut *mut c_void as *mut c_void,
-                    &mut arg_pacc as *mut *mut c_void as *mut c_void,
-                    &mut arg_pos as *mut *mut c_void as *mut c_void,
-                    &mut nh as *mut u32 as *mut c_void,
-                    &mut nkv as *mut u32 as *mut c_void,
-                    &mut hd as *mut u32 as *mut c_void,
-                    &mut win as *mut u32 as *mut c_void,
-                    &mut cap as *mut u32 as *mut c_void,
-                    &mut nk as *mut u32 as *mut c_void,
-                    &mut sp as *mut u32 as *mut c_void,
-                ];
-                unsafe {
-                    self.ctx
-                        .infer_module
-                        .launch_handle(
-                            self.ctx.infer.attn_decode_ring_split_f32,
-                            waves,
-                            [32, 1, 1],
-                            0,
-                            &self.stream,
-                            &mut args,
-                        )
-                        .ok()?;
-                }
-                let (mut arg_ml, mut arg_pacc2) = (self.part_ml.as_ptr(), self.part_acc.as_ptr());
-                let (mut arg_o, mut nh2) = (self.attn_buf.as_ptr(), n_heads as u32);
-                let (mut hd2, mut sp2) = (head_dim as u32, SPLITS as u32);
-                let mut args: [*mut c_void; 6] = [
-                    &mut arg_ml as *mut *mut c_void as *mut c_void,
-                    &mut arg_pacc2 as *mut *mut c_void as *mut c_void,
-                    &mut arg_o as *mut *mut c_void as *mut c_void,
-                    &mut nh2 as *mut u32 as *mut c_void,
-                    &mut hd2 as *mut u32 as *mut c_void,
-                    &mut sp2 as *mut u32 as *mut c_void,
-                ];
-                unsafe {
-                    self.ctx
-                        .infer_module
-                        .launch_handle(
-                            self.ctx.infer.attn_merge_f32,
-                            one,
-                            [32, 1, 1],
-                            0,
-                            &self.stream,
-                            &mut args,
-                        )
-                        .ok()?;
-                }
-            }};
-        }
-
-        // Reference output from the direct path.
-        issue!();
-        self.stream.synchronize().ok()?;
-        let out_bytes = n_q * 4;
-        let mut want = vec![0f32; n_q];
-        let dst =
-            unsafe { std::slice::from_raw_parts_mut(want.as_mut_ptr() as *mut u8, out_bytes) };
-        self.attn_buf.copy_to_host(dst).ok()?;
-
-        // Direct cost: 48 visits' worth of the pair, issued from the host, 10 times.
-        let t0 = std::time::Instant::now();
-        for _ in 0..10 {
-            for _ in 0..48 {
-                issue!();
-            }
-        }
-        self.stream.synchronize().ok()?;
-        let direct = t0.elapsed().as_secs_f64() / (10.0 * 48.0) * 1e6;
-
-        // Capture the same sequence and replay it.
-        self.stream.synchronize().ok()?;
-        self.stream.begin_capture().ok()?;
-        let captured = (|| -> Option<()> {
-            for _ in 0..48 {
-                issue!();
-            }
-            Some(())
-        })();
-        let graph = self.stream.end_capture().ok()?;
-        captured?;
-        let exec = graph.instantiate().ok()?;
-
-        let t1 = std::time::Instant::now();
-        for _ in 0..10 {
-            exec.launch(&self.stream).ok()?;
-        }
-        self.stream.synchronize().ok()?;
-        let replay = t1.elapsed().as_secs_f64() / (10.0 * 48.0) * 1e6;
-
-        // Does the replay reproduce the direct output?
-        let mut got = vec![0f32; n_q];
-        let dst = unsafe { std::slice::from_raw_parts_mut(got.as_mut_ptr() as *mut u8, out_bytes) };
-        self.attn_buf.copy_to_host(dst).ok()?;
-        let matches = want
-            .iter()
-            .zip(&got)
-            .all(|(a, b)| (a - b).abs() <= 1e-5 * a.abs().max(1.0));
-
-        // VRAM drift over `replays` replays.
-        let before = scoria_hip_rt::mem_info().ok()?.0;
-        for _ in 0..replays {
-            exec.launch(&self.stream).ok()?;
-        }
-        self.stream.synchronize().ok()?;
-        let after = scoria_hip_rt::mem_info().ok()?.0;
-        let drift = before.saturating_sub(after);
-        Some((direct, replay, drift, matches))
     }
 }
 
