@@ -1717,3 +1717,13 @@ The 1.07x hipGraph replay of the full 48-visit decode (19.5 ms vs 20.9 ms direct
 that the remaining 21.9 ms is GPU-side chain time, not host launch overhead, so it will not
 respond to more launch folding. Two sequences recover 5.3 ms of that gap each; the third does
 not.
+
+### Quiet measurement (`scripts/measure.sh --trials 3 --stop-comfy --kill-strays`)
+
+```
+decode single  45.62 / 45.71 / 45.62 tok/s      (0.0219 s/token)
+decode batch-2 73.94 / 73.96 / 73.77 tok/s      (0.0270 s/step, 2 tokens)
+prefill c=32   94.60 / 94.80 / 89.41 tok/s
+```
+
+prefill(c=32) is **2.07x** the single-sequence decode and **1.28x** the two-sequence aggregate.
