@@ -869,29 +869,41 @@ struct Gpu {
     stream: HipStream,
     /// A second stream for the independent projection group: the six attention projections
     /// share no output and no dependency, so two streams can overlap their ramp and drain.
-    stream2: HipStream,
-    /// Fork/join between the two streams.
-    ev_fork: scoria_hip_rt::HipEvent,
-    ev_join: scoria_hip_rt::HipEvent,
+    /// One stream per batch slot; the live one is in `stream`, and `streams[cur_stream]`
+    /// holds a spare handle, so `select_seq` is two swaps.
+    streams: Vec<HipStream>,
+    /// Batch slots: the number of per-sequence buffer sets and visit rings.
+    nseq: usize,
+    /// The projection group's second stream: one per sequence, so the fork inside a visit never
+    /// lands on the other sequence's chain.
+    proj_stream: HipStream,
+    /// Fork/join between the two streams, one pair per sequence.
+    ev_fork: Vec<scoria_hip_rt::HipEvent>,
+    ev_join: Vec<scoria_hip_rt::HipEvent>,
     /// Which sequence `stream` currently points at. The two handles are swapped by the
     /// sequence selector (landing with batch-2's host loop), so every launch site keeps using
     /// `self.stream`.
-    #[allow(dead_code)]
     cur_stream: usize,
+    /// True while two sequences are interleaved through the visit chain. The projection
+    /// fork is then disabled: with a second sequence already filling the pipeline the extra
+    /// stream costs more than the 6 % it buys on a single chain (measured, see progress.md).
+    pair_mode: bool,
     seq_cur: SeqCursor,
     layers: Vec<GpuLayer>,
     experts: Vec<Option<GpuExperts>>,
     head: Option<GpuHead>,
-    /// Allocated on the first device MoE call, sized for `CHUNK_MAX` positions.
-    moe: Option<MoeScratch>,
+    /// Allocated on the first device MoE call, sized for `CHUNK_MAX` positions. One per
+    /// sequence: the routed ids, weights and per-expert activations are live for the whole of a
+    /// visit, so two interleaved sequences may not share them.
+    moe: Vec<Option<MoeScratch>>,
     /// Per layer, the four loop message gates (q, k, v, ffn) when the layer has them.
     gates: Vec<Option<[GpuGate; 4]>>,
     /// Inputs and outputs for up to four gates in one round trip.
-    gate_in: DeviceBuf,
+    gate_in: PerSeq,
     /// `z = down . [norm(hidden); norm(message)]` for the two-phase message gate, one row of
     /// `rank` latents per position.
     gate_z: PerSeq,
-    gate_out: DeviceBuf,
+    gate_out: PerSeq,
     /// Relative-position bias on the card: the per-layer distance bank and one bias row set.
     rel_proj: Vec<Option<DeviceBuf>>,
     bias_buf: PerSeq,
@@ -899,15 +911,15 @@ struct Gpu {
     dev_attn: Vec<Option<DevAttnTables>>,
     /// One set of visit rings per sequence (batch-2). Each is 455 MiB, so both together are
     /// 910 MiB of the ~2.6 GiB free.
-    dev_visits: [Vec<Option<DevVisit>>; 2],
+    dev_visits: Vec<Vec<Option<DevVisit>>>,
     attn_buf: PerSeq,
     out_buf: PerSeq,
-    dyn_buf: DeviceBuf,
+    dyn_buf: PerSeq,
     /// One query position's relative state, uploaded for the bias kernel.
-    rel_in: DeviceBuf,
+    rel_in: PerSeq,
     /// The 0-based key index of the position being decoded, written once per token so the
     /// position-dependent kernels read it from memory instead of from a host argument.
-    d_pos: DeviceBuf,
+    d_pos: PerSeq,
     /// The gated, normalised projection inputs, produced and consumed on the card.
     streams_dev: PerSeq,
     /// A fixed query vector for the hipGraph capture probe.
@@ -917,7 +929,7 @@ struct Gpu {
     /// round trip sits between two visits.
     h_dev: PerSeq,
     blocks_dev: PerSeq,
-    ffn_in_dev: DeviceBuf,
+    ffn_in_dev: PerSeq,
     msg_dev: PerSeq,
     /// The loop's pass state: the pre-loop `h` and snapshots (restored at every pass start)
     /// and the previous pass's `h` and snapshots (the context the messages read).
@@ -935,22 +947,22 @@ struct Gpu {
     chunk_stage: scoria_hip_rt::PinnedBuf,
     /// Block snapshots currently in `blocks_dev` (mirrored on the host, which needs only
     /// the count to decide when a visit opens a new one).
-    n_blocks: [usize; 2],
+    n_blocks: Vec<usize>,
     /// Snapshots in `prev_blocks`, i.e. the previous pass's block count minus the pre-loop
     /// ones and the first of its own.
-    n_prev_blocks: [usize; 2],
+    n_prev_blocks: Vec<usize>,
     /// Split-T attention partials: `(m, l)` and the accumulated value per split and head.
     part_ml: PerSeq,
     part_acc: PerSeq,
-    x: DeviceBuf,
+    x: PerSeq,
     y: PerSeq,
     wave_size: u32,
     /// A pinned ring for the small per-visit host-to-device uploads. Pageable
     /// `hipMemcpy` runs on the legacy default stream, which synchronises with every other
     /// stream: each such upload drained the queue and left the GPU idle while the host
     /// computed the next visit. Async copies from pinned memory keep the queue intact.
-    stage: scoria_hip_rt::PinnedBuf,
-    stage_slot: usize,
+    stage: Vec<scoria_hip_rt::PinnedBuf>,
+    stage_slot: Vec<usize>,
     /// Device time in the attention half's final synchronise-plus-download, drained into
     /// `Model::profile` by `attn_half_device` (the MoE's own sync drains in `layer_forward`).
     prof_dl: f64,
@@ -1009,8 +1021,20 @@ impl SeqCursor {
 }
 
 struct PerSeq {
-    bufs: [DeviceBuf; 2],
+    bufs: Vec<DeviceBuf>,
     cur: SeqCursor,
+}
+
+impl PerSeq {
+    /// `nseq` copies of a buffer of `bytes`, all resolving through the shared cursor.
+    fn pair(nseq: usize, cur: &SeqCursor, bytes: usize, what: &str) -> Self {
+        Self {
+            bufs: (0..nseq.max(1))
+                .map(|_| DeviceBuf::alloc(bytes).expect(what))
+                .collect(),
+            cur: cur.clone(),
+        }
+    }
 }
 
 impl std::ops::Deref for PerSeq {
@@ -1116,7 +1140,15 @@ impl Gpu {
     fn select_seq(&mut self, seq: usize) {
         self.seq_cur.select(seq);
         if self.cur_stream != seq {
-            std::mem::swap(&mut self.stream, &mut self.stream2);
+            // `streams[cur_stream]` holds a spare handle, so this moves the live handle to
+            // `stream` and leaves the spare in the slot we just left.
+            let cur = self.cur_stream;
+            std::mem::swap(&mut self.stream, &mut self.streams[seq]);
+            if cur != seq {
+                let (a, b) = (cur.min(seq), cur.max(seq));
+                let (lo, hi) = self.streams.split_at_mut(b);
+                std::mem::swap(&mut lo[a], &mut hi[0]);
+            }
             self.cur_stream = seq;
         }
     }
@@ -1126,11 +1158,12 @@ impl Gpu {
         if src.len() > STAGE_BYTES {
             return None;
         }
-        let slot = self.stage_slot % STAGE_SLOTS;
-        self.stage_slot += 1;
+        let seq = self.seq_cur.get();
+        let slot = self.stage_slot[seq] % STAGE_SLOTS;
+        self.stage_slot[seq] += 1;
         let base = slot * STAGE_BYTES;
-        self.stage.as_mut_slice()[base..base + src.len()].copy_from_slice(src);
-        let src_ptr = unsafe { self.stage.as_ptr().add(base) };
+        self.stage[seq].as_mut_slice()[base..base + src.len()].copy_from_slice(src);
+        let src_ptr = unsafe { self.stage[seq].as_ptr().add(base) };
         unsafe { scoria_hip_rt::DeviceBuf::h2d_async(dev, src_ptr, src.len(), &self.stream) }
             .ok()?;
         Some(())
@@ -1647,7 +1680,8 @@ impl Gpu {
         }
         self.ensure_moe_scratch(1, n_experts, top_k, ff, n_embd)?;
         let (ids, wts, act, swig, down) = {
-            let s = self.moe.as_ref()?;
+            let cur = self.seq_cur.get();
+            let s = self.moe[cur].as_ref()?;
             (
                 s.ids.as_ptr(),
                 s.wts.as_ptr(),
@@ -1946,7 +1980,8 @@ impl Gpu {
         }
         self.ensure_moe_scratch(m, n_experts, top_k, ff, n_embd)?;
         let (ids, wts, act, swig, down) = {
-            let s = self.moe.as_ref()?;
+            let cur = self.seq_cur.get();
+            let s = self.moe[cur].as_ref()?;
             (
                 s.ids.as_ptr(),
                 s.wts.as_ptr(),
@@ -2387,12 +2422,25 @@ impl Gpu {
         layers: &[Layer],
         max_in: usize,
         max_out: usize,
+        nseq: usize,
     ) -> Self {
+        let nseq = nseq.max(1);
         let wave_size = ctx.wave_size;
         let stream = HipStream::new().expect("HIP stream");
-        let stream2 = HipStream::new().expect("HIP stream 2");
-        let ev_fork = scoria_hip_rt::HipEvent::new().expect("fork event");
-        let ev_join = scoria_hip_rt::HipEvent::new().expect("join event");
+        // The fork stream is created before the batch slots: measured, a fork whose target is
+        // the third stream created runs the six projections at half speed (21.9 -> 44.0 ms a
+        // token), while the same fork on the second stream created keeps 45.7 tok/s. The slots
+        // are only forked onto in single-sequence mode, so this is the stream that matters.
+        let proj_stream = HipStream::new().expect("HIP projection stream");
+        let streams: Vec<HipStream> = (0..nseq)
+            .map(|i| HipStream::new().unwrap_or_else(|e| panic!("HIP stream {i}: {e:?}")))
+            .collect();
+        let ev_fork: Vec<scoria_hip_rt::HipEvent> = (0..nseq)
+            .map(|_| scoria_hip_rt::HipEvent::new().expect("fork event"))
+            .collect();
+        let ev_join: Vec<scoria_hip_rt::HipEvent> = (0..nseq)
+            .map(|_| scoria_hip_rt::HipEvent::new().expect("join event"))
+            .collect();
         let seq_cur = SeqCursor::new();
         let mut resident = 0;
         let mut out = Vec::with_capacity(layers.len());
@@ -2467,157 +2515,129 @@ impl Gpu {
         Self {
             experts: Vec::new(),
             head: None,
-            moe: None,
+            moe: (0..nseq).map(|_| None).collect(),
             gates,
             rel_proj,
             // One bias block per (position, head): a chunk is `CHUNK_MAX` positions of up to
             // 2048 visible keys each.
-            bias_buf: PerSeq {
-                bufs: [
-                    DeviceBuf::alloc(CHUNK_MAX * 32 * 2048 * 4).expect("VRAM bias buffer"),
-                    DeviceBuf::alloc(CHUNK_MAX * 32 * 2048 * 4).expect("VRAM bias buffer"),
-                ],
-                cur: seq_cur.clone(),
-            },
-            rel_in: DeviceBuf::alloc(4096 * 4).expect("VRAM relative-state buffer"),
-            d_pos: DeviceBuf::alloc(4).expect("VRAM position scalar"),
-            streams_dev: PerSeq {
-                bufs: [
-                    DeviceBuf::alloc(4 * max_out * 4).expect("VRAM stream buffer"),
-                    DeviceBuf::alloc(4 * max_out * 4).expect("VRAM stream buffer"),
-                ],
-                cur: seq_cur.clone(),
-            },
+            bias_buf: PerSeq::pair(
+                nseq,
+                &seq_cur,
+                CHUNK_MAX * 32 * 2048 * 4,
+                "VRAM bias buffer",
+            ),
+            rel_in: PerSeq::pair(nseq, &seq_cur, 4096 * 4, "VRAM relative-state buffer"),
+            d_pos: PerSeq::pair(nseq, &seq_cur, 4, "VRAM position scalar"),
+            streams_dev: PerSeq::pair(nseq, &seq_cur, 4 * max_out * 4, "VRAM stream buffer"),
             q_probe: DeviceBuf::alloc(max_out * 4).expect("VRAM probe query"),
-            part_ml: PerSeq {
-                bufs: [
-                    DeviceBuf::alloc(SPLITS * 64 * 2 * 4).expect("VRAM attention partials"),
-                    DeviceBuf::alloc(SPLITS * 64 * 2 * 4).expect("VRAM attention partials"),
-                ],
-                cur: seq_cur.clone(),
-            },
-            part_acc: PerSeq {
-                bufs: [
-                    DeviceBuf::alloc(SPLITS * 64 * 256 * 4).expect("VRAM attention partial values"),
-                    DeviceBuf::alloc(SPLITS * 64 * 256 * 4).expect("VRAM attention partial values"),
-                ],
-                cur: seq_cur.clone(),
-            },
+            part_ml: PerSeq::pair(
+                nseq,
+                &seq_cur,
+                SPLITS * 64 * 2 * 4,
+                "VRAM attention partials",
+            ),
+            part_acc: PerSeq::pair(
+                nseq,
+                &seq_cur,
+                SPLITS * 64 * 256 * 4,
+                "VRAM attention partial values",
+            ),
             dev_attn: (0..layers.len()).map(|_| None).collect(),
-            dev_visits: [Vec::new(), Vec::new()],
-            attn_buf: PerSeq {
-                bufs: [
-                    DeviceBuf::alloc(CHUNK_MAX * max_out * 4).expect("VRAM attention buffer"),
-                    DeviceBuf::alloc(CHUNK_MAX * max_out * 4).expect("VRAM attention buffer"),
-                ],
-                cur: seq_cur.clone(),
-            },
-            out_buf: PerSeq {
-                bufs: [
-                    DeviceBuf::alloc(CHUNK_MAX * max_out * 4)
-                        .expect("VRAM attention output buffer"),
-                    DeviceBuf::alloc(CHUNK_MAX * max_out * 4)
-                        .expect("VRAM attention output buffer"),
-                ],
-                cur: seq_cur.clone(),
-            },
-            dyn_buf: DeviceBuf::alloc(CHUNK_MAX * 64 * 2 * 4).expect("VRAM dynamic-tap buffer"),
+            dev_visits: Vec::new(),
+            attn_buf: PerSeq::pair(
+                nseq,
+                &seq_cur,
+                CHUNK_MAX * max_out * 4,
+                "VRAM attention buffer",
+            ),
+            out_buf: PerSeq::pair(
+                nseq,
+                &seq_cur,
+                CHUNK_MAX * max_out * 4,
+                "VRAM attention output buffer",
+            ),
+            dyn_buf: PerSeq::pair(
+                nseq,
+                &seq_cur,
+                CHUNK_MAX * 64 * 2 * 4,
+                "VRAM dynamic-tap buffer",
+            ),
             // Sized for a whole chunk: `apply_gate_m` uploads one (hidden, message) pair per
             // position, and a chunk has up to `CHUNK_MAX` of them.
-            gate_in: DeviceBuf::alloc(CHUNK_MAX * 2 * max_in * 4).expect("VRAM gate input buffer"),
-            gate_z: PerSeq {
-                bufs: [
-                    DeviceBuf::alloc(CHUNK_MAX * 256 * 4).expect("VRAM gate latent buffer"),
-                    DeviceBuf::alloc(CHUNK_MAX * 256 * 4).expect("VRAM gate latent buffer"),
-                ],
-                cur: seq_cur.clone(),
-            },
-            gate_out: DeviceBuf::alloc(CHUNK_MAX * max_out * 4).expect("VRAM gate output buffer"),
+            gate_in: PerSeq::pair(
+                nseq,
+                &seq_cur,
+                CHUNK_MAX * 2 * max_in * 4,
+                "VRAM gate input buffer",
+            ),
+            gate_z: PerSeq::pair(
+                nseq,
+                &seq_cur,
+                CHUNK_MAX * 256 * 4,
+                "VRAM gate latent buffer",
+            ),
+            gate_out: PerSeq::pair(
+                nseq,
+                &seq_cur,
+                CHUNK_MAX * max_out * 4,
+                "VRAM gate output buffer",
+            ),
             // `W_o` reads `n_heads * head_dim` floats, which is wider than the model's
             // hidden size, so the input buffer is sized for the widest operand.
             // A batch carries `top_k` input vectors, so the input buffer is that much
             // wider than one projection vector.
-            x: DeviceBuf::alloc(max_in.max(max_out) * 4 * TOP_K_FOR_BATCH * CHUNK_MAX)
-                .expect("VRAM input buffer"),
+            x: PerSeq::pair(
+                nseq,
+                &seq_cur,
+                max_in.max(max_out) * 4 * TOP_K_FOR_BATCH * CHUNK_MAX,
+                "VRAM input buffer",
+            ),
             // One batch is `top_k` expert outputs, so the output buffer is wider than a
             // single projection's.
-            y: PerSeq {
-                bufs: [
-                    DeviceBuf::alloc(max_out * 4 * TOP_K_FOR_BATCH * CHUNK_MAX)
-                        .expect("VRAM output buffer"),
-                    DeviceBuf::alloc(max_out * 4 * TOP_K_FOR_BATCH * CHUNK_MAX)
-                        .expect("VRAM output buffer"),
-                ],
-                cur: seq_cur.clone(),
-            },
+            y: PerSeq::pair(
+                nseq,
+                &seq_cur,
+                max_out * 4 * TOP_K_FOR_BATCH * CHUNK_MAX,
+                "VRAM output buffer",
+            ),
             ctx,
             stream,
-            stream2,
+            proj_stream,
             ev_fork,
             ev_join,
+            streams,
+            nseq,
             cur_stream: 0,
+            pair_mode: false,
             seq_cur: seq_cur.clone(),
             layers: out,
             wave_size,
-            h_dev: PerSeq {
-                bufs: [
-                    DeviceBuf::alloc(max_in * 4).expect("VRAM hidden state"),
-                    DeviceBuf::alloc(max_in * 4).expect("VRAM hidden state"),
-                ],
-                cur: seq_cur.clone(),
-            },
-            blocks_dev: PerSeq {
-                bufs: [
-                    DeviceBuf::alloc(8 * max_in * 4).expect("VRAM block snapshots"),
-                    DeviceBuf::alloc(8 * max_in * 4).expect("VRAM block snapshots"),
-                ],
-                cur: seq_cur.clone(),
-            },
-            ffn_in_dev: DeviceBuf::alloc(max_in * 4).expect("VRAM MoE input"),
-            msg_dev: PerSeq {
-                bufs: [
-                    DeviceBuf::alloc(4 * max_in * 4).expect("VRAM message vectors"),
-                    DeviceBuf::alloc(4 * max_in * 4).expect("VRAM message vectors"),
-                ],
-                cur: seq_cur.clone(),
-            },
-            pre_hidden: PerSeq {
-                bufs: [
-                    DeviceBuf::alloc(max_in * 4).expect("VRAM pre-loop hidden"),
-                    DeviceBuf::alloc(max_in * 4).expect("VRAM pre-loop hidden"),
-                ],
-                cur: seq_cur.clone(),
-            },
-            pre_blocks: PerSeq {
-                bufs: [
-                    DeviceBuf::alloc(8 * max_in * 4).expect("VRAM pre-loop snapshots"),
-                    DeviceBuf::alloc(8 * max_in * 4).expect("VRAM pre-loop snapshots"),
-                ],
-                cur: seq_cur.clone(),
-            },
-            prev_hidden: PerSeq {
-                bufs: [
-                    DeviceBuf::alloc(max_in * 4).expect("VRAM previous-pass hidden"),
-                    DeviceBuf::alloc(max_in * 4).expect("VRAM previous-pass hidden"),
-                ],
-                cur: seq_cur.clone(),
-            },
-            prev_blocks: PerSeq {
-                bufs: [
-                    DeviceBuf::alloc(8 * max_in * 4).expect("VRAM previous-pass snapshots"),
-                    DeviceBuf::alloc(8 * max_in * 4).expect("VRAM previous-pass snapshots"),
-                ],
-                cur: seq_cur.clone(),
-            },
+            h_dev: PerSeq::pair(nseq, &seq_cur, max_in * 4, "VRAM hidden state"),
+            blocks_dev: PerSeq::pair(nseq, &seq_cur, 8 * max_in * 4, "VRAM block snapshots"),
+            ffn_in_dev: PerSeq::pair(nseq, &seq_cur, max_in * 4, "VRAM MoE input"),
+            msg_dev: PerSeq::pair(nseq, &seq_cur, 4 * max_in * 4, "VRAM message vectors"),
+            pre_hidden: PerSeq::pair(nseq, &seq_cur, max_in * 4, "VRAM pre-loop hidden"),
+            pre_blocks: PerSeq::pair(nseq, &seq_cur, 8 * max_in * 4, "VRAM pre-loop snapshots"),
+            prev_hidden: PerSeq::pair(nseq, &seq_cur, max_in * 4, "VRAM previous-pass hidden"),
+            prev_blocks: PerSeq::pair(
+                nseq,
+                &seq_cur,
+                8 * max_in * 4,
+                "VRAM previous-pass snapshots",
+            ),
             head_q_dev: DeviceBuf::alloc(max_in * 4).expect("VRAM head query"),
             chunk_out: DeviceBuf::alloc(CHUNK_MAX * max_in * 4).expect("VRAM chunk output"),
             chunk_stage: scoria_hip_rt::PinnedBuf::alloc(2 * CHUNK_MAX * max_in * 4)
                 .expect("pinned chunk upload buffer"),
-            n_blocks: [0, 0],
-            n_prev_blocks: [0, 0],
-            stage: scoria_hip_rt::PinnedBuf::alloc(STAGE_BYTES * STAGE_SLOTS)
-                .expect("pinned upload ring"),
-            stage_slot: 0,
+            n_blocks: vec![0; nseq],
+            n_prev_blocks: vec![0; nseq],
+            stage: (0..nseq)
+                .map(|_| {
+                    scoria_hip_rt::PinnedBuf::alloc(STAGE_BYTES * STAGE_SLOTS)
+                        .expect("pinned upload ring")
+                })
+                .collect(),
+            stage_slot: vec![0; nseq],
             prof_dl: 0.0,
             resident: resident + pending_gate_bytes + pending_rel_bytes,
         }
@@ -2959,14 +2979,15 @@ impl Gpu {
                 })
                 .collect()
         };
-        self.dev_visits = [build_visits(), build_visits()];
+        let nseq = self.nseq;
+        self.dev_visits = (0..nseq).map(|_| build_visits()).collect();
         self.resident += bytes_added;
         if std::env::var_os("SCORIA_VRAM_REPORT").is_some() {
             // What a second decode sequence would cost: its own KV rings, convolution
             // histories and ffn caches, since those are per (layer, visit).
             let (free, total) = scoria_hip_rt::mem_info().unwrap_or((0, 0));
             eprintln!(
-                "[vram] visit state {:.1} MiB, resident total {:.1} MiB, free {:.1} MiB of {:.1} MiB",
+                "[vram] visit state {:.1} MiB ({nseq} sequences), resident total {:.1} MiB, free {:.1} MiB of {:.1} MiB",
                 bytes_added as f64 / (1u64 << 20) as f64,
                 self.resident as f64 / (1u64 << 20) as f64,
                 free as f64 / (1u64 << 20) as f64,
@@ -3215,17 +3236,18 @@ impl Gpu {
         // The six projections are independent (disjoint outputs, one shared input), so the
         // first three go on the main stream and the last three on a second one: a fork/join
         // pair lets their ramp and drain overlap.
-        let split = std::env::var_os("SCORIA_ONE_STREAM").is_none();
+        let split = !self.pair_mode && std::env::var_os("SCORIA_ONE_STREAM").is_none();
+        let seqf = self.seq_cur.get();
         if split {
-            self.ev_fork.record(&self.stream).ok()?;
-            self.stream2.wait_event(&self.ev_fork).ok()?;
+            self.ev_fork[seqf].record(&self.stream).ok()?;
+            self.proj_stream.wait_event(&self.ev_fork[seqf]).ok()?;
         }
         for i in 0..6 {
             if skip_stage("proj") {
                 continue;
             }
             let stream = if split && i >= 3 {
-                &self.stream2
+                &self.proj_stream
             } else {
                 &self.stream
             };
@@ -3285,8 +3307,8 @@ impl Gpu {
         }
 
         if split {
-            self.ev_join.record(&self.stream2).ok()?;
-            self.stream.wait_event(&self.ev_join).ok()?;
+            self.ev_join[seqf].record(&self.proj_stream).ok()?;
+            self.stream.wait_event(&self.ev_join[seqf]).ok()?;
         }
 
         let _ = &self.y;
@@ -3909,7 +3931,7 @@ impl Gpu {
         };
         let (router_w, router_bias, scale, n_experts, top_k, softmax, gate_cap, up_cap) = router;
         self.ensure_moe_scratch(m, n_experts, top_k, ff, n_embd)?;
-        let scratch = self.moe.as_ref()?;
+        let scratch = self.moe[self.seq_cur.get()].as_ref()?;
         let (ids, wts, count, pos, awt, aof, act, down, xbuf, out) = (
             scratch.ids.as_ptr(),
             scratch.wts.as_ptr(),
@@ -3927,9 +3949,15 @@ impl Gpu {
         if x_dev.is_none() {
             let bytes =
                 unsafe { std::slice::from_raw_parts(x_flat.as_ptr() as *const u8, m * n_embd * 4) };
-            self.moe.as_mut()?.x.copy_from_host(bytes).ok()?;
+            let cur = self.seq_cur.get();
+            self.moe[cur].as_mut()?.x.copy_from_host(bytes).ok()?;
         }
-        self.moe.as_mut()?.count.zero_async(&self.stream).ok()?;
+        let cur = self.seq_cur.get();
+        self.moe[cur]
+            .as_mut()?
+            .count
+            .zero_async(&self.stream)
+            .ok()?;
 
         let mt = m.min(8) as u32;
         let direct = m == 1;
@@ -4145,7 +4173,11 @@ impl Gpu {
         let mut outs = vec![0f32; out_len];
         let dst =
             unsafe { std::slice::from_raw_parts_mut(outs.as_mut_ptr() as *mut u8, out_len * 4) };
-        self.moe.as_ref()?.out.copy_to_host(dst).ok()?;
+        self.moe[self.seq_cur.get()]
+            .as_ref()?
+            .out
+            .copy_to_host(dst)
+            .ok()?;
         self.prof_dl += t_moe_dl.elapsed().as_secs_f64();
         Some(outs)
     }
@@ -4160,7 +4192,7 @@ impl Gpu {
         ff: usize,
         n_embd: usize,
     ) -> Option<()> {
-        let fits = self.moe.as_ref().is_some_and(|s| {
+        let fits = self.moe[0].as_ref().is_some_and(|s| {
             s.experts == n_experts
                 && s.top_k == top_k
                 && s.ff == ff
@@ -4172,51 +4204,50 @@ impl Gpu {
         }
         let emax = m;
         let alloc = |bytes: usize| DeviceBuf::alloc(bytes).ok();
-        let scratch = MoeScratch {
-            ids: alloc(top_k * emax * 4)?,
-            wts: alloc(top_k * emax * 4)?,
-            count: alloc(n_experts * 4)?,
-            pos: alloc(n_experts * emax * 4)?,
-            awt: alloc(n_experts * emax * 4)?,
-            aof: alloc(top_k * emax * 4)?,
-            act: alloc(n_experts * emax * ff * 4)?,
-            swig: alloc(top_k * ff * 4 * emax)?,
-            down: alloc(n_experts * emax * n_embd * 4)?,
-            x: alloc(emax * n_embd * 4)?,
-            out: alloc(emax * n_embd * 4)?,
-            experts: n_experts,
-            top_k,
-            emax,
-            ff,
-            n_embd,
+        let make = || -> Option<MoeScratch> {
+            Some(MoeScratch {
+                ids: alloc(top_k * emax * 4)?,
+                wts: alloc(top_k * emax * 4)?,
+                count: alloc(n_experts * 4)?,
+                pos: alloc(n_experts * emax * 4)?,
+                awt: alloc(n_experts * emax * 4)?,
+                aof: alloc(top_k * emax * 4)?,
+                act: alloc(n_experts * emax * ff * 4)?,
+                swig: alloc(top_k * ff * 4 * emax)?,
+                down: alloc(n_experts * emax * n_embd * 4)?,
+                x: alloc(emax * n_embd * 4)?,
+                out: alloc(emax * n_embd * 4)?,
+                experts: n_experts,
+                top_k,
+                emax,
+                ff,
+                n_embd,
+            })
         };
-        self.resident = self
-            .resident
-            .saturating_sub(self.moe.as_ref().map_or(0, |s| {
-                s.ids.bytes()
-                    + s.wts.bytes()
-                    + s.count.bytes()
-                    + s.pos.bytes()
-                    + s.awt.bytes()
-                    + s.aof.bytes()
-                    + s.act.bytes()
-                    + s.swig.bytes()
-                    + s.down.bytes()
-                    + s.x.bytes()
-                    + s.out.bytes()
-            }));
-        self.resident += scratch.ids.bytes()
-            + scratch.wts.bytes()
-            + scratch.count.bytes()
-            + scratch.pos.bytes()
-            + scratch.awt.bytes()
-            + scratch.aof.bytes()
-            + scratch.act.bytes()
-            + scratch.swig.bytes()
-            + scratch.down.bytes()
-            + scratch.x.bytes()
-            + scratch.out.bytes();
-        self.moe = Some(scratch);
+        let per_copy = |s: &MoeScratch| {
+            s.ids.bytes()
+                + s.wts.bytes()
+                + s.count.bytes()
+                + s.pos.bytes()
+                + s.awt.bytes()
+                + s.aof.bytes()
+                + s.act.bytes()
+                + s.swig.bytes()
+                + s.down.bytes()
+                + s.x.bytes()
+                + s.out.bytes()
+        };
+        let old: usize = self.moe.iter().flatten().map(per_copy).sum();
+        // Every slot gets its own copy: the routed ids and per-expert activations are live for
+        // the whole of a visit, so interleaved sequences may not share them.
+        let nseq = self.nseq;
+        let mut fresh = Vec::with_capacity(nseq);
+        for _ in 0..nseq {
+            fresh.push(Some(make()?));
+        }
+        self.resident = self.resident.saturating_sub(old);
+        self.resident += nseq * per_copy(fresh[0].as_ref()?);
+        self.moe = fresh;
         Some(())
     }
 
@@ -4735,8 +4766,8 @@ pub struct Model {
     block_states: Vec<Vec<f32>>,
     /// Token position of the next forward, i.e. how much history the caches hold.
     pub pos: usize,
-    /// The position of each sequence (batch-2); `pos` mirrors sequence 0.
-    pos_seq: [usize; 2],
+    /// The position of each batch slot; `pos` mirrors slot 0.
+    pos_seq: Vec<usize>,
     /// Overrides the attention window (and the ring capacity) for tests; `None` uses the
     /// checkpoint's `sliding_window`.
     kv_window_override: Option<usize>,
@@ -4756,6 +4787,9 @@ pub struct Model {
     /// a truncated model is not a model, but where perplexity stops improving localises a
     /// broken layer.
     pub max_visits: usize,
+    /// How many independent sequences the device state is sized for (batch slots). One by
+    /// default: batching costs one set of KV rings (455 MiB) per extra slot, so it is opt-in.
+    batch: usize,
     pub last_report: Option<StepReport>,
     /// When set, a prefill chunk computes the unembedding only for its last position. The
     /// head is 200058 rows; for a context measurement only the final position's logits are
@@ -4894,7 +4928,7 @@ impl Model {
             layers,
             moes,
             pos: 0,
-            pos_seq: [0, 0],
+            pos_seq: vec![0],
             kv_window_override: None,
             kv_ring: true,
             gpu: None,
@@ -4902,6 +4936,7 @@ impl Model {
             traces: Vec::new(),
             profile: Profile::default(),
             max_visits: usize::MAX,
+            batch: 1,
             params,
             cfg,
             file,
@@ -4923,7 +4958,7 @@ impl Model {
         let max_in = self.cfg.n_embd;
         let max_out = (self.cfg.n_heads * self.cfg.head_dim).max(self.cfg.n_embd);
         let t_new = std::time::Instant::now();
-        let mut gpu = Gpu::new(ctx, &self.file, &self.layers, max_in, max_out);
+        let mut gpu = Gpu::new(ctx, &self.file, &self.layers, max_in, max_out, self.batch);
         let t_proj = t_new.elapsed().as_secs_f64();
         let t_exp = std::time::Instant::now();
         let experts = gpu.upload_experts(&self.file, &self.moes, self.expert_residency);
@@ -5054,6 +5089,12 @@ impl Model {
     /// Keep expert tensors off the card. Decode wants them resident; the chunked prefill is
     /// 20-50x slower with them resident on this machine, so the two paths disagree and the
     /// caller decides.
+    /// Size the device state for `n` independent decode sequences. Must be called before
+    /// `enable_gpu`; each extra slot costs one set of KV/conv rings (455 MiB) plus scratch.
+    pub fn set_batch(&mut self, n: usize) {
+        self.batch = n.clamp(1, 8);
+    }
+
     pub fn set_expert_residency(&mut self, on: bool) {
         self.expert_residency = on;
     }
@@ -5117,6 +5158,7 @@ impl Model {
         }
         self.block_states.clear();
         self.pos = 0;
+        self.pos_seq.iter_mut().for_each(|p| *p = 0);
         self.last_report = None;
         if let Some(g) = self.gpu.as_mut() {
             g.reset_device_visits();
@@ -5356,24 +5398,20 @@ impl Model {
         Some(())
     }
 
-    /// Two sequences, one token each, interleaved **visit by visit**: sequence 0's chain on the
-    /// main stream, sequence 1's on the second, one join per visit. Everything a visit touches is
-    /// already paired (the `PerSeq` buffers, `dev_visits`, the block counters), and
-    /// `select_seq` points both the buffers and the stream handle at the sequence being issued.
+    /// `n` sequences, one token each, interleaved **visit by visit**: slot 0's chain on the
+    /// main stream, slot `i`'s on its own, no join between them (the sequences share no state).
+    /// Everything a visit touches is per slot — the `PerSeq` buffers, `dev_visits`, the block
+    /// counters, the stage ring, the MoE scratch — and `select_seq` points the buffers and the
+    /// live stream at the slot being issued.
     ///
-    /// Returns each sequence's normalised final state, so the caller can run the head on the
-    /// host exactly as `forward_normed` does.
-    /// NOT CORRECT YET, and deliberately not reachable from the CLI: pairs the visit chain but
-    /// the MoE scratch (`ids`/`wts`/`act`/`swig`/`down`), `gate_in`/`gate_out` and `dyn_buf` are
-    /// still single, so two sequences interleaved within one visit overwrite each other's expert
-    /// ids and intermediate activations. Measured with a two-token probe: seq 0 came out at
-    /// 26.6186 against 26.6391 single, seq 1 at 11.672 against 11.9391, i.e. both contaminated.
-    /// Pairing those buffers is the remaining step before this can be enabled.
-    #[allow(dead_code)]
-    pub fn forward_pair(&mut self, tokens: [u32; 2]) -> Option<[Vec<f32>; 2]> {
+    /// Returns each slot's normalised final state, so the caller runs the head per slot exactly
+    /// as the single-sequence path does. Verified bit-exact against one sequence run alone at
+    /// 1/6/18/48 visits (`--pair-check`).
+    pub fn forward_batch(&mut self, tokens: &[u32]) -> Option<Vec<Vec<f32>>> {
         if !self.device_token_ready() {
             return None;
         }
+        let n = tokens.len().min(self.gpu.as_ref()?.nseq).max(1);
         let (passes, start, end) = {
             let looped = matches!(
                 (self.cfg.loop_count, self.cfg.loop_start, self.cfg.loop_end),
@@ -5402,10 +5440,16 @@ impl Model {
         self.traces.clear();
         self.profile = Profile::default();
         self.profile.device_chain = true;
-        // Start both sequences at the same position: they are two independent prompts, not a
+        if let Some(g) = self.gpu.as_mut() {
+            g.pair_mode = n > 1;
+        }
+        // Every slot starts at the same position: they are independent prompts, not a
         // continuation, so each begins where a single-sequence run of the same token would.
         self.pos += 1;
-        for seq in 0..2 {
+        if self.pos_seq.len() < n {
+            self.pos_seq.resize(n, 0);
+        }
+        for seq in 0..n {
             self.pos_seq[seq] = self.pos;
             let h = self.embed(tokens[seq]);
             self.gpu.as_mut()?.select_seq(seq);
@@ -5415,32 +5459,28 @@ impl Model {
         let budget = self.max_visits;
         let mut done = 0usize;
 
-        // One visit for both sequences, then a single join.
-        macro_rules! visit_pair {
+        // One visit for every slot, each on its own stream. No join: the chains are
+        // independent, so the only synchronisation is the head's download at the end.
+        macro_rules! visit_batch {
             ($layer:expr, $visit:expr, $card:expr) => {{
-                for seq in 0..2 {
+                for seq in 0..n {
                     self.gpu.as_mut()?.select_seq(seq);
                     self.device_visit($layer, $visit, None, $card, seq)?;
                 }
                 self.gpu.as_mut()?.select_seq(0);
-                {
-                    let g = self.gpu.as_mut()?;
-                    g.ev_join.record(&g.stream2).ok()?;
-                    g.stream.wait_event(&g.ev_join).ok()?;
-                }
             }};
         }
 
         for layer in 0..start {
             if done >= budget {
-                return self.finish_pair();
+                return self.finish_batch(n);
             }
-            visit_pair!(layer, visit_of(layer, 0), false);
+            visit_batch!(layer, visit_of(layer, 0), false);
             done += 1;
         }
-        // Snapshot the pre-loop state of each sequence.
-        let mut num_pre = 0usize;
-        for seq in 0..2 {
+        // Snapshot the pre-loop state of each slot; the block count is per slot.
+        let mut num_pre = vec![0usize; n];
+        for seq in 0..n {
             let g = self.gpu.as_mut()?;
             g.select_seq(seq);
             let bytes = n_embd * 4;
@@ -5453,17 +5493,17 @@ impl Model {
                     .copy_from_device_async(0, &g.blocks_dev, 0, nb * bytes, &g.stream)
                     .ok()?;
             }
-            num_pre = nb;
+            num_pre[seq] = nb;
         }
         for layer in start..end {
             if done >= budget {
-                return self.finish_pair();
+                return self.finish_batch(n);
             }
-            visit_pair!(layer, visit_of(layer, 0), false);
+            visit_batch!(layer, visit_of(layer, 0), false);
             done += 1;
         }
-        for _pass in 1..passes {
-            for seq in 0..2 {
+        for pass in 1..passes {
+            for seq in 0..n {
                 let g = self.gpu.as_mut()?;
                 g.select_seq(seq);
                 let bytes = n_embd * 4;
@@ -5471,7 +5511,7 @@ impl Model {
                     .copy_from_device_async(0, &g.h_dev, 0, bytes, &g.stream)
                     .ok()?;
                 let nb = g.n_blocks[seq];
-                let skip = num_pre + 1;
+                let skip = num_pre[seq] + 1;
                 let count = nb.saturating_sub(skip);
                 if count > 0 {
                     g.prev_blocks
@@ -5488,34 +5528,46 @@ impl Model {
                 g.h_dev
                     .copy_from_device_async(0, &g.pre_hidden, 0, bytes, &g.stream)
                     .ok()?;
-                if num_pre > 0 {
+                if num_pre[seq] > 0 {
                     g.blocks_dev
-                        .copy_from_device_async(0, &g.pre_blocks, 0, num_pre * bytes, &g.stream)
+                        .copy_from_device_async(
+                            0,
+                            &g.pre_blocks,
+                            0,
+                            num_pre[seq] * bytes,
+                            &g.stream,
+                        )
                         .ok()?;
                 }
-                g.n_blocks[seq] = num_pre;
+                g.n_blocks[seq] = num_pre[seq];
             }
             for layer in start..end {
                 if done >= budget {
-                    return self.finish_pair();
+                    return self.finish_batch(n);
                 }
-                visit_pair!(layer, visit_of(layer, 0), true);
+                visit_batch!(layer, visit_of(layer, pass), true);
                 done += 1;
             }
         }
         for layer in end..self.cfg.n_layers {
             if done >= budget {
-                return self.finish_pair();
+                return self.finish_batch(n);
             }
-            visit_pair!(layer, visit_of(layer, 0), false);
+            visit_batch!(layer, visit_of(layer, 0), false);
             done += 1;
         }
-        self.finish_pair()
+        self.finish_batch(n)
     }
 
-    /// Download each sequence's final state and run the head per sequence.
-    fn finish_pair(&mut self) -> Option<[Vec<f32>; 2]> {
-        let mut out: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+    /// Two sequences: the shape the batch-mode CLI and tests use.
+    pub fn forward_pair(&mut self, tokens: [u32; 2]) -> Option<[Vec<f32>; 2]> {
+        let out = self.forward_batch(&tokens)?;
+        Some([out[0].clone(), out[1].clone()])
+    }
+
+    /// Download each slot's final state and run the head per slot.
+    fn finish_batch(&mut self, n: usize) -> Option<Vec<Vec<f32>>> {
+        let mut out: Vec<Vec<f32>> = vec![Vec::new(); n];
         for (seq, slot) in out.iter_mut().enumerate() {
             self.gpu.as_mut()?.select_seq(seq);
             *slot = self.device_head()?;
@@ -5542,6 +5594,9 @@ impl Model {
         }
         self.pos += 1;
         self.pos_seq[0] = self.pos;
+        if let Some(g) = self.gpu.as_mut() {
+            g.pair_mode = false;
+        }
         let h = self.embed(token);
         self.block_states.clear();
         self.traces.clear();

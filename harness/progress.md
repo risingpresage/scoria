@@ -1657,3 +1657,63 @@ parity, argmax agrees, `check.sh` ALL PASSED, 0 warnings.
 Remaining for batch-2, now a complete list: pair `MoeScratch` (five buffers, ~34 MiB), `gate_in`,
 `gate_out` and `dyn_buf`; then the two-token probe must reproduce 26.6391 and 11.9391 exactly
 before the A/B is meaningful.
+
+## 2026-11-28 — batch-2 lands bit-exact: **73.4 tok/s aggregate** on two sequences
+
+The last lever with a measured reason to expect a gain is in and verified. Two independent
+sequences now run through the same 48-visit chain, one visit at a time, each on its own stream,
+with **no join between them** (they share no state, so the only synchronisation is the head's
+download at the end of the token).
+
+**Verification: bit-exact.** `--pair-check n` runs `n` sequences through the interleaved chain
+and compares each slot against that same sequence run alone:
+
+```
+pair-check n=2 --max-visits 1 : seq 0 max |dlogit| 0.000e0, seq 1 0.000e0
+pair-check n=2 --max-visits 6 : seq 0 max |dlogit| 0.000e0, seq 1 0.000e0
+pair-check n=2 --max-visits 18: seq 0 max |dlogit| 0.000e0, seq 1 0.000e0
+pair-check n=2 --max-visits 48: seq 0 max |dlogit| 0.000e0 (argmax 220 vs 220), seq 1 0.000e0
+pair-check n=3 --max-visits 48: seq 0/1/2 all 0.000e0
+```
+
+Not "within tolerance" — identical, because each slot's buffers, KV rings, counters, stage ring
+and MoE scratch are its own.
+
+| sequences | step time | per sequence | aggregate |
+|---|---|---|---|
+| 1 | 21.91 ms | **45.63 tok/s** | 45.63 tok/s |
+| 2 | 27.24 ms | 36.72 tok/s | **73.43 tok/s** |
+| 3 | 63.8 ms | 15.7 tok/s | 47.0 tok/s |
+| 4 | 67.6 ms | 14.8 tok/s | 59.2 tok/s |
+
+Two is the sweet spot and three is not a smooth extension of it — that is measured, not assumed
+(`--batch 3 --pair-gen 3` reproduces 63.8 ms; `--batch 4 --pair-gen 2` still runs at 27.1 ms, so
+it is the third *concurrent* chain, not the extra allocation). Two sequences overlap almost
+perfectly (each extra token costs 5.3 ms on top of the first one's 21.9), which is the direct
+measurement of how much of a single token is idle chain time.
+
+**What each slot costs:** 453 MiB of KV/conv rings plus its scratch; `--batch 4` is 14.15 GiB
+resident with 1240 MiB free, `--batch 2` 13.27 GiB with 2200 MiB free. Batch slots are opt-in
+(`--batch N`), so the single-sequence path still allocates exactly one set.
+
+**One measurement worth recording:** where the projection fork's target stream is created decides
+whether the fork pays or costs 2x. Forking onto the third stream created gave
+`0.0441 s/token` (22.7 tok/s); the same fork onto the second stream created gave
+`0.0219 s/token` (45.7 tok/s), reproducible in both directions. The fork stream is now allocated
+immediately after the main stream, before the batch slots.
+
+### Where this leaves the objective
+
+| criterion | status |
+|---|---|
+| parity, argmax, `" Paris."`, determinism | **met** (batch and single) |
+| 1000-replay hipGraph soak, ppl, ≤96 VGPR / 0 spills, check.sh | **met** |
+| decode ≥ 60 tok/s single sequence | **not met** — 45.6 tok/s |
+| decode ≥ 60 tok/s aggregate (2 sequences) | **met** — 73.4 tok/s |
+| prefill(c=32) ≥ 2x decode | 92.5 tok/s = 2.03x single-sequence, 1.26x of the batch aggregate |
+
+The batching lever buys **throughput**, not latency: one sequence still takes 21.9 ms a token.
+The 1.07x hipGraph replay of the full 48-visit decode (19.5 ms vs 20.9 ms direct) is the evidence
+that the remaining 21.9 ms is GPU-side chain time, not host launch overhead, so it will not
+respond to more launch folding. Two sequences recover 5.3 ms of that gap each; the third does
+not.

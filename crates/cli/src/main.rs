@@ -1035,6 +1035,9 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if rest.iter().any(|a| a == "--no-expert-residency") {
         model.set_expert_residency(false);
     }
+    if let Some(n) = arg_val(rest, "--batch").and_then(|v| v.parse::<usize>().ok()) {
+        model.set_batch(n);
+    }
     if want_gpu {
         match model.enable_gpu() {
             Ok(resident) => {
@@ -1068,25 +1071,88 @@ fn cmd_logits(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("load: {:.1}s", load.as_secs_f64());
 
-    if let Some(tok2) = arg_val(rest, "--pair").and_then(|v| v.parse::<u32>().ok()) {
-        let tokens2 = [tokens[0], tok2];
-        match model.forward_pair(tokens2) {
-            Some([a, b]) => {
-                let la = model.logits_of(&a);
-                let lb = model.logits_of(&b);
-                let ta = Model::top_k(&la, 1)[0];
-                let tb = Model::top_k(&lb, 1)[0];
-                println!(
-                    "pair seq0 tok {}: argmax {} ({:+.6})",
-                    tokens2[0], ta.0, ta.1
-                );
-                println!(
-                    "pair seq1 tok {}: argmax {} ({:+.6})",
-                    tokens2[1], tb.0, tb.1
-                );
+    if let Some(n) = arg_val(rest, "--pair-check").and_then(|v| v.parse::<usize>().ok()) {
+        // N sequences through the interleaved visit chain, each compared against the same
+        // sequence run alone. Every slot must reproduce the single-sequence logits exactly.
+        let n = n.max(1);
+        let seq_tokens: Vec<Vec<u32>> = (0..n)
+            .map(|s| {
+                (0..3)
+                    .map(|i| {
+                        tokens
+                            .get(s * 3 + i)
+                            .copied()
+                            .unwrap_or(300 + (s * 3 + i) as u32)
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut alone = Vec::new();
+        for toks in &seq_tokens {
+            model.reset();
+            let mut last = Vec::new();
+            for &t in toks {
+                last = model.forward(t);
             }
-            None => println!("pair: device chain unavailable"),
+            alone.push(last);
         }
+        model.reset();
+        let mut batched = Vec::new();
+        for i in 0..3 {
+            let step: Vec<u32> = seq_tokens.iter().map(|t| t[i]).collect();
+            match model.forward_batch(&step) {
+                Some(normed) => {
+                    batched = normed.iter().map(|v| model.logits_of(v)).collect();
+                }
+                None => {
+                    println!("pair: device chain unavailable");
+                    return Ok(());
+                }
+            }
+        }
+        for (s, (a, b)) in alone.iter().zip(&batched).enumerate() {
+            let d = a
+                .iter()
+                .zip(b)
+                .map(|(p, q)| (p - q).abs())
+                .fold(0f32, f32::max);
+            println!(
+                "pair-check n={n} seq {s}: max |dlogit| {:.3e} (argmax {} vs {})",
+                d,
+                Model::top_k(a, 1)[0].0,
+                Model::top_k(b, 1)[0].0
+            );
+        }
+        return Ok(());
+    }
+
+    if let Some(n) = arg_val(rest, "--pair-gen").and_then(|v| v.parse::<usize>().ok()) {
+        // Throughput trial: n independent sequences, one token each per step.
+        let n = n.max(1);
+        let step: Vec<u32> = (0..n)
+            .map(|s| tokens.get(s).copied().unwrap_or(300 + s as u32))
+            .collect();
+        if model.forward_batch(&step).is_none() {
+            println!("pair: device chain unavailable");
+            return Ok(());
+        }
+        let mut best = f64::MAX;
+        for _trial in 0..3 {
+            let t0 = std::time::Instant::now();
+            for _ in 0..16 {
+                if model.forward_batch(&step).is_none() {
+                    println!("pair: device chain unavailable");
+                    return Ok(());
+                }
+            }
+            best = best.min(t0.elapsed().as_secs_f64() / 16.0);
+        }
+        println!(
+            "batch decode ({n} seq): {:.5}s/step, {:.2} tok/s per sequence, {:.2} tok/s aggregate",
+            best,
+            1.0 / best,
+            n as f64 / best
+        );
         return Ok(());
     }
 
